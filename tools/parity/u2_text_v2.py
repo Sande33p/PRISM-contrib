@@ -61,21 +61,16 @@ from tools.parity import u2_text as v1
 from tools.parity import u2_text_v2_score as scorer
 from torch import Tensor
 
-PROTOCOL = {"id": "u2-bf16-first-step-screen", "version": "v2.1"}
-V1_EVALUATOR_SHA256 = "74366e7678bbefa3d6b7ffd54b76478759e76f6bed07140cee9a8cd961ec691e"
+# One source of truth for the frozen values the scorer checks.
+PROTOCOL = scorer.PROTOCOL
+V1_EVALUATOR_SHA256 = scorer.V1_EVALUATOR_SHA256
 CASE_ORDER = scorer.CASES
-PATH_SEQUENCE = (("O0", "oracle", 0), ("P0", "prism", 0), ("P1", "prism", 1), ("O1", "oracle", 1))
+PATH_SEQUENCE = scorer.PATH_SEQUENCE
 # Seconds after the job-start origin captured on the job script's first line. The
 # watchdog/walltime entries are enforced outside this process by the launch template.
-SCHEDULE = {
-    "setup_complete_by_s": 2100,
-    "stop_admitting_forwards_at_s": 2700,
-    "final_verification_start_by_s": 3060,
-    "finalize_by_s": 3300,
-    "watchdog_sigterm_at_s": 3420,
-    "watchdog_sigkill_at_s": 3480,
-    "pbs_walltime_s": 3600,
-}
+SCHEDULE = scorer.SCHEDULE
+# The private run context the launch packet admits; the scorer re-checks it.
+REQUIRED_CONTEXT = scorer.ADMISSION_FIELDS
 EVIDENCE_SUFFIXES = (
     "-trace.json",
     "-mask.bin",
@@ -140,12 +135,24 @@ class StageClock:
                 os.fsync(stream.fileno())
         return value
 
-    def admit_forward(self) -> None:
+    def admit_forward(self) -> float:
+        """The elapsed time of an admission before the stop-admission time; else refuse."""
         now = self.elapsed()
         if now >= SCHEDULE["stop_admitting_forwards_at_s"]:
             raise AdmissionClosed(
                 f"elapsed {now:.3f}s >= stop-admission {SCHEDULE['stop_admitting_forwards_at_s']}s"
             )
+        return now
+
+
+def check_outcome(exc: BaseException) -> str:
+    """A verification outcome: 'failed' only for an observed binding change.
+
+    Any other exception (an interrupting signal, an I/O error) means the check did not
+    complete: it is recorded as an error, which leaves the evidence missing, not FAIL.
+    """
+    kind = "failed" if isinstance(exc, CheckpointError) else "error"
+    return f"{kind}: {type(exc).__name__}: {exc}"
 
 
 def layout(value: Any) -> dict[str, Any]:
@@ -218,17 +225,7 @@ def allocator_stats(device: torch.device) -> dict[str, Any]:
     return stats
 
 
-_GLOBAL_HOOK_REGISTRIES = (
-    "_global_forward_pre_hooks",
-    "_global_forward_hooks",
-    "_global_forward_hooks_always_called",
-    "_global_forward_hooks_with_kwargs",
-    "_global_backward_pre_hooks",
-    "_global_backward_hooks",
-    "_global_buffer_registration_hooks",
-    "_global_module_registration_hooks",
-    "_global_parameter_registration_hooks",
-)
+_GLOBAL_HOOK_REGISTRIES = scorer.GLOBAL_HOOK_REGISTRIES
 
 
 def global_module_hooks() -> dict[str, int]:
@@ -279,11 +276,12 @@ class FirstStepObservations(v1.Observations):
         repetition: int,
         *,
         device: torch.device,
-        admission: Callable[[], None],
+        admission: Callable[[], float],
         attention: Callable[[], dict[str, Any]],
     ) -> None:
         super().__init__(root, label, path, function, max_calls, case_id, repetition)
         self.device, self.admission, self.attention = device, admission, attention
+        self.admitted_s: float | None = None
         self.probe_complete = False
         self.instrumentation_error: str | None = None
         self.second_invocation_attempts = 0
@@ -351,6 +349,7 @@ class FirstStepObservations(v1.Observations):
             # v1 appended this call's entry and journaled forward_start already.
             entry = self.calls[-1]
             entry["label"] = self.label
+            entry["admitted_at_s"] = self.admitted_s
             entry["infer_mmu"] = kwargs["infer_mmu"]
             entry["binding_checks"] = self.binding
             entry["model_entry"] = mode_context(self.device)
@@ -395,7 +394,7 @@ class ObservedModelV2(v1.ObservedModel):
             observer.refuse("second model invocation")
             raise SecondInvocationRefused(f"{observer.label}: second invocation not executed")
         try:
-            observer.admission()
+            observer.admitted_s = observer.admission()
         except AdmissionClosed:
             observer.refuse("stop-admission deadline")
             raise
@@ -404,7 +403,7 @@ class ObservedModelV2(v1.ObservedModel):
         try:
             self.bound.verify_binding()
         except BaseException as exc:
-            checks["before"] = f"failed: {type(exc).__name__}: {exc}"
+            checks["before"] = check_outcome(exc)
             raise
         checks["before"] = "verified"
         kwargs: dict[str, Any] = dict(
@@ -422,7 +421,7 @@ class ObservedModelV2(v1.ObservedModel):
         try:
             self.bound.verify_binding()
         except BaseException as exc:
-            checks["after"] = f"failed: {type(exc).__name__}: {exc}"
+            checks["after"] = check_outcome(exc)
             raise
         checks["after"] = "verified"
         if (
@@ -448,7 +447,7 @@ def run_first_step_path(
     case_id: str,
     repetition: int,
     captures: list[dict[str, Any]],
-    admission: Callable[[], None],
+    admission: Callable[[], float],
 ) -> dict[str, Any]:
     """Run one actual generator to its completed first step; never a second forward.
 
@@ -599,7 +598,7 @@ def run_session(
         for suffix, path, repetition in PATH_SEQUENCE:
             label = f"{case_id}-{suffix}"
             try:
-                clock.admit_forward()
+                admitted = clock.admit_forward()
             except AdmissionClosed as exc:
                 session["stopped_early"] = f"{label} not started: {exc}"
                 clock.mark("admission_closed", label=label)
@@ -619,7 +618,7 @@ def run_session(
                     )
                 },
             )
-            clock.mark("path_start", label=label)
+            clock.mark("path_start", label=label, admitted_s=admitted)
             capture = run_first_step_path(
                 bound,
                 generator,
@@ -660,21 +659,6 @@ class Termination:
             self.requested = signal.Signals(signum).name
         if first and not self.finalizing:
             raise TerminationRequested(self.requested)
-
-
-REQUIRED_CONTEXT = (
-    "acceptance_document_revision",
-    "oracle_instrumentation_diff_and_review",
-    "modules_in_order",
-    "authorized_job_id",
-    "execution_allocation",
-    "imported_source_manifest",
-    "imported_source_manifest_sha256",
-    "protocol_document_revision",
-    "protocol_body_sha256",
-    "v2_observer_sha256",
-    "v2_scorer_sha256",
-)
 
 
 def code_hashes() -> dict[str, str]:
@@ -726,7 +710,11 @@ def verify_session_end(
     result: dict[str, Any],
     termination: Termination | None,
 ) -> None:
-    """Full loaded-state verification after the session, within its deadline."""
+    """Full loaded-state verification after the session, within its deadline.
+
+    The record says 'interrupted before completion' until the check returns, so a
+    signal or crash mid-check never leaves an earlier state standing.
+    """
     record = result["session_boundary_verification"]
     if termination is not None and termination.requested:
         record["post"] = f"skipped: termination requested ({termination.requested})"
@@ -735,36 +723,72 @@ def verify_session_end(
     if start > SCHEDULE["final_verification_start_by_s"]:
         record["post"] = f"skipped: {start:.3f}s is past the final-verification start deadline"
         return
+    record["post"] = {"result": "interrupted before completion", "start_s": start}
+    interruption: BaseException | None = None
     try:
         bound.verify_binding(full=True)
         outcome = "verified"
-    except Exception as exc:
-        outcome = f"failed: {type(exc).__name__}: {exc}"
+    except BaseException as exc:
+        outcome = check_outcome(exc)
+        if not isinstance(exc, Exception):
+            interruption = exc
+    if interruption is not None:
+        record["post"]["result"] = outcome
+        raise interruption
     end = clock.mark("post_session_full_verification_end", result=outcome)
     record["post"] = {"result": outcome, "start_s": start, "end_s": end}
 
 
-def finalize(
-    result: dict[str, Any], root: Path, clock: StageClock, termination: Termination | None
-) -> None:
-    """Hash every evidence file, score, then write result.json and its manifest once."""
-    if termination is not None:
-        termination.finalizing = True
-        result["termination"] = termination.requested
-    now = clock.mark("finalize_start")
-    if now > SCHEDULE["finalize_by_s"]:
-        result["failure_reasons"].append(f"finalize deadline exceeded at {now:.3f}s")
-    clock.journal = None  # hashed below; it must not change afterwards
+def artifact_records(root: Path) -> list[dict[str, Any]]:
+    """Size and SHA256 of every evidence file the driver writes, sorted by name."""
+    records = []
     for path in sorted(root.iterdir()):
         if path.name.endswith(EVIDENCE_SUFFIXES):
             raw = safe_path(root, path.name).read_bytes()
-            result["artifacts"].append(
+            records.append(
                 {"relative_path": path.name, "size_bytes": len(raw), "sha256": sha256(raw)}
             )
+    return records
+
+
+def finalize(
+    result: dict[str, Any],
+    root: Path,
+    clock: StageClock,
+    termination: Termination | None,
+    admission: bytes | None = None,
+) -> dict[str, Any]:
+    """Hash and score, write result.json and its manifest once, then the receipt.
+
+    The finalization receipt is written last. A signal received or the finalize
+    deadline passed at any point up to it leaves no pass (a verified FAIL stands); so
+    does an absent receipt, which is what a kill before completion leaves.
+    ``admission`` is the run context the driver read; the independent re-score must
+    be given the admission record named by the launch packet instead.
+    """
+    if termination is not None:
+        termination.finalizing = True
+        result["termination"] = termination.requested
+    limit = SCHEDULE["finalize_by_s"]
+    start = clock.mark("finalize_start")
+    if start > limit:
+        result["failure_reasons"].append(f"finalize deadline exceeded at {start:.3f}s")
+    clock.journal = None  # hashed below; it must not change afterwards
+    result["artifacts"].extend(artifact_records(root))
     try:
-        score = scorer.score(result, root)
+        score = scorer.score(result, root, admission=admission)
     except Exception as exc:
         score = scorer.unscored(f"scorer error: {type(exc).__name__}: {exc}")
+    scored = clock.elapsed()
+    late: list[str] = []
+    if scored > limit >= start:
+        late.append(f"finalization scored at {scored:.3f}s, past finalize_by_s {limit}s")
+    if termination is not None and termination.requested and not result["termination"]:
+        result["termination"] = termination.requested
+        late.append(f"termination during finalization: {termination.requested}")
+    result["failure_reasons"].extend(late)
+    scorer.downgrade(score, late)
+    result["finalization"] = {"start_s": start, "scored_s": scored, "finalize_by_s": limit}
     result["screen_score"] = score
     if score["status"] == scorer.FAIL or result.get("driver_failure"):
         result["status"] = "fail"
@@ -773,11 +797,11 @@ def finalize(
             scorer.PASS_PENDING: "pending-independent-review",
             scorer.SYNTHETIC: "synthetic-qualification-only",
         }.get(score["status"], "unresolved")
-    result["failure_reasons"].append("independent Evaluation acceptance pending")
+    result["failure_reasons"].append(scorer.DRIVER_PENDING_NOTE)
     v1.write_json(root / "result.json", result)
     raw = (root / "result.json").read_bytes()
     v1.write_json(
-        root / "artifact-manifest.json",
+        root / scorer.MANIFEST,
         {
             "schema_version": 1,
             "files": [
@@ -786,6 +810,21 @@ def finalize(
             ],
         },
     )
+    manifest = (root / scorer.MANIFEST).read_bytes()
+    completed = clock.elapsed()
+    requested = termination.requested if termination is not None else None
+    receipt = {
+        "schema_version": 1,
+        "result_sha256": sha256(raw),
+        "manifest_sha256": sha256(manifest),
+        "finalize_start_s": start,
+        "completed_s": completed,
+        "finalize_by_s": limit,
+        "termination": requested,
+        "complete_within_deadline": completed <= limit and requested is None,
+    }
+    v1.write_json(root / scorer.RECEIPT, receipt)
+    return receipt
 
 
 def execute(args: argparse.Namespace, termination: Termination | None = None) -> dict[str, Any]:
@@ -807,8 +846,11 @@ def execute(args: argparse.Namespace, termination: Termination | None = None) ->
         "session_boundary_verification": {"pre": "unobserved", "post": "unobserved"},
         "termination": None,
         "artifacts": [],
+        "run_context": None,
+        "allocation_observation": None,
         "independent_acceptance": "pending Evaluation; this driver cannot self-award acceptance",
     }
+    admission: bytes | None = None
     root = safe_path(args.output_dir)
     for input_path in (
         args.source_root,
@@ -822,7 +864,7 @@ def execute(args: argparse.Namespace, termination: Termination | None = None) ->
         if root.is_relative_to(input_path.absolute()) or input_path.absolute().is_relative_to(root):
             raise CheckpointError("output/input overlap")
     root.mkdir(parents=True, exist_ok=True)
-    if (root / "result.json").exists() or (root / "artifact-manifest.json").exists():
+    if any((root / name).exists() for name in ("result.json", scorer.MANIFEST, scorer.RECEIPT)):
         raise v1.EvidenceError("output already contains a result; no overwrite/retry")
     if any(p.name.endswith(EVIDENCE_SUFFIXES) for p in root.iterdir()):
         raise v1.EvidenceError(
@@ -830,6 +872,28 @@ def execute(args: argparse.Namespace, termination: Termination | None = None) ->
         )
     clock.journal = safe_path(root, "session-journal.jsonl")
     clock.mark("admitted", origin_offset_s=clock.offset_s)
+    # finally: a signal delivered while the except clause runs still finalizes.
+    try:
+        admission = run_admitted(args, result, clock, session, root, termination)
+    finally:
+        finalize(result, root, clock, termination, admission)
+    return result
+
+
+def run_admitted(
+    args: argparse.Namespace,
+    result: dict[str, Any],
+    clock: StageClock,
+    session: dict[str, Any],
+    root: Path,
+    termination: Termination | None,
+) -> bytes | None:
+    """Everything after admission; returns the run context bytes once read.
+
+    Every exception is recorded in the result rather than raised, so finalization
+    always follows; a CheckpointError is an observed identity/structure failure.
+    """
+    admission: bytes | None = None
     try:
         hashes = code_hashes()
         result["identities"].update(hashes)
@@ -851,17 +915,15 @@ def execute(args: argparse.Namespace, termination: Termination | None = None) ->
         if not result["identities"]["prism_tree_clean"]:
             raise v1.EvidenceError("screen requires the exact clean reviewed PRISM revision")
         context_raw, context = read_context(args.run_context)
-        missing = [k for k in REQUIRED_CONTEXT if not context.get(k)]
-        if missing:
-            raise v1.EvidenceError(f"private run context missing: {missing}")
+        admission = context_raw
         result["run_context"] = {
             "sha256": sha256(context_raw),
             "source": str(args.run_context),
             "values": context,
         }
-        for key in ("v2_observer_sha256", "v2_scorer_sha256"):
-            if context[key] != hashes[key]:
-                raise v1.EvidenceError(f"executing {key} differs from the reviewed value")
+        missing = [k for k in REQUIRED_CONTEXT if not context.get(k)]
+        if missing:
+            raise v1.EvidenceError(f"private run context missing: {missing}")
         result["identities"].update(
             {
                 k: context[k]
@@ -870,9 +932,17 @@ def execute(args: argparse.Namespace, termination: Termination | None = None) ->
                     "oracle_instrumentation_diff_and_review",
                     "protocol_document_revision",
                     "protocol_body_sha256",
+                    "operational_addendum_revision",
+                    "operational_addendum_sha256",
                 )
             }
         )
+        for key in ("v2_observer_sha256", "v2_scorer_sha256"):
+            if context[key] != hashes[key]:
+                raise v1.EvidenceError(f"executing {key} differs from the reviewed value")
+        for key in ("prism_commit", "prism_tree"):
+            if context[key] != result["identities"][key]:
+                raise v1.EvidenceError(f"executing {key} differs from the reviewed value")
         if (
             not isinstance(context["modules_in_order"], list)
             or not all(isinstance(item, str) and item for item in context["modules_in_order"])
@@ -926,6 +996,10 @@ def execute(args: argparse.Namespace, termination: Termination | None = None) ->
         )
         result["identities"]["oracle_six_file_manifest"] = SOURCE_HASHES
         require_import_runtime(device)
+        if set(global_module_hooks()) != set(_GLOBAL_HOOK_REGISTRIES):
+            # Refused before the checkpoint loads: an unrecordable registry could only
+            # leave the screen UNRESOLVED after the allocation was spent.
+            raise UnsupportedRuntimeError("torch lacks a module hook registry the screen records")
         backend = getattr(torch, device.type)
         if not backend.is_available() or device.index >= backend.device_count():
             raise UnsupportedRuntimeError("selected indexed device unavailable; no fallback")
@@ -937,6 +1011,7 @@ def execute(args: argparse.Namespace, termination: Termination | None = None) ->
             kind="checkpoint",
             variant_prefix="nvidia/",
         )
+        result["identities"]["checkpoint_asset_manifest_sha256"] = files.manifest_sha256
         artifacts = {k: files.read(k) for k in TOKENIZER_ARTIFACT_NAMES if k in files.files}
         report = preflight_u2(
             args.source_root,
@@ -1009,12 +1084,14 @@ def execute(args: argparse.Namespace, termination: Termination | None = None) ->
         result["failure_reasons"].append(reason)
         if isinstance(exc, CheckpointError):
             result["driver_failure"] = reason
-    finalize(result, root, clock, termination)
-    return result
+    return admission
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Exit 1 FAIL-screen, 3 candidate pending independent review, 2 otherwise; never 0."""
+    """Exit 1 FAIL-screen, 3 candidate pending independent review, 2 otherwise; never 0.
+
+    A candidate also needs the finalization receipt to show completion in time.
+    """
     args = parser().parse_args(argv)
     termination = Termination()
     termination.install()
@@ -1026,12 +1103,16 @@ def main(argv: list[str] | None = None) -> int:
     finally:
         termination.restore()
     status = result["screen_score"]["status"]
+    receipt_integrity, completion = scorer.check_receipt(safe_path(args.output_dir))
     summary = {
         "status": result["status"],
         "screen_status": status,
         "failure_reasons": result["failure_reasons"],
+        "finalization": receipt_integrity + completion or "complete within the deadline",
     }
     print(json.dumps(summary))
+    if status == scorer.PASS_PENDING and (receipt_integrity or completion):
+        return 2
     return {scorer.FAIL: 1, scorer.PASS_PENDING: 3}.get(status, 2)
 
 

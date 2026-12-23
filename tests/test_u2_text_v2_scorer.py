@@ -130,17 +130,24 @@ def test_differences_are_taken_in_fp64_from_bf16_values_with_first_location():
 
 
 def bare(**fields):
-    """A result with every required field recorded and no captures."""
+    """A result with every field the driver writes recorded, and no captures."""
     result = {
+        "protocol": dict(scorer.PROTOCOL),
         "evidence_level": "measured",
         "failure_reasons": [],
         "driver_failure": None,
         "identities": {},
         "runtime": {},
+        "schedule": dict(scorer.SCHEDULE),
+        "stage_times": [],
         "session": {"captures": [], "stopped_early": None},
         "session_boundary_verification": {"pre": "unobserved", "post": "unobserved"},
         "termination": None,
+        "artifacts": [],
+        "run_context": None,
+        "allocation_observation": None,
     }
+    assert set(result) == set(scorer.RESULT_FIELDS)
     return {**result, **fields}
 
 
@@ -149,16 +156,139 @@ def test_fail_takes_precedence_over_missing_evidence_only_when_the_evidence_veri
     assert empty["status"] == scorer.UNRESOLVED and empty["fail"] == [] and empty["missing"]
     driver = scorer.score(bare(driver_failure="CheckpointError: overlap"), tmp_path)
     assert driver["status"] == scorer.FAIL and driver["missing"]
+    assert driver["fail"] == ["driver identity/structure failure: CheckpointError: overlap"]
     boundary = {"pre": {"result": "failed: CheckpointError: changed"}, "post": "unobserved"}
     failed = scorer.score(bare(session_boundary_verification=boundary), tmp_path)
     assert failed["status"] == scorer.FAIL
-    integrity = ("manifest integrity mismatch: result.json",)
+    integrity = ["manifest integrity mismatch: result.json"]
     altered = scorer.score(bare(driver_failure="x"), tmp_path, integrity_problems=integrity)
-    assert altered["status"] == scorer.UNRESOLVED and altered["fail"]
-    assert altered["fail_findings_on_unverified_evidence"] is True
+    assert altered["status"] == scorer.UNRESOLVED and altered["fail"] == []
+    assert altered["fail_findings_on_unverified_evidence"] == [
+        "driver identity/structure failure: x"
+    ]
+    assert altered["integrity"] == integrity
+    unrelated = ["unlisted file: pbs-job.log"]
+    kept = scorer.score(bare(driver_failure="x"), tmp_path, integrity_problems=unrelated)
+    assert kept["status"] == scorer.FAIL and kept["integrity"] == unrelated
     synthetic = scorer.score(bare(driver_failure="x", runtime={"device_type": "cpu"}), tmp_path)
     assert synthetic["status"] == scorer.SYNTHETIC
     assert synthetic["synthetic_outcome"] == scorer.FAIL
+    assert synthetic["evidence_kind"] == "unadmitted runtime"
+
+
+def test_a_failure_rests_only_on_the_files_it_names():
+    logits = "short_final_block-O0-0-logits.bin"
+    assert scorer.integrity_file(f"manifest integrity mismatch: {logits}") == logits
+    assert scorer.integrity_file(f"manifest file unreadable: {logits}: OSError") == logits
+    assert scorer.integrity_file("finalization receipt mismatch: result.json") == "result.json"
+    assert scorer.integrity_file("unlisted file: pbs-job.log") == "pbs-job.log"
+    # A manifest problem, or one of no known kind, puts every file in doubt.
+    assert scorer.integrity_file(f"manifest integrity mismatch: {scorer.MANIFEST}") == "*"
+    assert scorer.integrity_file("artifact manifest unreadable: OSError: x") == "*"
+    fail = [
+        ("on logits", frozenset({"result.json", logits})),
+        ("on result", frozenset({"result.json"})),
+    ]
+    both = ["on logits", "on result"]
+    assert scorer.split(fail, []) == (both, [])
+    assert scorer.split(fail, ["unlisted file: pbs-job.log"]) == (both, [])
+    altered = [f"manifest integrity mismatch: {logits}"]
+    assert scorer.split(fail, altered) == (["on result"], ["on logits"])
+    assert scorer.split(fail, ["finalization receipt mismatch: result.json"]) == ([], both)
+    assert scorer.split(fail, ["artifact manifest unreadable: OSError: x"]) == ([], both)
+    findings = scorer.Findings()
+    assert scorer.verdict(findings) == (scorer.PASS_PENDING, [], [])
+    findings.integrity.append("unlisted file: pbs-job.log")
+    assert scorer.verdict(findings) == (scorer.UNRESOLVED, [], [])
+    findings.failed("observed", logits)
+    assert scorer.verdict(findings) == (scorer.FAIL, ["observed"], [])
+    findings.integrity.extend(altered)
+    assert scorer.verdict(findings) == (scorer.UNRESOLVED, [], ["observed"])
+
+
+def evidence_entry(name, raw):
+    return {
+        "relative_path": name,
+        "size_bytes": len(raw),
+        "sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+
+def test_load_evidence_verifies_every_manifest_entry_and_names_strays(tmp_path):
+    name, data = "short_final_block-O0-0-logits.bin", bytes(8)
+    result = {"artifacts": [evidence_entry(name, data)]}
+    raw = json.dumps(result).encode()
+    (tmp_path / name).write_bytes(data)
+    (tmp_path / "result.json").write_bytes(raw)
+    manifest = {"schema_version": 1, "files": [evidence_entry(name, data)]}
+    manifest["files"].append(evidence_entry("result.json", raw))
+    (tmp_path / scorer.MANIFEST).write_text(json.dumps(manifest))
+    (tmp_path / scorer.RECEIPT).write_text("{}")  # reserved, never a stray
+    assert scorer.load_evidence(tmp_path) == (result, [], [])
+    (tmp_path / "pbs-job.log").write_text("x")
+    assert scorer.load_evidence(tmp_path) == (result, [], ["pbs-job.log"])
+    (tmp_path / name).write_bytes(b"\x01" + data[1:])
+    assert scorer.load_evidence(tmp_path)[1] == [f"manifest integrity mismatch: {name}"]
+    (tmp_path / name).unlink()
+    assert scorer.load_evidence(tmp_path)[1] == [
+        f"manifest file unreadable: {name}: FileNotFoundError"
+    ]
+    (tmp_path / "result.json").write_bytes(json.dumps({"artifacts": []}).encode())
+    manifest["files"][1] = evidence_entry("result.json", (tmp_path / "result.json").read_bytes())
+    (tmp_path / scorer.MANIFEST).write_text(json.dumps(manifest))
+    _, problems, _ = scorer.load_evidence(tmp_path)
+    assert f"artifact list mismatch: {name}" in problems
+    (tmp_path / scorer.MANIFEST).write_text("[]")
+    loaded, problems, strays = scorer.load_evidence(tmp_path)
+    assert loaded is None and strays == []
+    assert problems[0].startswith("artifact manifest unreadable: TypeError")
+
+
+DROP = object()
+
+
+def receipt_problems(root, **changes):
+    """check_receipt on a receipt for result.json and the manifest, with changes."""
+    for name in ("result.json", scorer.MANIFEST):
+        (root / name).write_bytes(b"{}")
+    digest = hashlib.sha256(b"{}").hexdigest()
+    receipt = {
+        "schema_version": 1,
+        "result_sha256": digest,
+        "manifest_sha256": digest,
+        "finalize_start_s": 3000.0,
+        "completed_s": 3001.0,
+        "finalize_by_s": 3300,
+        "termination": None,
+        "complete_within_deadline": True,
+        **changes,
+    }
+    receipt = {key: value for key, value in receipt.items() if value is not DROP}
+    (root / scorer.RECEIPT).write_text(json.dumps(receipt))
+    return scorer.check_receipt(root)
+
+
+def test_the_receipt_shows_completion_in_time_and_without_a_signal(tmp_path):
+    assert receipt_problems(tmp_path) == ([], [])
+    assert receipt_problems(tmp_path, completed_s=3300.0) == ([], [])  # exactly the deadline
+    late = ["finalization completed at 3300.5s, not by 3300s"]
+    assert receipt_problems(tmp_path, completed_s=3300.5) == ([], late)
+    unrecorded = ["finalization receipt does not record a completion time"]
+    assert receipt_problems(tmp_path, completed_s=DROP) == ([], unrecorded)
+    signalled = ["finalization receipt records termination 'SIGTERM'"]
+    assert receipt_problems(tmp_path, termination="SIGTERM") == ([], signalled)
+    silent = ["finalization receipt does not record termination"]
+    assert receipt_problems(tmp_path, termination=DROP) == ([], silent)
+    incomplete = ["finalization receipt does not show completion within the deadline"]
+    assert receipt_problems(tmp_path, complete_within_deadline=False) == ([], incomplete)
+    assert receipt_problems(tmp_path, complete_within_deadline=DROP) == ([], incomplete)
+    mismatch = ["finalization receipt mismatch: result.json"]
+    assert receipt_problems(tmp_path, result_sha256="0" * 64) == (mismatch, [])
+    (tmp_path / scorer.RECEIPT).write_text("[]")
+    assert scorer.check_receipt(tmp_path) == ([], ["finalization receipt unreadable: TypeError"])
+    (tmp_path / scorer.RECEIPT).unlink()
+    absent = ["finalization receipt absent: finalization did not complete"]
+    assert scorer.check_receipt(tmp_path) == ([], absent)
 
 
 def test_unmeasured_or_incomplete_results_are_never_a_pass_candidate(tmp_path):
@@ -180,6 +310,13 @@ def test_frozen_constants_match_the_fixture_runtime_and_v1_evaluator():
     assert hashlib.sha256(evaluator).hexdigest() == scorer.V1_EVALUATOR_SHA256
     assert list(scorer.REQUIRED_IDENTITY_FIELDS) == fixture["required_identity_fields"]
     assert list(scorer.REQUIRED_RUNTIME_FIELDS) == fixture["required_runtime_fields"]
+    checkpoint = fixture["checkpoint"]
+    assert scorer.CHECKPOINT == {
+        "checkpoint_repository": checkpoint["repository"],
+        "checkpoint_revision": checkpoint["revision"],
+        "checkpoint_variant": checkpoint["variant"],
+        "checkpoint_asset_manifest_sha256": checkpoint["operator_asset_manifest_sha256"],
+    }
     assert scorer.MASK == u2_text_runtime.MASK
     cases = {case["id"]: case for case in fixture["cases"]}
     for case_id, settings in scorer.SETTINGS.items():
@@ -191,6 +328,22 @@ def test_frozen_constants_match_the_fixture_runtime_and_v1_evaluator():
         assert scorer.first_step_quota(case_id) == (n, n // steps + int(0 < n % steps))
     assert scorer.first_step_quota("short_final_block") == (4, 2)
     assert scorer.first_step_quota("empty_user") == (2, 1)
+
+
+def test_every_required_field_is_checked_against_a_frozen_value_or_a_format():
+    frozen, formats = set(scorer.FROZEN_IDENTITIES), set(scorer.IDENTITY_FORMATS)
+    identities = {*scorer.REQUIRED_IDENTITY_FIELDS, *scorer.V2_IDENTITY_FIELDS}
+    assert not frozen & formats and frozen | formats == identities
+    checked_separately = {
+        "attention_backend",
+        "deterministic_settings",
+        "seed_and_rng_state_hashes",
+    }
+    assert not checked_separately & set(scorer.RUNTIME_FORMATS)
+    assert set(scorer.RUNTIME_FORMATS) | checked_separately == set(scorer.REQUIRED_RUNTIME_FIELDS)
+    assert {*scorer.ADMITTED_IDENTITIES, *scorer.ADMITTED_RUNTIME} <= set(scorer.ADMISSION_FIELDS)
+    assert set(scorer.ADMITTED_IDENTITIES) <= identities
+    assert set(scorer.ADMITTED_RUNTIME) <= set(scorer.REQUIRED_RUNTIME_FIELDS)
 
 
 def test_calibration_reproduces_from_the_archived_phase_b_result():

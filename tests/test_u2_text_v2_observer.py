@@ -3,6 +3,10 @@
 Set U2_PINNED_SOURCE_DIR to an already available read-only pinned oracle checkout
 to run the generator tests. No weights, downloads or accelerators are used, and
 every score produced here must be labelled SYNTHETIC-QUALIFICATION-ONLY.
+
+Results use the explicit synthetic-qualification schema: frozen identities carry
+their frozen values, launch identities come from a synthetic admission record, and
+the runtime is the synthetic CPU one, so no synthetic score can pass for a real one.
 """
 
 import hashlib
@@ -10,9 +14,11 @@ import importlib
 import json
 import math
 import os
+import shutil
 import signal
 import sys
 import time
+import types
 from pathlib import Path
 
 import pytest
@@ -49,6 +55,27 @@ COMPARED = (
     "candidate_confidence",
     "post_selection_ids",
 )
+COMMIT = "0" * 40  # what the driver tests' git stand-in reports for commit and tree
+# A synthetic admission record with every admitted field; the launch packet names
+# the real one, and the independent re-score is given its bytes.
+ADMISSION = {
+    "prism_commit": COMMIT,
+    "prism_tree": COMMIT,
+    "acceptance_document_revision": "00000000-0000-4000-8000-000000000001",
+    "oracle_instrumentation_diff_and_review": "synthetic: no oracle instrumentation diff",
+    "modules_in_order": ["frameworks/2025.3.1"],
+    "authorized_job_id": "1.synthetic",
+    "execution_allocation": {"nodes": 1},
+    "imported_source_manifest": "source-manifest.json",
+    "imported_source_manifest_sha256": "1" * 64,
+    "protocol_document_revision": scorer.PROTOCOL_DOCUMENT_REVISION,
+    "protocol_body_sha256": scorer.PROTOCOL_BODY_SHA256,
+    "operational_addendum_revision": "00000000-0000-4000-8000-000000000002",
+    "operational_addendum_sha256": "2" * 64,
+    "v2_observer_sha256": v2.code_hashes()["v2_observer_sha256"],
+    "v2_scorer_sha256": scorer.own_sha256(),
+}
+ADMISSION_RAW = json.dumps(ADMISSION, sort_keys=True).encode()
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -143,10 +170,11 @@ class SyntheticTokenizer:
 
     def render(self, *, system_prompt, user_text):
         ids = (41, 42, 43) if user_text else (41, 42)
-        return RenderedTextPrompt(ids, self.tokenizer_digest, "synthetic-renderer")
+        # The frozen renderer revision, as the bound renderer reports it.
+        return RenderedTextPrompt(ids, self.tokenizer_digest, scorer.RENDERER_REVISION)
 
 
-def make_bound(report, plan, runtime_id="synthetic-v2-screen"):
+def make_bound(report, plan, runtime_id=scorer.SYNTHETIC_RUNTIME_ID):
     # prompt_vocab_size stays unset: the runtime requires it to equal the preflight
     # tokenizer vocabulary, and the synthetic tokenizer bundle has only 18 tokens.
     spec = LocalModelSpec(
@@ -172,41 +200,161 @@ def run(tmp_path, generator, report, plan=None, *, bound=None, clock=None, sessi
     return bound, root, session
 
 
-def synthetic_result(session):
-    """Every required field present, as a completed measured run would record them."""
-    identities = {
-        key: f"synthetic {key}"
-        for key in scorer.REQUIRED_IDENTITY_FIELDS + scorer.V2_IDENTITY_FIELDS
-    }
+def synthetic_result(session, root):
+    """A completed session under the explicit synthetic-qualification schema.
+
+    Frozen identities carry their frozen values, launch identities and allocation the
+    synthetic admission record's, and every other field a well-formed synthetic value.
+    """
+    rendered = session["cases"][scorer.CASES[0]]["rendered_prefix"]
+    identities = dict(scorer.FROZEN_IDENTITIES)
+    identities.update({key: ADMISSION[key] for key in scorer.ADMITTED_IDENTITIES})
     identities.update(
         prism_tree_clean=True,
-        v1_evaluator_sha256=scorer.V1_EVALUATOR_SHA256,
-        v2_scorer_sha256=scorer.own_sha256(),
-        acceptance_sha256=v1.ACCEPTANCE_SHA256,
-        oracle_revision=SOURCE_REVISION,
+        oracle_imported_code_manifest=[
+            {"path": name, "sha256": digest, "bytes": 1} for name, digest in SOURCE_HASHES.items()
+        ],
+        checkpoint_shard_sha256s={"model-00001-of-00001.safetensors": "3" * 64},
+        checkpoint_index_sha256="4" * 64,
+        checkpoint_config_sha256="5" * 64,
+        checkpoint_bundled_code_sha256s={"modeling_llada2_moe.py": "6" * 64},
+        strict_load_key_shape_dtype_report={"synthetic": "no checkpoint loaded"},
+        loaded_model_binding_provenance={"synthetic": "no checkpoint loaded"},
+        tokenizer_digest=rendered["tokenizer_digest"],
+        tokenizer_artifact_sha256s={"tokenizer.json": "7" * 64},
+        tokenizer_binding_provenance={"synthetic": "synthetic tokenizer"},
+        tokenizer_mutation_check="synthetic: binding verified at every forward",
     )
-    runtime = {key: f"synthetic {key}" for key in scorer.REQUIRED_RUNTIME_FIELDS}
-    runtime["device_type"] = "cpu"
+    captures = session["captures"]
+    runtime = {
+        "python_version": "synthetic",
+        "platform": "synthetic",
+        "package_versions": dict.fromkeys(
+            ("torch", "transformers", "safetensors", "numpy"), "synthetic"
+        ),
+        "device_type": "cpu",
+        "device_index": 0,
+        "device_identity": "synthetic cpu",
+        "dtype": "bfloat16",
+        **{key: ADMISSION[key] for key in scorer.ADMITTED_RUNTIME},
+        "attention_backend": {
+            "effective_hf_attn_implementation": "sdpa",
+            "kernel_selection": "synthetic",
+        },
+        "deterministic_settings": {"algorithms_enabled": False},
+        "seed_and_rng_state_hashes": [{"label": c["label"], **c["rng"]} for c in captures],
+    }
+    stages = [{"stage": stage, "elapsed_s": 0.0} for stage in scorer.REQUIRED_STAGES[:5]]
+    for capture in captures:
+        stages.append(
+            {"stage": "path_start", "elapsed_s": 0.0, "label": capture["label"], "admitted_s": 0.0}
+        )
+        stages.append({"stage": "path_end", "elapsed_s": 0.0, "label": capture["label"]})
+    stages += [{"stage": stage, "elapsed_s": 0.0} for stage in scorer.REQUIRED_STAGES[5:]]
     return {
-        "evidence_level": "measured",
+        "protocol": dict(scorer.PROTOCOL),
+        "evidence_level": scorer.SYNTHETIC_EVIDENCE_LEVEL,
         "status": "incomplete",
         "failure_reasons": [],
         "driver_failure": None,
         "identities": identities,
         "runtime": runtime,
+        "schedule": dict(scorer.SCHEDULE),
+        "stage_times": stages,
         "session": session,
         "session_boundary_verification": {
             "pre": {"result": "verified"},
             "post": {"result": "verified"},
         },
         "termination": None,
-        "artifacts": [],
+        "artifacts": v2.artifact_records(root),
+        "run_context": {
+            "sha256": hashlib.sha256(ADMISSION_RAW).hexdigest(),
+            "source": "synthetic admission record",
+            "values": dict(ADMISSION),
+        },
+        "allocation_observation": {
+            "job_id": ADMISSION["authorized_job_id"],
+            "source": "synthetic",
+            "modules_in_order": ADMISSION["modules_in_order"],
+            "module_source": "synthetic",
+            "authority": "synthetic observation; authorizes nothing",
+        },
     }
+
+
+def score(result, root, **kwargs):
+    """The scorer, given the admission record's bytes unless told otherwise."""
+    kwargs.setdefault("admission", ADMISSION_RAW)
+    return scorer.score(result, root, **kwargs)
+
+
+def outcome(scored):
+    """Synthetic evidence is always labelled synthetic; its outcome is what is tested."""
+    assert scored["status"] == scorer.SYNTHETIC, "synthetic evidence presented as real"
+    return scored["synthetic_outcome"]
+
+
+def altered(result, path, value):
+    """A JSON copy of ``result`` with the field at ``path`` set to ``value``."""
+    copy = json.loads(json.dumps(result))
+    target = copy
+    for key in path[:-1]:
+        target = target[key]
+    target[path[-1]] = value
+    return copy
+
+
+def finalized(result, root, clock=None, termination=None):
+    """The driver's finalization, journaling into the result's stage times."""
+    clock = clock or v2.StageClock(time.time())
+    assert result["stage_times"].pop()["stage"] == "finalize_start"  # the driver marks it
+    clock.marks = result["stage_times"]
+    result["artifacts"] = []  # the driver lists the evidence files itself
+    return v2.finalize(result, root, clock, termination, ADMISSION_RAW)
+
+
+def rescore(tmp_path, root, name, *extra, admission=True):
+    """The scorer CLI on retained evidence: (exit code, report or None)."""
+    record = tmp_path / "admission-record.json"
+    if not record.exists():
+        record.write_bytes(ADMISSION_RAW)
+    output = tmp_path / f"{name}.json"
+    argv = ["--evidence-dir", str(root), "--output", str(output), *extra]
+    if admission:
+        argv += ["--admission-record", str(record)]
+    code = scorer.main(argv)
+    return code, (json.loads(output.read_bytes()) if output.exists() else None)
 
 
 def offsets(case, **deltas):
     """Add each delta to row 0, column 100 of the named execution's logits."""
     return {INDEX[f"{case}-{suffix}"]: [(0, 100, delta)] for suffix, delta in deltas.items()}
+
+
+def assert_pass_candidate(scored):
+    """The synthetic pass candidate: nothing failed, missing or unverified."""
+    detail = scored["fail"] + scored["missing"] + scored["integrity"]
+    assert outcome(scored) == scorer.PASS_PENDING, detail
+
+
+def assert_unresolved(scored, context=None):
+    """Missing or unverified evidence: UNRESOLVED, without any failure finding."""
+    unverified = scored["fail_findings_on_unverified_evidence"]
+    assert scored["fail"] == unverified == [], (context, scored["fail"], unverified)
+    assert outcome(scored) == scorer.UNRESOLVED, context
+
+
+def assert_failed(scored, context=None):
+    assert outcome(scored) == scorer.FAIL, (context, scored["missing"])
+
+
+CALL = ("calls", 0)
+
+
+def at(label, *path):
+    """The result path of a field in the named execution's capture."""
+    return ("session", "captures", INDEX[label], *path)
 
 
 def test_each_actual_generator_stops_after_its_first_step(tmp_path, generator, report):
@@ -227,6 +375,9 @@ def test_each_actual_generator_stops_after_its_first_step(tmp_path, generator, r
     for capture in captures:
         rows, quota = scorer.first_step_quota(capture["case_id"])
         call = capture["calls"][0]
+        # Every capture and call field the scorer requires is recorded.
+        assert set(scorer.CAPTURE_FIELDS) <= set(capture), capture["label"]
+        assert set(scorer.CALL_SPEC) <= set(call), capture["label"]
         assert capture["stop"] == "probe_stop" and capture["probe_complete"]
         assert capture["first_step_complete"] and capture["context_restored"]
         assert capture["instrumentation_error"] is None and capture["refusals"] == []
@@ -252,60 +403,88 @@ def test_each_actual_generator_stops_after_its_first_step(tmp_path, generator, r
             receipt = capture["prism_control_receipt"]
             assert receipt["error_code"] == "runtime_interrupted"
             assert receipt["usage"]["observed_model_calls"] == 1
-    scored = scorer.score(synthetic_result(session), root)
-    assert scored["status"] == scorer.SYNTHETIC, "synthetic evidence presented as real"
-    assert scored["synthetic_outcome"] == scorer.PASS_PENDING, scored["fail"] + scored["missing"]
+    scored = score(synthetic_result(session, root), root)
+    assert scored["evidence_kind"] == "synthetic qualification"
+    assert_pass_candidate(scored)
     for case in scored["cases"].values():
         for record in case["gates"].values():
             assert record["S"] == record["H"] == record["G"] == 0.0
             assert record["calibration_valid"] and record["violations"] == []
 
 
-SIDECARS = ("raw_logits", "candidate_confidence_fp64", "selection_confidence_fp64")
-# Fields the scorer does not read: result bookkeeping, then call diagnostics, copies of
-# the capture metadata, and an exception field whose absence matches a returned forward.
+# Redundant copies: optional, but a recorded copy must agree (see the copy checks in
+# test_recorded_values_outside_the_protocol_fail). status is the driver's summary.
 NOT_GATING = {
-    "artifacts",
     "status",
     *(
         f"calls.0.{key}"
         for key in (
-            "allocator",
-            "argmax_ties",
             "candidate_confidence",
             "case_id",
-            "confidence_layouts",
-            "diagnostic_candidate_confidence",
-            "diagnostic_candidate_ids",
-            "exception",
-            "first_step_observation",
             "label",
-            "near_tie_margins",
             "observed_candidate_ids",
             "path",
-            "processed_positions_on_return",
             "repetition",
-            "selection_boundary_ties",
-            "selection_observation",
         )
     ),
 }
+# Records entered key by key; any other record (hash maps, provenance records, the
+# allocation, the PRISM receipt) is compared or format-checked whole, so it is deleted
+# whole, as are lists.
+IDENTITY_RECORDS = ("oracle_six_file_manifest", "special_token_ids")
+RUNTIME_RECORDS = ("package_versions", "attention_backend", "deterministic_settings")
+RESULT_RECORDS = ("protocol", "schedule", "allocation_observation", "session_boundary_verification")
+CAPTURE_RECORDS = (
+    "request",
+    "identity_at_start",
+    "rng",
+    "context_before",
+    "context_after",
+    "observed_usage",
+)
+
+
+def key_paths(record, prefix):
+    """The path of every key in ``record`` and in the records nested inside it."""
+    paths = []
+    for key, value in record.items():
+        paths.append((*prefix, key))
+        if isinstance(value, dict):
+            paths += key_paths(value, (*prefix, key))
+    return paths
+
+
+def deletion_paths(result):
+    paths = [(key,) for key in result]
+    for name, records in (("identities", IDENTITY_RECORDS), ("runtime", RUNTIME_RECORDS)):
+        paths += [(name, key) for key in result[name]]
+        paths += [(name, key, inner) for key in records for inner in result[name][key]]
+    for name in RESULT_RECORDS:
+        paths += key_paths(result[name], (name,))
+    paths += [("run_context", key) for key in result["run_context"]]
+    paths += [("run_context", "values", key) for key in result["run_context"]["values"]]
+    session = result["session"]
+    paths += [("session", key) for key in session]
+    paths += key_paths(session["cases"], ("session", "cases"))
+    for label in ("short_final_block-O0", "empty_user-P1"):
+        capture = session["captures"][INDEX[label]]
+        paths += [at(label, key) for key in capture]
+        for name in CAPTURE_RECORDS:
+            paths += key_paths(capture[name], at(label, name))
+        paths += key_paths(capture["calls"][0], at(label, *CALL))
+    return paths
+
+
+def display(path):
+    return ".".join(map(str, path[3:] if path[:2] == ("session", "captures") else path))
 
 
 def test_absent_evidence_is_never_scored_as_a_failure(tmp_path, generator, report):
-    """Delete each recorded field in turn: never FAIL, and UNRESOLVED unless not gating."""
+    """Delete each recorded field in turn: never FAIL, and UNRESOLVED unless a copy."""
     _, root, session = run(tmp_path, generator, report)
-    result = json.loads(json.dumps(synthetic_result(session)))
-    assert scorer.score(result, root)["synthetic_outcome"] == scorer.PASS_PENDING
-    paths = [(key,) for key in result]
-    paths += [(key, field) for key in ("identities", "runtime") for field in result[key]]
-    for index in (INDEX["short_final_block-O0"], INDEX["empty_user-P1"]):
-        capture = result["session"]["captures"][index]
-        call = capture["calls"][0]
-        prefix = ("session", "captures", index)
-        paths += [(*prefix, key) for key in capture]
-        paths += [(*prefix, "calls", 0, key) for key in call]
-        paths += [(*prefix, "calls", 0, name, key) for name in SIDECARS for key in call[name]]
+    result = json.loads(json.dumps(synthetic_result(session, root)))
+    assert_pass_candidate(score(result, root))
+    paths = deletion_paths(result)
     failed, unnoticed = {}, set()
     for path in paths:
         damaged = json.loads(json.dumps(result))
@@ -313,13 +492,161 @@ def test_absent_evidence_is_never_scored_as_a_failure(tmp_path, generator, repor
         for key in path[:-1]:
             target = target[key]
         del target[path[-1]]
-        scored = scorer.score(damaged, root)
-        if scored["fail"]:
-            failed[path] = scored["fail"]
-        elif scored["synthetic_outcome"] == scorer.PASS_PENDING:
-            unnoticed.add(".".join(map(str, path[3:] if len(path) > 3 else path)))
+        scored = score(damaged, root)
+        findings = scored["fail"] + scored["fail_findings_on_unverified_evidence"]
+        if findings:
+            failed[display(path)] = findings
+        elif outcome(scored) == scorer.PASS_PENDING:
+            unnoticed.add(display(path))
+    assert len(paths) > 600, len(paths)
     assert failed == {}
     assert unnoticed == NOT_GATING
+
+
+def test_a_field_absent_from_every_capture_is_unresolved(tmp_path, generator, report):
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    for key in ("position_ids", "type_ids", "attention_mask", "near_tie_margins", "allocator"):
+        damaged = json.loads(json.dumps(result))
+        for capture in damaged["session"]["captures"]:
+            del capture["calls"][0][key]
+        assert_unresolved(score(damaged, root), key)
+
+
+def test_frozen_identities_absent_are_unresolved_and_other_values_fail(tmp_path, generator, report):
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    assert_pass_candidate(score(result, root))
+    for key, frozen in scorer.FROZEN_IDENTITIES.items():
+        assert_unresolved(score(altered(result, ("identities", key), None), root), key)
+        other = {"changed": 1} if isinstance(frozen, dict) else "0" * 64
+        assert_failed(score(altered(result, ("identities", key), other), root), key)
+    for key in scorer.IDENTITY_FORMATS:
+        assert_failed(score(altered(result, ("identities", key), []), root), key)
+    assert_failed(score(altered(result, ("identities", "prism_commit"), "abc"), root))
+    scored = score(altered(result, ("identities", "prism_tree_clean"), False), root)
+    assert "PRISM tree was not clean" in scored["fail"]
+
+
+def rebound(result, drop=(), **changes):
+    """``result`` as produced under an admission record with ``changes``: (result, bytes)."""
+    record = {k: v for k, v in {**ADMISSION, **changes}.items() if k not in drop}
+    raw = json.dumps(record, sort_keys=True).encode()
+    copy = json.loads(json.dumps(result))
+    copy["run_context"] = {
+        "sha256": hashlib.sha256(raw).hexdigest(),
+        "source": "synthetic admission record",
+        "values": record,
+    }
+    return copy, raw
+
+
+def test_launch_identities_bind_to_an_independent_admission_record(tmp_path, generator, report):
+    assert set(ADMISSION) == set(scorer.ADMISSION_FIELDS) == set(v2.REQUIRED_CONTEXT)
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    # Not bound to an identified admission record: missing, never FAIL.
+    for admission in (None, b"{}", b"[]", b"not json", ADMISSION_RAW + b" "):
+        assert_unresolved(score(result, root, admission=admission), admission)
+    # The run's identities, runtime or observed allocation against the record: FAIL.
+    for changes in (
+        {"prism_commit": "1" * 40},
+        {"prism_tree": "1" * 40},
+        {"authorized_job_id": "2.other"},
+        {"execution_allocation": {"nodes": 2}},
+        {"modules_in_order": ["other/1"]},
+        {"protocol_body_sha256": "0" * 64},
+        {"operational_addendum_sha256": "9" * 64},
+        {"v2_observer_sha256": "8" * 64},
+    ):
+        damaged, raw = rebound(result, **changes)
+        assert_failed(score(damaged, root, admission=raw), changes)
+    # A record without a field binds nothing for it.
+    damaged, raw = rebound(result, drop=("operational_addendum_sha256",))
+    scored = score(damaged, root, admission=raw)
+    assert_unresolved(scored)
+    assert any("admission record fields not recorded" in item for item in scored["missing"])
+    # Run-context values that differ from the bytes they hash: FAIL.
+    damaged, raw = rebound(result)
+    damaged["run_context"]["values"]["authorized_job_id"] = "2.other"
+    assert_failed(score(damaged, root, admission=raw))
+    # Another scorer named by run and record alike is a tool mismatch, not a finding;
+    # a run under a scorer other than the admitted one is FAIL.
+    named = altered(result, ("identities", "v2_scorer_sha256"), "8" * 64)
+    damaged, raw = rebound(named, v2_scorer_sha256="8" * 64)
+    assert_unresolved(score(damaged, root, admission=raw))
+    damaged, raw = rebound(result, v2_scorer_sha256="8" * 64)
+    assert_failed(score(damaged, root, admission=raw))
+
+
+def test_recorded_values_outside_the_protocol_fail(tmp_path, generator, report):
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    rows, _ = scorer.first_step_quota("short_final_block")
+    call = at("short_final_block-O1", *CALL)
+    for path, value in (
+        (("protocol", "version"), "v2.0"),
+        (("runtime", "dtype"), "float16"),
+        (("runtime", "deterministic_settings", "algorithms_enabled"), True),
+        (("runtime", "attention_backend", "effective_hf_attn_implementation"), "eager"),
+        ((*call, "model_entry", "deterministic_algorithms"), True),
+        ((*call, "attention_backend", "effective_hf_attn_implementation"), "eager"),
+        # Diagnostics are recomputed from the verified logits and candidate file.
+        ((*call, "argmax_ties"), [[0]] * rows),
+        ((*call, "diagnostic_candidate_ids"), [0] * rows),
+        ((*call, "diagnostic_candidate_confidence"), [0.5] * rows),
+        ((*call, "near_tie_margins", "argmax"), [0.0] * rows),
+        (
+            (*call, "near_tie_margins", "selection_boundary"),
+            {"kth": 0.5, "next": 0.25, "gap": 0.25},
+        ),
+        ((*call, "selection_boundary_ties"), [0]),
+        # Redundant copies are optional, but a recorded copy must agree.
+        ((*call, "candidate_confidence"), [0.5] * rows),
+        ((*call, "observed_candidate_ids"), [0] * rows),
+        ((*call, "label"), "empty_user-O1"),
+        ((*call, "case_id"), "empty_user"),
+        ((*call, "path"), "prism"),
+        ((*call, "repetition"), 0),
+        # The runtime's RNG receipts are required, and each must agree with its capture.
+        (("runtime", "seed_and_rng_state_hashes", 0, "state_sha256s", "cpu"), "0" * 64),
+    ):
+        assert_failed(score(altered(result, path, value), root), path[-1])
+    # Only an observed binding change fails; an interrupted or skipped check is missing.
+    for path, value, failing in (
+        (("session_boundary_verification", "pre"), {"result": "failed: CheckpointError: x"}, True),
+        (("session_boundary_verification", "post"), "failed: CheckpointError: x", True),
+        (("session_boundary_verification", "post"), {"result": "error: OSError: x"}, False),
+        (
+            ("session_boundary_verification", "post"),
+            "skipped: termination requested (SIGTERM)",
+            False,
+        ),
+        (
+            ("session_boundary_verification", "post"),
+            {"result": "interrupted before completion", "start_s": 1.0},
+            False,
+        ),
+        ((*call, "binding_checks", "before"), "failed: CheckpointError: x", True),
+        ((*call, "binding_checks", "after"), "error: TerminationRequested: SIGTERM", False),
+    ):
+        scored = score(altered(result, path, value), root)
+        (assert_failed if failing else assert_unresolved)(scored, (path[-1], value))
+    # Synthetic evidence is never scored as a measured run.
+    for level in (scorer.MEASURED_EVIDENCE_LEVEL, "proposed", None):
+        assert_unresolved(score(altered(result, ("evidence_level",), level), root), level)
+    scored = score(altered(result, ("runtime", "device_type"), "xpu"), root)
+    assert scored["evidence_kind"] == "unadmitted runtime"
+    assert_failed(scored)  # the captures were bound on the CPU
+
+
+def test_the_measured_runtime_identity_on_cpu_is_not_admitted(tmp_path, generator, report):
+    bound = make_bound(report, Plan(), runtime_id=scorer.MEASURED_RUNTIME_ID)
+    _, root, session = run(tmp_path, generator, report, bound=bound)
+    scored = score(synthetic_result(session, root), root)
+    assert scored["evidence_kind"] == "unadmitted runtime"
+    assert_unresolved(scored)
+    assert any("neither admitted nor synthetic" in item for item in scored["missing"])
 
 
 def test_first_forward_matches_the_v1_runner_first_call(tmp_path, generator, report):
@@ -356,37 +683,37 @@ def test_same_repetition_pairs_pass_while_a_cross_repetition_pair_fails(
     case = "short_final_block"
     plan = Plan(offsets(case, O1=0.0625, P0=0.125, P1=0.1875))
     _, root, session = run(tmp_path, generator, report, plan)
-    scored = scorer.score(synthetic_result(session), root)
+    scored = score(synthetic_result(session, root), root)
     record = scored["cases"][case]["gates"]["logits"]
     assert (record["S"], record["T"], record["H"]) == (0.0625, 0.125, 0.0625)
     assert record["pairs"]["G:P0-O0"]["max_abs"] == record["T"]  # exactly T passes
     assert record["pairs"]["G:P1-O1"]["max_abs"] == record["T"]
     assert [v["pair"] for v in record["violations"]] == ["G:P1-O0"]
     assert record["pairs"]["G:P1-O0"]["location"] == [0, 100]
-    assert scored["status"] == scorer.SYNTHETIC and scored["synthetic_outcome"] == scorer.FAIL
+    assert_failed(scored)
     assert scored["cases"]["empty_user"]["fail"] == []
 
 
 def test_prism_self_disagreement_fails(tmp_path, generator, report):
     plan = Plan(offsets("short_final_block", P1=0.5))
     _, root, session = run(tmp_path, generator, report, plan)
-    scored = scorer.score(synthetic_result(session), root)
+    scored = score(synthetic_result(session, root), root)
     record = scored["cases"]["short_final_block"]["gates"]["logits"]
     assert record["H"] == 0.5 and record["T"] == 0.04
     assert "H" in [v["pair"] for v in record["violations"]]
-    assert scored["synthetic_outcome"] == scorer.FAIL
+    assert_failed(scored)
 
 
 def test_invalid_calibration_without_an_observed_failure_is_unresolved(tmp_path, generator, report):
     case = "empty_user"  # 2B for logits is 0.453125
     plan = Plan(offsets(case, O1=0.5, P0=0.25, P1=0.25))
     _, root, session = run(tmp_path, generator, report, plan)
-    scored = scorer.score(synthetic_result(session), root)
+    scored = score(synthetic_result(session, root), root)
     record = scored["cases"][case]["gates"]["logits"]
     assert record["S"] == 0.5 and record["calibration_valid"] is False
     assert record["limit_applied"] == 0.453125 and record["violations"] == []
     assert any("calibration invalid" in item for item in scored["missing"])
-    assert scored["fail"] == [] and scored["synthetic_outcome"] == scorer.UNRESOLVED
+    assert_unresolved(scored)
 
 
 @pytest.mark.parametrize("suffix", ["O0", "P0"])
@@ -395,9 +722,9 @@ def test_nonfinite_logits_fail_on_either_path(tmp_path, generator, report, suffi
     _, root, session = run(tmp_path, generator, report, plan)
     capture = session["captures"][INDEX[f"short_final_block-{suffix}"]]
     assert not capture["probe_complete"] and len(plan.modes) == 8
-    scored = scorer.score(synthetic_result(session), root)
+    scored = score(synthetic_result(session, root), root)
     assert any("nonfinite" in item for item in scored["fail"]), scored["fail"]
-    assert scored["synthetic_outcome"] == scorer.FAIL
+    assert_failed(scored)
 
 
 def test_hook_added_after_binding_is_refused_before_any_forward(tmp_path, generator, report):
@@ -411,8 +738,7 @@ def test_hook_added_after_binding_is_refused_before_any_forward(tmp_path, genera
     assert plan.modes == []
     for capture in session["captures"]:
         assert capture["binding_checks_without_forward"]["before"].startswith("failed")
-    scored = scorer.score(synthetic_result(session), root)
-    assert scored["synthetic_outcome"] == scorer.FAIL
+    assert_failed(score(synthetic_result(session, root), root))
 
 
 def test_global_module_hook_is_recorded_and_fails(tmp_path, generator, report):
@@ -423,8 +749,12 @@ def test_global_module_hook_is_recorded_and_fails(tmp_path, generator, report):
         handle.remove()
     for capture in session["captures"]:
         assert capture["calls"][0]["global_module_hooks"]["_global_forward_hooks"] == 1
-    scored = scorer.score(synthetic_result(session), root)
-    assert scored["synthetic_outcome"] == scorer.FAIL
+    assert_failed(score(synthetic_result(session, root), root))
+
+
+def test_every_recorded_hook_registry_exists_in_this_torch():
+    assert v2._GLOBAL_HOOK_REGISTRIES == scorer.GLOBAL_HOOK_REGISTRIES
+    assert set(v2.global_module_hooks()) == set(scorer.GLOBAL_HOOK_REGISTRIES)
 
 
 def test_second_invocation_is_refused_unexecuted_without_the_stop(
@@ -441,8 +771,7 @@ def test_second_invocation_is_refused_unexecuted_without_the_stop(
         assert capture["exception"].startswith("SecondInvocationRefused")
         assert capture["first_step_complete"] and not capture["probe_complete"]
     assert sys.gettrace() is None
-    scored = scorer.score(synthetic_result(session), root)
-    assert scored["fail"] == [] and scored["synthetic_outcome"] == scorer.UNRESOLVED
+    assert_unresolved(score(synthetic_result(session, root), root))
 
 
 class Ticks:
@@ -467,8 +796,7 @@ def test_admission_deadline_refuses_the_forward_and_stops_the_session(tmp_path, 
     assert first["refusals"] == ["stop-admission deadline"]
     assert first["exception"].startswith("AdmissionClosed")
     assert session["stopped_early"].startswith("short_final_block-P0 not started")
-    scored = scorer.score(synthetic_result(session), root)
-    assert scored["synthetic_outcome"] == scorer.UNRESOLVED
+    assert_unresolved(score(synthetic_result(session, root), root))
 
 
 def test_sigterm_mid_forward_keeps_partial_evidence_then_finalizes(tmp_path, generator, report):
@@ -490,72 +818,292 @@ def test_sigterm_mid_forward_keeps_partial_evidence_then_finalizes(tmp_path, gen
     interrupted = session["captures"][2]
     assert interrupted["exception"] == "TerminationRequested: SIGTERM"
     assert (root / "short_final_block-P1-trace.json").is_file()
-    result = synthetic_result(session)
-    v2.finalize(result, root, v2.StageClock(time.time()), termination)
+    result = synthetic_result(session, root)
+    receipt = finalized(result, root, termination=termination)
     assert result["termination"] == "SIGTERM" and result["status"] == "synthetic-qualification-only"
-    assert result["screen_score"]["synthetic_outcome"] == scorer.UNRESOLVED, result["screen_score"][
-        "fail"
-    ]
-    manifest = json.loads((root / "artifact-manifest.json").read_bytes())
+    assert_unresolved(result["screen_score"])
+    assert receipt["termination"] == "SIGTERM" and receipt["complete_within_deadline"] is False
+    manifest = json.loads((root / scorer.MANIFEST).read_bytes())
     listed = {item["relative_path"] for item in manifest["files"]}
     assert "result.json" in listed and "short_final_block-P1-trace.json" in listed
-    assert listed == {path.name for path in root.iterdir()} - {"artifact-manifest.json"}
-    output = tmp_path / "rescore.json"
-    assert scorer.main(["--evidence-dir", str(root), "--output", str(output)]) == 2
-    rescored = json.loads(output.read_bytes())
-    assert rescored["status"] == scorer.SYNTHETIC and rescored["embedded_status_matches"]
+    assert listed == {path.name for path in root.iterdir()} - {scorer.MANIFEST, scorer.RECEIPT}
+    code, rescored = rescore(tmp_path, root, "rescore")
+    assert code == 2 and rescored["embedded_status_matches"]
+    assert_unresolved(rescored)
+    assert "finalization receipt records termination 'SIGTERM'" in rescored["missing"]
 
 
-def test_scorer_cli_reports_tampered_evidence_unresolved(tmp_path, generator, report):
+def flip_first_byte(path):
+    original = path.read_bytes()
+    path.write_bytes(bytes([original[0] ^ 1]) + original[1:])
+    return original
+
+
+def test_independent_rescore_reproduces_the_embedded_outcome(tmp_path, generator, report):
     _, root, session = run(tmp_path, generator, report)
-    result = synthetic_result(session)
-    v2.finalize(result, root, v2.StageClock(time.time()), None)
-    assert result["screen_score"]["synthetic_outcome"] == scorer.PASS_PENDING
-    # An independent rescore of the retained bytes reproduces the embedded outcome;
-    # synthetic evidence never exits 3, the pass-candidate code.
-    output = tmp_path / "rescore-clean.json"
-    assert scorer.main(["--evidence-dir", str(root), "--output", str(output)]) == 2
-    clean = json.loads(output.read_bytes())
-    assert clean["synthetic_outcome"] == scorer.PASS_PENDING and clean["embedded_status_matches"]
-    assert clean["fail"] == clean["missing"] == clean["unlisted_files"] == []
-    logits = root / "empty_user-P1-0-logits.bin"
-    original = logits.read_bytes()
-    raw = bytearray(original)
-    raw[0] ^= 1
-    logits.write_bytes(bytes(raw))
-    output = tmp_path / "rescore.json"
-    assert scorer.main(["--evidence-dir", str(root), "--output", str(output)]) == 2
-    rescored = json.loads(output.read_bytes())
-    assert rescored["status"] == scorer.SYNTHETIC and rescored["embedded_status_matches"] is False
-    assert rescored["synthetic_outcome"] == scorer.UNRESOLVED and rescored["fail"] == []
-    mismatch = "evidence integrity: manifest integrity mismatch: {}"
-    assert mismatch.format("empty_user-P1-0-logits.bin") in rescored["missing"]
-    # Altered bytes that would show a violation do not support a FAIL either.
-    logits.write_bytes(original)
-    altered = json.loads((root / "result.json").read_bytes())
-    altered["session"]["captures"][0]["calls"][0]["transfer_quota"] = 3
-    (root / "result.json").write_text(json.dumps(altered))
-    output = tmp_path / "rescore-altered.json"  # the scorer never overwrites a report
-    assert scorer.main(["--evidence-dir", str(root), "--output", str(output)]) == 2
-    rescored = json.loads(output.read_bytes())
-    assert rescored["fail"] == ["short_final_block-O0: first-step quota 3 != frozen 2"]
-    assert rescored["fail_findings_on_unverified_evidence"] is True
-    assert rescored["synthetic_outcome"] == scorer.UNRESOLVED
-    assert mismatch.format("result.json") in rescored["missing"]
+    result = synthetic_result(session, root)
+    receipt = finalized(result, root)
+    assert receipt["complete_within_deadline"] is True and receipt["termination"] is None
+    assert result["status"] == "synthetic-qualification-only"
+    assert_pass_candidate(result["screen_score"])
+    # Synthetic evidence never exits 3, the pass-candidate code.
+    code, clean = rescore(tmp_path, root, "clean")
+    assert code == 2 and clean["embedded_status_matches"]
+    assert_pass_candidate(clean)
+    assert clean["unlisted_files"] == clean["external_files"] == []
+    # Without the launch packet's admission record nothing binds the launch identities.
+    code, unbound = rescore(tmp_path, root, "unbound", admission=False)
+    assert_unresolved(unbound)
+    assert any("not bound" in item for item in unbound["missing"])
+    # A file outside the manifest is unverified unless identified as an external log.
+    (root / "pbs-job.log").write_text("synthetic scheduler log\n")
+    code, unlisted = rescore(tmp_path, root, "unlisted")
+    assert_unresolved(unlisted)
+    assert unlisted["integrity"] == ["unlisted file: pbs-job.log"]
+    code, external = rescore(tmp_path, root, "external", "--external-file", "pbs-job.log")
+    assert_pass_candidate(external)
+    assert external["external_files"] == external["unlisted_files"] == ["pbs-job.log"]
+    (root / "pbs-job.log").unlink()
+    # Neither the report nor the admission record may be inside the evidence.
     inside = root / "inside.json"
     assert scorer.main(["--evidence-dir", str(root), "--output", str(inside)]) == 2
     assert not inside.exists()
-    (root / "artifact-manifest.json").unlink()
-    unscored = tmp_path / "unscored.json"
-    assert scorer.main(["--evidence-dir", str(root), "--output", str(unscored)]) == 2
-    assert json.loads(unscored.read_bytes())["status"] == scorer.UNRESOLVED
+    staged = root / "admission-record.json"
+    staged.write_bytes(ADMISSION_RAW)
+    output = tmp_path / "staged.json"
+    argv = ["--evidence-dir", str(root), "--output", str(output), "--admission-record", str(staged)]
+    assert scorer.main(argv) == 2 and not output.exists()
+    staged.unlink()
+
+
+def test_tampered_evidence_is_unresolved(tmp_path, generator, report):
+    _, root, session = run(tmp_path, generator, report)
+    finalized(synthetic_result(session, root), root)
+    logits = root / "empty_user-P1-0-logits.bin"
+    original = flip_first_byte(logits)
+    code, rescored = rescore(tmp_path, root, "tampered")
+    assert code == 2 and rescored["embedded_status_matches"] is False
+    assert_unresolved(rescored)
+    assert "manifest integrity mismatch: empty_user-P1-0-logits.bin" in rescored["integrity"]
+    logits.write_bytes(original)
+    # Altered bytes that would show a violation do not support a FAIL either.
+    retained = json.loads((root / "result.json").read_bytes())
+    retained["session"]["captures"][0]["calls"][0]["transfer_quota"] = 3
+    (root / "result.json").write_text(json.dumps(retained))
+    code, rescored = rescore(tmp_path, root, "altered")
+    assert rescored["fail"] == [] and outcome(rescored) == scorer.UNRESOLVED
+    quota = "short_final_block-O0: first-step quota 3 != frozen 2"
+    assert quota in rescored["fail_findings_on_unverified_evidence"]
+    assert "manifest integrity mismatch: result.json" in rescored["integrity"]
+    assert "finalization receipt mismatch: result.json" in rescored["integrity"]
+    (root / scorer.MANIFEST).unlink()
+    code, unscored = rescore(tmp_path, root, "unscored")
+    assert code == 2 and unscored["status"] == scorer.UNRESOLVED
+    assert unscored["evidence_kind"] == "unscored"
+
+
+QUOTA_FAIL = "short_final_block-O0: first-step quota 3 != frozen 2"
+
+
+def with_quota(result, quota):
+    return altered(result, at("short_final_block-O0", *CALL, "transfer_quota"), quota)
+
+
+def test_a_verified_failure_stands_beside_unrelated_integrity_problems(tmp_path, generator, report):
+    _, root, session = run(tmp_path, generator, report)
+    result = with_quota(synthetic_result(session, root), 3)
+    finalized(result, root)
+    assert QUOTA_FAIL in result["screen_score"]["fail"]
+    flip_first_byte(root / "empty_user-P1-0-logits.bin")
+    (root / "pbs-job.log").write_text("synthetic scheduler log\n")
+    code, rescored = rescore(tmp_path, root, "failed")
+    assert code == 2 and rescored["embedded_status_matches"]
+    assert_failed(rescored)
+    assert QUOTA_FAIL in rescored["fail"]
+    assert "manifest integrity mismatch: empty_user-P1-0-logits.bin" in rescored["integrity"]
+    assert "unlisted file: pbs-job.log" in rescored["integrity"]
+
+
+def test_deleted_mask_files_leave_the_screen_unresolved(tmp_path, generator, report):
+    _, root, session = run(tmp_path, generator, report)
+    masks = sorted(root.glob("*-mask.bin"))
+    assert len(masks) == len(LABELS)
+    # Deleted before finalization: the call records name files that were never hashed.
+    early = tmp_path / "early"
+    shutil.copytree(root, early)
+    for path in early.glob("*-mask.bin"):
+        path.unlink()
+    result = synthetic_result(session, early)
+    finalized(result, early)
+    assert_unresolved(result["screen_score"])
+    code, rescored = rescore(tmp_path, early, "early")
+    assert_unresolved(rescored)
+    # Deleted after finalization: the manifest names files that are gone.
+    finalized(synthetic_result(session, root), root)
+    for path in masks:
+        path.unlink()
+    code, rescored = rescore(tmp_path, root, "late")
+    assert_unresolved(rescored)
+    unreadable = [item for item in rescored["integrity"] if "manifest file unreadable" in item]
+    assert len(unreadable) == len(LABELS)
+
+
+def scoring_with(monkeypatch, effect):
+    """Run ``effect`` as each scoring starts: the driver's, then the re-score's."""
+    real = scorer.score
+
+    def scoring(*args, **kwargs):
+        effect()
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(scorer, "score", scoring)
+
+
+@pytest.mark.parametrize("quota", [2, 3])
+def test_finalization_past_its_deadline_leaves_no_pass(
+    tmp_path, generator, report, monkeypatch, quota
+):
+    _, root, session = run(tmp_path, generator, report)
+    result = with_quota(synthetic_result(session, root), quota)
+    origin, now = 1_000_000.0, [0.0]
+    clock = v2.StageClock(origin, wall=lambda: origin + 3299.0, monotonic=lambda: now[0])
+    scoring_with(monkeypatch, lambda: now.__setitem__(0, 2.0))
+    receipt = finalized(result, root, clock=clock)
+    assert (receipt["finalize_start_s"], receipt["completed_s"]) == (3299.0, 3301.0)
+    assert receipt["complete_within_deadline"] is False
+    assert "finalization scored at 3301.000s, past finalize_by_s 3300s" in result["failure_reasons"]
+    # A missed deadline prevents a pass; a verified FAIL stands.
+    expected = scorer.UNRESOLVED if quota == 2 else scorer.FAIL
+    assert outcome(result["screen_score"]) == expected
+    code, rescored = rescore(tmp_path, root, "late")
+    assert code == 2 and rescored["embedded_status_matches"]
+    assert outcome(rescored) == expected
+    assert "finalization completed at 3301.0s, not by 3300s" in rescored["missing"]
+
+
+def test_a_signal_during_finalization_leaves_no_pass(tmp_path, generator, report, monkeypatch):
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    termination = v2.Termination()
+    scoring_with(monkeypatch, lambda: termination._handle(signal.SIGTERM, None))
+    receipt = finalized(result, root, termination=termination)  # deferred, never raised
+    assert receipt["termination"] == "SIGTERM" and receipt["complete_within_deadline"] is False
+    assert result["termination"] == "SIGTERM"
+    assert "termination during finalization: SIGTERM" in result["failure_reasons"]
+    assert_unresolved(result["screen_score"])
+    code, rescored = rescore(tmp_path, root, "signalled")
+    assert code == 2 and rescored["embedded_status_matches"]
+    assert_unresolved(rescored)
+
+
+def test_a_missing_or_altered_receipt_leaves_no_pass(tmp_path, generator, report):
+    _, root, session = run(tmp_path, generator, report)
+    finalized(synthetic_result(session, root), root)
+    path = root / scorer.RECEIPT
+    original = json.loads(path.read_bytes())
+    for name, receipt in (
+        ("late", {**original, "complete_within_deadline": False}),
+        ("signal", {**original, "termination": "SIGTERM"}),
+        ("result", {**original, "result_sha256": "0" * 64}),
+        ("manifest", {**original, "manifest_sha256": "0" * 64}),
+        ("unrecorded", {k: v for k, v in original.items() if k != "termination"}),
+    ):
+        path.write_text(json.dumps(receipt))
+        code, rescored = rescore(tmp_path, root, name)
+        assert code == 2
+        assert_unresolved(rescored, name)
+    path.unlink()
+    code, rescored = rescore(tmp_path, root, "absent")
+    assert_unresolved(rescored)
+    assert "finalization receipt absent: finalization did not complete" in rescored["missing"]
+
+
+def test_a_scorer_error_is_unresolved_not_a_failure(tmp_path, monkeypatch):
+    def broken(*args, **kwargs):
+        raise RuntimeError("synthetic scorer defect")
+
+    root = tmp_path / "evidence"
+    root.mkdir()
+    monkeypatch.setattr(scorer, "evaluate", broken)
+    output = tmp_path / "report.json"
+    assert scorer.main(["--evidence-dir", str(root), "--output", str(output)]) == 2
+    assert not output.exists()
+    monkeypatch.setattr(scorer, "score", broken)
+    result = {"failure_reasons": [], "artifacts": []}
+    receipt = v2.finalize(result, root, v2.StageClock(time.time()), None)
+    assert (
+        result["status"] == "unresolved" and result["screen_score"]["evidence_kind"] == "unscored"
+    )
+    assert result["screen_score"]["missing"] == [
+        "scorer error: RuntimeError: synthetic scorer defect"
+    ]
+    assert receipt["complete_within_deadline"] is True  # completion alone is not a pass
+
+
+def test_binding_outcomes_distinguish_failures_from_errors():
+    assert v2.check_outcome(CheckpointError("x")) == "failed: CheckpointError: x"
+    assert v2.check_outcome(OSError("x")) == "error: OSError: x"
+    signalled = v2.check_outcome(v2.TerminationRequested("SIGTERM"))
+    assert signalled == "error: TerminationRequested: SIGTERM"
+
+
+def test_session_end_verification_records_each_outcome():
+    origin, now, calls = 1_000_000.0, [0.0], []
+
+    def bound(error=None):
+        def verify_binding(*, full):
+            calls.append(full)
+            now[0] += 1.0
+            if error is not None:
+                raise error
+
+        return types.SimpleNamespace(verify_binding=verify_binding)
+
+    def post(checked, offset=100.0, termination=None):
+        clock = v2.StageClock(origin, wall=lambda: origin + offset, monotonic=lambda: now[0])
+        result = {"session_boundary_verification": {"post": "unobserved"}}
+        v2.verify_session_end(checked, clock, result, termination)
+        recorded = result["session_boundary_verification"]["post"]
+        return recorded, [mark["stage"] for mark in clock.marks]
+
+    stages = ["post_session_full_verification_start", "post_session_full_verification_end"]
+    assert post(bound()) == ({"result": "verified", "start_s": 100.0, "end_s": 101.0}, stages)
+    assert post(bound(), offset=3060.0)[0]["result"] == "verified"  # exactly the deadline
+    record, _ = post(bound(CheckpointError("changed")))
+    assert record == {
+        "result": "failed: CheckpointError: changed",
+        "start_s": 100.0,
+        "end_s": 101.0,
+    }
+    assert post(bound(OSError("disk")))[0]["result"] == "error: OSError: disk"
+    assert calls == [True] * 4
+    # Not started: past the start deadline or after a signal.
+    record, marks = post(bound(), offset=3060.5)
+    assert record == "skipped: 3060.500s is past the final-verification start deadline"
+    assert marks == stages[:1]
+    termination = v2.Termination()
+    termination.requested = "SIGTERM"
+    assert post(bound(), termination=termination) == (
+        "skipped: termination requested (SIGTERM)",
+        [],
+    )
+    assert calls == [True] * 4
+    # A signal during the check is recorded as an error and then raised.
+    clock = v2.StageClock(origin, wall=lambda: origin + 100.0, monotonic=lambda: now[0])
+    result = {"session_boundary_verification": {"post": "unobserved"}}
+    with pytest.raises(v2.TerminationRequested):
+        v2.verify_session_end(bound(v2.TerminationRequested("SIGTERM")), clock, result, None)
+    assert result["session_boundary_verification"]["post"] == {
+        "result": "error: TerminationRequested: SIGTERM",
+        "start_s": 100.0,
+    }
 
 
 def test_stage_clock_admits_until_exactly_the_stop_admission_deadline():
     origin, now = 1_000_000.0, [0.0]
     clock = v2.StageClock(origin, wall=lambda: origin + 100.0, monotonic=lambda: now[0])
     now[0] = 2599.999
-    clock.admit_forward()  # 2699.999 s after the job-start origin
+    assert clock.admit_forward() == pytest.approx(2699.999)  # after the job-start origin
     now[0] = 2600.0
     with pytest.raises(v2.AdmissionClosed):
         clock.admit_forward()  # exactly 2700 s is closed
@@ -616,49 +1164,16 @@ def write_inputs(tmp_path, context):
 
 
 def reviewed_context(**overrides):
-    context = {key: f"synthetic {key}" for key in v2.REQUIRED_CONTEXT}
-    context.update(v2.code_hashes())
-    context.update(
-        modules_in_order=["frameworks/2025.3.1"],
-        execution_allocation={"nodes": 1},
-        authorized_job_id="1.synthetic",
-    )
-    context.pop("v1_evaluator_sha256")
-    context.update(overrides)
-    return context
+    """The synthetic admission record, staged as the launch packet's private context."""
+    return {**ADMISSION, **overrides}
 
 
-@pytest.mark.parametrize(
-    ("context", "environment", "device", "code", "reason"),
-    [
-        (
-            {"v2_observer_sha256": "0" * 64},
-            {},
-            "xpu:0",
-            2,
-            "EvidenceError: executing v2_observer_sha256 differs",
-        ),
-        ({}, {}, "xpu:0", 2, "EvidenceError: observed PBS allocation/module evidence"),
-        (
-            {},
-            {"PBS_JOBID": "2.other", "LOADEDMODULES": "frameworks/2025.3.1"},
-            "xpu:0",
-            1,
-            "CheckpointError: observed allocation/modules differ",
-        ),
-        (
-            {},
-            {"PBS_JOBID": "1.synthetic", "LOADEDMODULES": "frameworks/2025.3.1"},
-            "cpu",
-            2,
-            "UnsupportedRuntimeError: frozen Aurora screen requires explicit indexed xpu:N",
-        ),
-    ],
-)
-def test_execute_records_a_scored_result_for_each_admission_refusal(
-    tmp_path, monkeypatch, context, environment, device, code, reason
-):
-    monkeypatch.setattr(v1, "_git", lambda *args: "" if args[0] == "status" else "0" * 40)
+ALLOCATED = {"PBS_JOBID": "1.synthetic", "LOADEDMODULES": "frameworks/2025.3.1"}
+
+
+def execute_refused(tmp_path, monkeypatch, context, environment, device):
+    """The driver on synthetic inputs: (exit code, argv, output directory)."""
+    monkeypatch.setattr(v1, "_git", lambda *args: "" if args[0] == "status" else COMMIT)
     for name in ("PBS_JOBID", "LOADEDMODULES"):
         monkeypatch.delenv(name, raising=False)
     for name, value in environment.items():
@@ -669,19 +1184,69 @@ def test_execute_records_a_scored_result_for_each_admission_refusal(
         *("--output-dir", str(output), "--device", device, "--dtype", "bfloat16"),
         *("--deadline-origin-epoch-s", repr(time.time())),
     ]
-    assert v2.main(argv) == code
+    return v2.main(argv), argv, output
+
+
+def assert_refusal_finalized(output, code, reason):
     result = json.loads((output / "result.json").read_bytes())
-    assert result["failure_reasons"][0].startswith(reason)
+    assert result["failure_reasons"][0].startswith(reason), result["failure_reasons"]
     assert result["evidence_level"] == "proposed" and result["session"]["captures"] == []
     assert result["status"] == ("fail" if code == 1 else "unresolved")
     assert result["screen_score"]["status"] == (scorer.FAIL if code == 1 else scorer.UNRESOLVED)
-    manifest = json.loads((output / "artifact-manifest.json").read_bytes())
+    assert result["screen_score"]["evidence_kind"] == "admitted runtime"
+    manifest = json.loads((output / scorer.MANIFEST).read_bytes())
     assert {item["relative_path"] for item in manifest["files"]} == {
         "session-journal.jsonl",
         "result.json",
     }
     stages = [json.loads(line)["stage"] for line in (output / "session-journal.jsonl").open()]
     assert stages == ["admitted", "finalize_start"]
+    receipt = json.loads((output / scorer.RECEIPT).read_bytes())
+    assert receipt["complete_within_deadline"] is True and receipt["termination"] is None
+    return result
+
+
+@pytest.mark.parametrize(
+    ("context", "environment", "device", "code", "reason"),
+    [
+        # Executing code or commit other than the admitted one: refused, and FAIL.
+        (
+            {"v2_observer_sha256": "0" * 64},
+            {},
+            "xpu:0",
+            1,
+            "EvidenceError: executing v2_observer_sha256 differs",
+        ),
+        (
+            {"prism_commit": "1" * 40},
+            {},
+            "xpu:0",
+            1,
+            "EvidenceError: executing prism_commit differs",
+        ),
+        ({}, {}, "xpu:0", 2, "EvidenceError: observed PBS allocation/module evidence"),
+        (
+            {},
+            {**ALLOCATED, "PBS_JOBID": "2.other"},
+            "xpu:0",
+            1,
+            "CheckpointError: observed allocation/modules differ",
+        ),
+        (
+            {},
+            ALLOCATED,
+            "cpu",
+            2,
+            "UnsupportedRuntimeError: frozen Aurora screen requires explicit indexed xpu:N",
+        ),
+    ],
+)
+def test_execute_records_a_scored_result_for_each_admission_refusal(
+    tmp_path, monkeypatch, context, environment, device, code, reason
+):
+    exit_code, argv, output = execute_refused(tmp_path, monkeypatch, context, environment, device)
+    assert exit_code == code
+    assert_refusal_finalized(output, code, reason)
     # No overwrite or retry into the same directory, and no partial-evidence reuse.
     with pytest.raises(v1.EvidenceError, match="no overwrite"):
         v2.execute(v2.parser().parse_args(argv))
@@ -692,6 +1257,28 @@ def test_execute_records_a_scored_result_for_each_admission_refusal(
     with pytest.raises(v1.EvidenceError, match="partial prior evidence"):
         v2.execute(v2.parser().parse_args(argv))
     assert sorted(path.name for path in partial.iterdir()) == ["short_final_block-O0-0-logits.bin"]
+    # A receipt left alone by an earlier finalization is a prior result too.
+    stale = tmp_path / "stale"
+    stale.mkdir()
+    (stale / scorer.RECEIPT).write_text("{}\n")
+    argv[argv.index(str(partial))] = str(stale)
+    with pytest.raises(v1.EvidenceError, match="no overwrite"):
+        v2.execute(v2.parser().parse_args(argv))
+    assert sorted(path.name for path in stale.iterdir()) == [scorer.RECEIPT]
+
+
+def test_execute_refuses_an_unrecordable_hook_registry_before_the_checkpoint_loads(
+    tmp_path, monkeypatch
+):
+    present = {name: 0 for name in scorer.GLOBAL_HOOK_REGISTRIES[1:]}
+    monkeypatch.setattr(v2, "verify_manifest", lambda *args, **kwargs: {})
+    monkeypatch.setattr(v2, "require_import_runtime", lambda device: None)
+    monkeypatch.setattr(v2, "global_module_hooks", lambda: present)
+    code, _, output = execute_refused(tmp_path, monkeypatch, {}, ALLOCATED, "xpu:0")
+    assert code == 2
+    reason = "UnsupportedRuntimeError: torch lacks a module hook registry the screen records"
+    result = assert_refusal_finalized(output, code, reason)
+    assert "device_identity" not in result["runtime"]
 
 
 def test_execute_refuses_output_inside_an_input(tmp_path):

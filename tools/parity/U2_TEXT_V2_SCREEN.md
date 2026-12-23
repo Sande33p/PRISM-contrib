@@ -1,71 +1,170 @@
 # U2 BF16 first-step screen (protocol v2.1): qualification, runtime account, operations
 
-**Status.** Candidate package for Evaluation's independent review and the v2.1 freeze
-check. It is not a result. It awards no acceptance, freezes nothing and authorizes no
-job; neither the driver nor the scorer can self-award acceptance.
+**Status.** Candidate package, revision 2, for Evaluation's re-review and the v2.1 freeze
+check. Review r1 of revision 1 (`4f43a8a`) requested changes, findings F1–F5; section 3
+maps each finding to its change and tests. This is not a result. It awards no acceptance,
+freezes nothing and authorizes no job; neither the driver nor the scorer can self-award
+acceptance.
 
 **Builder.** A Claude Code session acting for the board user, in an isolated clone on
 branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pushed.
 
 **Base.** Fork main `be18440a0737fd72ca44107c504a6c8e0e900f89` (tree
-`0b70373519440cd2866502268bf9f5cd240e3af4`). Additive only: this file and the four
-files below. No tracked file is modified.
+`0b70373519440cd2866502268bf9f5cd240e3af4`).
+- Additive only: this file, the operational addendum draft and the four files in
+  section 1.
+- No tracked file is modified.
 
 ## 1. Package
 
 | File | SHA256 | Lines |
 |---|---|---|
-| `tools/parity/u2_text_v2.py` (observer, driver) | `34bf25bac217810e95dfa4baed93a86efe2ba588a41065947258e0eb240cba41` | 1039 |
-| `tools/parity/u2_text_v2_score.py` (scorer) | `dfbba2069acd4b4357499483b87297781519e392d1cf01898ce275dcda6020a6` | 817 |
-| `tests/test_u2_text_v2_observer.py` | `bf20e39084bc3d87f6b46ea099e4d321111aa6ab2563228fbc8637769fa89beb` | 706 |
-| `tests/test_u2_text_v2_scorer.py` | `93b05093902e57b5e5822f456ca6a9367ec779fb34b4e9d8fa7baeea92e7efc0` | 226 |
+| `tools/parity/u2_text_v2.py` (observer, driver) | `ffff7ea75c51d97195ff1cbf680b5e7cdf6963fd4eeb2a39f53b711a1181f43e` | 1120 |
+| `tools/parity/u2_text_v2_score.py` (scorer) | `61a938ae29751536cf3e7ade80daab2fc1b83e9931d06ae2ca1f596072a29969` | 2078 |
+| `tests/test_u2_text_v2_observer.py` | `557f4021e3a6c72eb27737bf5950aefe64b18094ba2c78122c4d169e04a696ff` | 1293 |
+| `tests/test_u2_text_v2_scorer.py` | `020427edea6282d4db510750927c8eb411bd7358c9a8eee7af56dc6535cd4f5f` | 379 |
+| `tools/parity/U2_TEXT_V2_ADDENDUM.md` (operational addendum, draft A1) | `516029ab340349cd1f33ce61c871ba68fcdf01c20df60cdc06ceaae46d4bd1da` | 195 |
 
-Frozen inputs, checked byte-identical by a test: `tools/parity/u2_text.py` (v1 evaluator)
-`74366e7678bbefa3d6b7ffd54b76478759e76f6bed07140cee9a8cd961ec691e`, and
-`tests/fixtures/u2_aurora_text_parity_v1.json`
-`103aeddaf7175f74513f29ca748d3b331726468b5d35fdeff033079c9843c48f`.
+**Frozen inputs,** checked byte-identical by a test:
+- `tools/parity/u2_text.py` (v1 evaluator):
+  `74366e7678bbefa3d6b7ffd54b76478759e76f6bed07140cee9a8cd961ec691e`;
+- `tests/fixtures/u2_aurora_text_parity_v1.json`:
+  `103aeddaf7175f74513f29ca748d3b331726468b5d35fdeff033079c9843c48f`.
 
-**Driver.** Cases `short_final_block` then `empty_user`; each runs O0, P0, P1, O1. O is
-the actual pinned `generate_text_bd`; P is the actual `U2TextRuntime.generate` through
-`U2ReferenceAdapter`. Prompts and settings come from the frozen v1 fixture, and every RNG
-stream is reset to 1729 before each path. The v1 observer records the first model call.
-After the completed first sampler step a `ProbeStop` (`BaseException`) is raised from the
-generator frame, so the generator's own no_grad/inference_mode contexts unwind. A second
-model invocation is refused unexecuted. `probe_complete` is never an EOA or length
-terminal.
+**Driver.**
+- **Cases and paths:** cases `short_final_block` then `empty_user`; each runs O0, P0, P1,
+  O1.
+  - O is the actual pinned `generate_text_bd`.
+  - P is the actual `U2TextRuntime.generate` through `U2ReferenceAdapter`.
+- **Inputs:** prompts and settings come from the frozen v1 fixture. Every RNG stream is
+  reset to 1729 before each path.
+- **The probe:**
+  - The v1 observer records the first model call.
+  - After the completed first sampler step, a `ProbeStop` (`BaseException`) is raised from
+    the generator frame, so the generator's own no_grad/inference_mode contexts unwind.
+  - A second model invocation is refused unexecuted.
+  - `probe_complete` is never an EOA or length terminal.
 
-- Binding-level `verify_binding()` runs before and after every forward. Full verification
-  runs only at the two session boundaries; v1 ran it before and after every path (section 3).
-- Each capture writes its trace, events, BF16 raw logits, attention mask, and FP64
-  candidate and selection confidence.
-- The driver refuses to start if the v1 evaluator or fixture bytes differ, or if the PRISM
-  tree is not clean. It also refuses if the run context lacks a `REQUIRED_CONTEXT` key, or
-  if its v2 observer or scorer hash differs from the executing file.
-- It refuses an output directory that overlaps an input, or that already holds a result,
-  a manifest or an evidence-suffixed file.
-- `finalize` hashes the evidence, scores it, and writes `result.json` and
-  `artifact-manifest.json` once, with exclusive create.
-- Exit codes are 1 for FAIL-screen, 3 for a pass candidate pending review, and 2
-  otherwise; never 0.
+- **Binding checks.** Binding-level `verify_binding()` runs before and after every
+  forward. Full verification runs only at the two session boundaries; v1 ran it before
+  and after every path (section 4).
+  - The post-session check is skipped and recorded past `final_verification_start_by`, or
+    once a signal arrived.
+  - Its record reads `interrupted before completion` until the check returns.
+- **Per capture,** the driver writes the trace, events, BF16 raw logits, attention mask,
+  and FP64 candidate and selection confidence.
+- **Refusals before any forward,** each recorded in a finalized, scored result:
+  - the v1 evaluator or fixture bytes differ;
+  - the PRISM tree is not clean;
+  - the run context lacks a `REQUIRED_CONTEXT` key;
+  - the executing v2 observer or scorer hash, PRISM commit or tree differs from the run
+    context;
+  - PBS allocation/module evidence is unavailable, or differs from the run context;
+  - the device is not an explicit `xpu:N`;
+  - new in revision 2: torch lacks one of the nine global module hook registries the
+    screen records. This is checked before the checkpoint loads.
+- **Output directory.** The driver refuses an output directory that overlaps an input, or
+  that already holds a result, a manifest, a receipt (new in revision 2) or an
+  evidence-suffixed file.
+- **`finalize`.** It hashes the evidence and scores it. It then writes `result.json`,
+  `artifact-manifest.json` and, last (new in revision 2), `finalization-receipt.json`.
+  Each is written once, with exclusive create. The receipt and the signal handling are
+  specified in the addendum, section 2.
+- **Exit codes:**
+  - 1 for FAIL-screen;
+  - 3 for a pass candidate pending review, only with a receipt showing completion in time
+    and no signal;
+  - 2 otherwise;
+  - never 0.
 
-**Scorer.**
+**Scorer: numerical rule** (unchanged from revision 1).
 - **Differences:** taken in FP64 from the recorded values, as max |a − b| with the first
   row-major location. Quantities are raw logits and candidate confidence.
 - **Quantities:** S = max|O0 − O1|, H = max|P0 − P1|, and G = max over P0−O0, P0−O1,
   P1−O0 and P1−O1.
 - **Threshold:** T = min(2·max(S, floor), 2B), with floors 0.02 (logits) and 0.002
   (confidence).
-- **B (from Phase B):** short_final_block B_L 0.75 and B_C 0.03577305730309277;
-  empty_user B_L 0.2265625 and B_C 0.017387685135133252.
-- **Gates:** G ≤ T and H ≤ T. Calibration is valid iff S ≤ 2B. Otherwise the result is
-  UNRESOLVED, unless an exceedance of the 2B cap is observed, which is FAIL.
+- **B (from Phase B):**
+  - short_final_block: B_L 0.75 and B_C 0.03577305730309277;
+  - empty_user: B_L 0.2265625 and B_C 0.017387685135133252.
+- **Gates:** G ≤ T and H ≤ T. Calibration is valid if and only if S ≤ 2B. Otherwise the
+  result is UNRESOLVED, unless an exceedance of the 2B cap is observed, which is FAIL.
 - **Discrete and comparability checks:** quota, reveal indices, candidate IDs and
   post-selection IDs, and comparability of the recorded inputs.
-- **Synthetic label:** anything other than `strict-local-u2-v1` on XPU is labelled
-  `SYNTHETIC-QUALIFICATION-ONLY`, with the would-be outcome in `synthetic_outcome`.
-- **CLI:** `u2_text_v2_score.py --evidence-dir DIR --output FILE` verifies every manifest
-  entry first and refuses output inside DIR. It uses the driver's exit codes, but synthetic
-  evidence never exits 3.
+
+**Scorer: evidence rule** (revision 2).
+- **Every recorded field is required, at every depth.** That covers:
+  - the 14 result fields;
+  - 32 identity fields (v1's 24 and v2's 8) and 13 runtime fields;
+  - the 19 capture fields;
+  - every per-call field, including the nested input and output layouts, model-entry
+    context, hook registries, attention backend, timing, autocast and allocator records;
+  - all four sidecars per call, masks included. Each must be listed in the hashed
+    artifact list and verify.
+- **Absent is UNRESOLVED.** A field or file that was not recorded, is null, is unlisted or
+  is unreadable is missing evidence, never FAIL.
+- **Recorded but wrong is FAIL.** Each of these mismatches fails:
+  - **Frozen identities.** Twelve are compared field by field with their frozen values:
+    the checkpoint repository, revision, variant and asset manifest; the oracle revision
+    and six-file manifest; the protocol revision and body hash; the fixture and v1
+    evaluator hashes; the special-token IDs; the renderer revision. A field outside a
+    frozen record is FAIL.
+  - **Formats.** The other 20 identity fields and 10 runtime fields must be well formed
+    (`IDENTITY_FORMATS`, `RUNTIME_FORMATS`).
+  - **Protocol values.** The protocol, dtype, attention backend, determinism settings,
+    seed and case settings must equal v2.1's.
+- **Redundant copies are optional, but must agree.** Each is checked against its source
+  when present:
+  - the per-call `label`, `case_id`, `path` and `repetition`;
+  - `observed_candidate_ids`;
+  - the `candidate_confidence` list, beside its FP64 sidecar.
+- **The runtime's RNG receipts are required.** `seed_and_rng_state_hashes` holds one per
+  capture, and each must agree with its capture's own receipt. A missing receipt is
+  UNRESOLVED, and a differing one is FAIL.
+- **Diagnostics are required and recomputed** from the verified logits and candidate
+  files. These are `argmax_ties`, `diagnostic_candidate_ids`, `near_tie_margins.argmax`,
+  `near_tie_margins.selection_boundary` and `selection_boundary_ties`.
+  - `diagnostic_candidate_confidence` must match the FP64 softmax within 1e-10.
+  - A disagreement is FAIL, resting on that file.
+- **Launch identities bind to an independent admission record.** The CLI takes
+  `--admission-record`: the run-context file the launch packet names, read from outside
+  the evidence directory.
+  - **The record:** it must hash to `run_context.sha256`, and `run_context.values` must
+    agree with it. Its protocol revision and body must be v2.1's. A record naming a
+    scorer other than the executing one is a tool mismatch, so UNRESOLVED.
+  - **Must equal the record (FAIL otherwise):** the ten admitted identities, the three
+    admitted runtime fields, and the observed allocation (job ID and modules).
+  - **No record, or an unreadable one:** UNRESOLVED.
+  - **The driver's own score:** it is computed with the run context the driver read. The
+    independent re-score must use the packet's record.
+- **Evidence kinds.**
+  - **Admitted runtime:** every capture is `strict-local-u2-v1`, on XPU. A pass also needs
+    `evidence_level` `measured`.
+  - **Synthetic qualification:** an explicit schema. Every capture is
+    `synthetic-v2-screen`, on CPU. It is labelled `SYNTHETIC-QUALIFICATION-ONLY`, with the
+    would-be outcome in `synthetic_outcome`.
+  - **Anything else:** "unadmitted runtime", which is missing evidence and never exits 3.
+- **Finding-level dependencies.**
+  - **Each FAIL finding** names the evidence files it rests on: `result.json` and any
+    sidecar.
+  - **FAIL** needs a finding whose files all verified.
+  - **Integrity problems** are reported separately, in `integrity`, and block a pass.
+    They hold back only the findings that rest on an affected file, which are moved to
+    `fail_findings_on_unverified_evidence`. A problem with the manifest itself holds back
+    all findings.
+- **CLI:** `u2_text_v2_score.py --evidence-dir DIR --output FILE [--admission-record FILE]
+  [--external-file NAME ...]`.
+  - **Order of checks:** it first verifies every manifest entry: each file's size and
+    SHA256, the artifact list against the manifest, and that `result.json` is listed.
+    It then checks the receipt: its hashes (integrity), then completion in time and no
+    signal (a pass drops to UNRESOLVED).
+  - **Files in DIR:** a file outside the manifest is an integrity problem unless it is
+    named with `--external-file`. The CLI refuses an output file or admission record
+    inside DIR.
+  - **Report:** it records `embedded_screen_status`, `embedded_synthetic_outcome`,
+    `embedded_status_matches` (status and outcome), `external_files` and `unlisted_files`.
+  - **Exit codes:** the driver's. An internal error exits 2, and synthetic evidence never
+    exits 3.
 
 ## 2. Offline qualification (synthetic only)
 
@@ -80,7 +179,8 @@ terminal.
 **Synthetic:**
 - the model: deterministic BF16 logits over all 157,184 columns, one row per masked
   block position;
-- the tokenizer and renderer, the preflight bundle, the CPU device and the runtime id.
+- the tokenizer and renderer, the preflight bundle, the CPU device, the runtime ID and the
+  admission record.
 
 **Not exercisable here:**
 - `prompt_vocab_size`: the runtime requires it to equal the preflight tokenizer
@@ -89,107 +189,202 @@ terminal.
 - real checkpoint loading and full-verification timing;
 - PBS, PALS and the watchdog.
 
-Local CPU with OMP/MKL at 2 threads, Python 3.10.19, torch 2.9.1, pytest 9.0.1:
+**Results.** On the hashes in section 1. Local CPU with OMP/MKL/OpenBLAS at 2 threads,
+Python 3.10.19, torch 2.9.1, pytest 9.0.1, each run with a fresh `--basetemp`:
 
-| Run | Result | Walltime |
+| Run | Result | Time and memory |
 |---|---|---|
-| the two v2 test files, `U2_PHASE_B_RESULT` set | 101 passed (26 observer, 75 scorer), no warnings | 19.9 s (deletion test 17.1 s) |
-| `test_u2_checkpoint.py`, `U2_PINNED_SOURCE_DIR` unset | 111 passed, 2 skipped | 0.7 s |
-| the other 10 `tests/test_u2_*.py` files, v2 files first | 710 passed, 107 subtests | 56.8 s |
-| the same 8 v1 files alone | 609 passed, 107 subtests | 37.5 s |
+| the two v2 files and the 8 v1 files, v2 first, `U2_PHASE_B_RESULT` set | 732 passed, 107 subtests | 118.1 s (deletion sweep 64.2 s); 2.8 CPU-min; max RSS 1.4 GB |
+| `test_u2_checkpoint.py`, `U2_PINNED_SOURCE_DIR` unset | 111 passed, 2 skipped | 0.8 s |
 
-- **Totals:** 821 passed and 2 skipped across the 11 U2 files.
-- **Order effects:** none. The v2-first run equals v1 alone plus v2 alone (609 + 101).
+The 8 v1 files are `preflight`, `reference_adapter`, `reference_api`,
+`text_parity_acceptance`, `text_parity_runner`, `text_renderer`, `text_runtime` and
+`text_tokenizer`.
+
+- **Totals:** 843 passed and 2 skipped across the 11 U2 files. The v2 files hold 123
+  tests: 44 observer and 79 scorer.
+- **Order effects:** none. 732 = 609 (the v1 files alone, revision 1's run; those files
+  are unchanged) + 123.
 - **One warning:** a `DeprecationWarning` from the locally installed `torch_geometric`, at
-  import. It appears with or without the v2 files.
-
+  import.
 - **The two skipped tests:** `test_split_adaptation_changes_only_two_import_ast_nodes`
   and `test_tiny_genuine_pinned_split_cpu_forward_and_weights` are opt-in v1
-  checkpoint-binder tests. They need an `upstream-source-manifest.json` beside the pinned
-  source, which is not available locally, and they test code this branch does not change.
+  checkpoint-binder tests.
+  - They run only when `U2_PINNED_SOURCE_DIR` is set, and then need an
+    `upstream-source-manifest.json` beside the pinned source. That file is not available
+    locally, so this file runs with the variable unset.
+  - They test code this branch does not change.
 - **Not run:** the rest of the 148-file suite. Many of its files load Hugging Face or vLLM
   models, which risks downloads.
 - **Phase B archive regression:** checks the archived `result.json` SHA256
   (`407dcd5012f37c9f5d81781c783bf67a4080d83b9c509cfe80af9354d14ff301`) and reproduces all
   four B constants exactly. It skips without the env var. No archive data is committed.
-- **CLI check:** a finalized synthetic session re-scored by the CLI exits 2 and is labelled
-  synthetic-only, with synthetic outcome pass-pending. The embedded outcome matches, the
-  fail, missing and unlisted lists are empty, and `scorer_sha256` equals the hash above.
 
-**Scenarios, observer and driver.**
-- Each actual generator stops after its first step.
-- The O0 and P0 first forwards match the v1 runner's first calls.
-- Same-repetition pairs pass while a cross-repetition pair fails.
-- PRISM self-disagreement fails.
-- Invalid calibration with no observed failure is UNRESOLVED.
-- Nonfinite logits fail on either path.
-- A hook added after binding is refused before any forward; a global module hook is
-  recorded and fails.
-- A second invocation is refused unexecuted.
-- The admission deadline refuses the forward and stops the session.
-- SIGTERM mid-forward keeps partial evidence, finalizes, and scores UNRESOLVED.
-- Tampered or altered evidence is UNRESOLVED.
-- Stage-clock bounds and origin plausibility; termination deferred while finalizing.
-- View strides and FP64 sidecar round trip.
-- `execute` writes a scored result for each admission refusal, and refuses output inside
-  an input.
-- Deleting any recorded field never yields FAIL.
+**Scenarios, observer and driver** (revision 2 additions are marked *new*).
+- **The probe:**
+  - Each actual generator stops after its first step.
+  - The O0 and P0 first forwards match the v1 runner's first calls.
+- **Numerical gates:**
+  - Same-repetition pairs pass while a cross-repetition pair fails.
+  - PRISM self-disagreement fails.
+  - Invalid calibration with no observed failure is UNRESOLVED.
+  - Nonfinite logits fail on either path.
+- **Hooks and invocation:**
+  - A hook added after binding is refused before any forward.
+  - A global module hook is recorded and fails.
+  - *New:* every recorded hook registry exists in this torch.
+  - A second invocation is refused unexecuted.
+- **Absent evidence:**
+  - Deleting any single recorded field never yields FAIL. More than 600 paths are swept:
+    every result, identity, runtime and run-context field, and the nested records of two
+    captures and their first calls.
+  - Only the redundant copies and `status` leave a pass candidate.
+  - *New:* a field deleted from every capture is UNRESOLVED. These are Evaluation's
+    probes `position_ids`, `type_ids`, `attention_mask`, `near_tie_margins` and
+    `allocator`.
+- **Recorded values,** *new*:
+  - Each frozen identity: absent is UNRESOLVED, any other value is FAIL; each formatted
+    identity is FAIL when malformed.
+  - Protocol, dtype, determinism and attention-backend values outside v2.1 fail.
+  - Each recomputed diagnostic and each redundant copy fails when altered.
+  - A runtime RNG receipt that differs from its capture's fails.
+  - An observed binding failure fails. An interrupted, errored or skipped check is
+    missing evidence.
+- **Admission record,** *new*: no record, an empty record, a non-object, non-JSON, or
+  bytes off by one space: UNRESOLVED. A changed commit, tree, job ID, allocation,
+  modules, protocol body, addendum or observer hash: FAIL. A record missing a field:
+  UNRESOLVED.
+- **Evidence kinds,** *new*: the measured runtime ID on CPU is "unadmitted runtime",
+  never a pass.
+- **Deadlines and signals:**
+  - The admission deadline refuses the forward and stops the session.
+  - SIGTERM mid-forward keeps partial evidence, finalizes, and scores UNRESOLVED; the
+    receipt records the signal.
+- **Finalization and the receipt,** *new*:
+  - Finalization past `finalize_by` leaves no pass, and a verified FAIL stands.
+  - A signal during finalization is deferred, recorded and leaves no pass.
+  - An altered, incomplete or absent receipt leaves no pass.
+  - A scorer error is UNRESOLVED (exit 2), never FAIL.
+- **Re-score and integrity:**
+  - An independent CLI re-score reproduces the embedded outcome.
+  - *New:* without the admission record nothing binds the launch identities.
+  - *New:* an unlisted file is an integrity problem unless it is named as external.
+  - Tampered or altered evidence is UNRESOLVED, and its failure findings are reported as
+    resting on unverified bytes.
+  - *New:* a verified FAIL stands beside unrelated integrity problems.
+  - *New:* mask files deleted before or after finalization leave the screen UNRESOLVED.
+- **Session-end verification,** *new*: each outcome is recorded: verified, failed,
+  errored, skipped past its deadline, skipped on a signal, and interrupted.
+- **Driver mechanics:**
+  - Stage-clock bounds and origin plausibility; termination deferred once finalizing.
+  - View strides and the FP64 sidecar round trip.
+- **Refusals:** `execute` writes a finalized, scored result for each refusal. There are
+  five cases: code hash, PRISM commit, absent PBS evidence, other allocation, CPU device.
+  - Each refusal is checked to have no overwrite or retry, and to refuse partial prior
+    evidence. *New:* a stale receipt alone is refused too, and the directory is left
+    unchanged.
+  - *New:* an unrecordable hook registry is refused before the checkpoint loads.
+  - Output inside an input is refused.
 
 **Scenarios, scorer.**
-- All three threshold regimes: floor, proportional and cap.
-- Every gated pair (H and the four G pairs) passes at exactly T and fails one ulp above,
-  for both cases, both quantities and each regime: 60 tests.
-- S is never gated; without S only the 2B cap applies.
-- Invalid calibration rules; FP64 differences from BF16 values.
-- FAIL precedence; no pass candidate unless measured and complete.
-- Frozen constants match the fixture, the runtime quota formula and the v1 evaluator.
+- **Threshold regimes:** all three: floor, proportional and cap.
+- **Exact gates:** every gated pair (H and the four G pairs) passes at exactly T and
+  fails one ulp above. This covers both cases, both quantities and each regime: 60 tests.
+- **S:** never gated; without S only the 2B cap applies.
+- **Calibration and arithmetic:** invalid-calibration rules; FP64 differences from BF16
+  values.
+- **Precedence:** FAIL takes precedence only when its evidence verifies.
+  - *New:* a failure rests only on the files it names.
+- *New:* `load_evidence` verifies every manifest entry and names stray files.
+- *New:* the receipt must show completion in time and no signal, field by field.
+- *New:* every required field is checked against a frozen value or a format.
+- **No pass candidate** unless the evidence is measured and complete.
+- **Frozen constants** match the fixture (*new:* including its checkpoint block), the
+  runtime quota formula and the v1 evaluator.
 
-**Defects found and fixed during qualification.**
-1. Interrupted evidence scored FAIL. The SIGTERM test showed FAIL findings coming from
-   fields that were never written.
-2. 22 more absence-to-FAIL paths. One test deletes, one at a time, every result,
-   identity and runtime field, and every capture, call and sidecar field of
-   `short_final_block-O0` and `empty_user-P1`.
-   - **Found:** examples include `attention_mask`, `input_layouts`, `transfer_quota`,
-     `selected_absolute_indices`, `candidate_ids`, and a sidecar's dtype or shape.
-   - **Fix:** checks now run only on fields that are present. Missing-field checks were
-     added for 19 capture fields, 8 result fields, the first-step fields and the capture
-     order.
-   - **Now required:** no deletion yields FAIL, and only the fields under decision 3
-     leave the outcome unchanged.
-3. `embedded_status_matches` compared only `status`, which never changes for synthetic
-   evidence, so a disagreeing re-score went unseen. It now compares the outcome as well,
-   and the tamper test checks both directions.
+**Defects found and fixed in revision 2,** besides F1–F5.
+1. **A scorer crash would have exited 1, which means FAIL-screen.** Revision 1's CLI had
+   no exception guard. It now exits 2, and the driver records an unscored result.
+2. **In-memory and serialized results could score differently.** A result holding tuples
+   compared unequal to frozen lists. The scorer now round-trips its input through JSON
+   first.
+3. **Exact comparison turned absence into FAIL.** Comparing a frozen record whole failed
+   a record with a missing key. Frozen records are now compared key by key: an absent key
+   is missing, and an extra key is FAIL.
+4. **Every CLI re-score crashed.** A `dict | set` TypeError was introduced while adding
+   the stray-file check. The re-score tests caught it before commit.
+5. **Receipt wording.** An absent completion time was reported as "completed at Nones".
+6. **A stale receipt was not refused up front.** The output-directory check looked for a
+   result, a manifest or evidence, but not a receipt. Finalization would then have failed
+   to create its receipt (exclusive create) and exited 2. The stale receipt's hashes
+   would not match, so there was no pass and the gap erred safe. The check now refuses
+   it.
+7. **An untested check.** No test exercised the check that each runtime RNG receipt
+   agrees with its capture. One is added.
 
-**Design decisions for Evaluation to rule on.**
-1. **Absence never FAILs.** Only a recorded value can show a violation; absence is
-   UNRESOLVED.
-2. **Integrity first.** If retained bytes differ from the manifest, failure findings are
-   still reported, but the outcome is UNRESOLVED and
-   `fail_findings_on_unverified_evidence` is true. Altered evidence is not an observation
-   of the run.
-3. **Not gated** (deletion leaves a pass candidate):
-   - top-level `artifacts` and `status`;
-   - in a call, the diagnostics `argmax_ties`, `near_tie_margins`,
-     `selection_boundary_ties`, `diagnostic_candidate_ids`,
-     `diagnostic_candidate_confidence`, `processed_positions_on_return` and `allocator`;
-   - `candidate_confidence` (its FP64 sidecar is gated);
-   - the observation records `observed_candidate_ids`, `selection_observation`,
-     `first_step_observation` and `confidence_layouts`;
-   - per-call copies of the capture labels: `case_id`, `label`, `path` and `repetition`;
-   - `exception`, which is null unless the forward raised. A non-null value is gated as
-     a forward that did not return.
-4. **Unlisted files are reported in `unlisted_files`, not gated.** The job script puts
-   `stdout.log`, `stderr.log` and `exit-status.json` in the output directory by design,
-   as v1 did.
-5. **request_id differs from v1:** v2 uses capture labels such as `short_final_block-O0`.
+## 3. Review r1: resolutions
 
-## 3. Runtime and storage account
+| Finding | Change | Tests |
+|---|---|---|
+| F1: full per-call schema, nested fields included; every sidecar, masks included, must exist and verify | `CALL_SPEC` and nested layout, context, autocast, allocator, timing and backend specs; masks are one of four verified sidecars; the deletion sweep reaches nested fields | `test_absent_evidence_is_never_scored_as_a_failure`, `test_a_field_absent_from_every_capture_is_unresolved`, `test_deleted_mask_files_leave_the_screen_unresolved`, `test_every_required_field_is_checked_against_a_frozen_value_or_a_format` |
+| F2: completion and termination through finalization | receipt written last; signals deferred and recorded while finalizing; late, signalled or receipt-less runs give no pass while a verified FAIL stands; session-end verification bounded and recorded; an output directory holding a stale receipt is refused | `test_finalization_past_its_deadline_leaves_no_pass[2,3]`, `test_a_signal_during_finalization_leaves_no_pass`, `test_a_missing_or_altered_receipt_leaves_no_pass`, `test_session_end_verification_records_each_outcome`, `test_sigterm_mid_forward_keeps_partial_evidence_then_finalizes`, `test_the_receipt_shows_completion_in_time_and_without_a_signal`, `test_execute_records_a_scored_result_for_each_admission_refusal` |
+| F3: exact frozen values; launch identities bound to an independent admission record; explicit synthetic schema | `FROZEN_IDENTITIES` (missing gives UNRESOLVED, wrong gives FAIL); formats for the rest; `--admission-record`; driver refusals before load; synthetic schema and the "unadmitted runtime" kind | `test_frozen_identities_absent_are_unresolved_and_other_values_fail`, `test_launch_identities_bind_to_an_independent_admission_record`, `test_recorded_values_outside_the_protocol_fail`, `test_the_measured_runtime_identity_on_cpu_is_not_admitted`, `test_execute_records_a_scored_result_for_each_admission_refusal` |
+| F4: finding-level dependencies; a FAIL survives unrelated integrity problems, reported separately | each finding names its files; `split` and `verdict`; separate `integrity` list | `test_a_verified_failure_stands_beside_unrelated_integrity_problems`, `test_tampered_evidence_is_unresolved`, `test_a_failure_rests_only_on_the_files_it_names`, `test_load_evidence_verifies_every_manifest_entry_and_names_strays` |
+| F5: diagnostics recomputed or required; redundant copies optional but matching | diagnostics required and recomputed (confidence to 1e-10); copies checked when present | `test_recorded_values_outside_the_protocol_fail` (six diagnostics, six copies and a runtime RNG receipt); the deletion sweep, whose non-gating set is exactly the copies and `status` |
 
-**Phase B timings.** Job 9085615 ran the v1 driver over 24 paths. These timings come from
-file times in its archived remote inventory, at 1 s resolution. They are measured from
-04:43:38Z, when `results/` was modified as the output directory was created, seconds
-after the job started.
+**Rulings applied.**
+1. **Absence is UNRESOLVED.** This applies everywhere, including the receipt and the
+   admission record.
+2. **No blanket integrity override.** The verdict depends on individual findings (F4).
+3. **No optional-field list.** Every evidence field is required. The only fields whose
+   deletion leaves a pass candidate are the redundant copies, which must agree when
+   present, and the top-level `status`.
+4. **Unlisted files are integrity problems** unless they are identified as external
+   logs. The launch packet names the job script's `stdout.log`, `stderr.log` and
+   `exit-status.json` (addendum, section 4).
+5. **Capture-label request IDs are kept,** for example `short_final_block-O0`.
+
+**Evaluation's probe script.** `reproduce_review_findings.py` was not re-run. It reads
+revision 1's traces, and it calls the one-argument `synthetic_result` that revision 2
+replaced. Adapting it would make it builder code. Each probe has a test on the revision-2
+code:
+
+| Probe | Test | Now |
+|---|---|---|
+| `delete_all_*` (five fields) | `test_a_field_absent_from_every_capture_is_unresolved` | UNRESOLVED |
+| `identity_*` | `test_frozen_identities_absent_are_unresolved_and_other_values_fail` | absent: UNRESOLVED; other: FAIL |
+| `changed_determinism` | `test_recorded_values_outside_the_protocol_fail` | FAIL |
+| `verified_structural_failure`, `same_failure_unrelated_integrity_problem` | `test_a_verified_failure_stands_beside_unrelated_integrity_problems` | FAIL, with the integrity problems listed |
+| `finalized_and_rescored_without_mask_files` | `test_deleted_mask_files_leave_the_screen_unresolved` | UNRESOLVED |
+| late finalize | `test_finalization_past_its_deadline_leaves_no_pass` | no pass; a verified FAIL stands |
+| TERM during finalize | `test_a_signal_during_finalization_leaves_no_pass` | no pass |
+
+**Informational fields: for Evaluation to confirm.** The driver writes these, but the
+scorer does not gate them:
+- top level: `schema_version`, `complete`, `status`, `independent_acceptance`,
+  `finalization`, `screen_score`. The CLI compares the embedded score with its own and
+  reports the result.
+- runtime: `torch_num_threads`, `deadline_origin_epoch_s`.
+- capture: `generator_returned`. It is written only when a generator returned without the
+  probe stop, a path that already fails `probe_complete`.
+
+Each is either driver bookkeeping or duplicates a gated record. If Evaluation wants any of
+them gated, each is a one-line addition to a field list.
+
+**Known limits.**
+- **The signal window.** A first signal in the few instructions before `finalize` starts
+  deferring signals aborts finalization. That leaves no result or receipt, so the outcome
+  is UNRESOLVED (addendum, section 2). The window errs toward no outcome, never toward a
+  pass.
+- **What the synthetic tests cannot reach:** XPU numerics, checkpoint loading, PBS, PALS
+  and the real watchdog. They are qualification only.
+
+## 4. Runtime and storage account
+
+**Phase B timings.** Job 9085615 ran the v1 driver over 24 paths.
+- **Source:** file times in its archived remote inventory, at 1 s resolution.
+- **Zero point:** 04:43:38Z, when `results/` was modified as the output directory was
+  created, seconds after the job started.
 
 | Interval | Observed | Cause |
 |---|---|---|
@@ -208,140 +403,67 @@ per-path full verification.
 | setup, pre-session full verification, first forward | ≈ 864 s | measured v1 equivalent |
 | 7 further single-forward captures | 32–60 s | ≈ 4.5–8.5 s each: one forward cycle (4–5 s) plus up to 4 s of preamble (the 27–31 s lead minus its ≈ 27 s verification) |
 | post-session full verification | ≈ 28 s | measured 27–28 s |
-| finalize: hash ≈ 20 MB, score, write | ≤ 15 s | allocation; 0.08 s for the synthetic session on CPU |
+| finalize: hash ≈ 20 MB, recompute, score, write | ≤ 15 s | allocation; 0.12 s for the synthetic session on CPU |
 | **total** | **≈ 925–970 s (15.4–16.2 min)** | 26–27% of 3600 s; 0.26–0.27 of 1.0 node-hour |
 
 - This is an estimate, not a bound. Setup includes checkpoint loading from Lustre and can
   vary between jobs.
 - Under v1's schedule (setup ≤ 900 s), Phase B's measured 864 s would have left 36 s (4%).
+  The addendum's setup deadline is 2100 s.
 
-**Storage.**
+**Storage.** Re-measured on revision 2, before its last driver change. That change touches
+only the output-directory check and writes nothing.
 
 | Item | Bytes | Basis |
 |---|---|---|
 | BF16 raw logits, 8 files | 7,544,832 | exact: 4 × (4 + 2) rows × 157,184 × 2 B. Matches the synthetic run and Phase B's 628,736 B empty_user first-block file |
-| traces, events, masks, FP64 confidence (40 files) | 153,072 | measured synthetic; the records are the same size as real ones |
-| `result.json` | ≈ 12.6 MB | 183,232 B synthetic + Phase B's identity block re-serialized (12,409,213 B) + its 13,764 B runtime block. The identity block is mostly the model binding provenance (6.0 MB) and the strict-load report (4.2 MB, which the provenance also contains, as in v1) |
+| traces, events, masks, FP64 confidence (40 files) | 153,730 | measured synthetic; the records are the same size as real ones |
+| `result.json` | ≈ 12.6 MB | 194,068 B synthetic + Phase B's identity block re-serialized (12,409,213 B) + its 13,764 B runtime block. The identity block is mostly the model binding provenance (6.0 MB) and the strict-load report (4.2 MB, which the provenance also contains, as in v1) |
 | `artifact-manifest.json` | 8,949 | measured synthetic |
+| `finalization-receipt.json` | 370 | measured synthetic |
 | session journal, job logs, exit status | < 0.1 MB | not exercised synthetically |
 | **total retained** | **≈ 20.4 MB** | ≈ 8% of 256 MiB; no checkpoint copy, no other scratch |
 
-**Resources used to build this package.** Local CPU only, ≤ 2 threads. All test runs
-together: under 10 min of walltime and under 15 CPU-min. Scratch: under 10 MB. No
-accelerator, weights, downloads or installs.
+**Resources used to build this package.** Local CPU only, at most 2 threads. No
+accelerator, weights, downloads or installs, and no model forward other than the
+synthetic model's.
+- **Walltime:** about 17 min of test walltime across both rounds, against the 30 min
+  limit. Round 2's measured runs took 6.0 min, 2.0 min of it for the final runs in
+  section 2.
+- **CPU:**
+  - Round 1 used under 15 CPU-min. Round 2's measured runs used 8.7 CPU-min, 2.8 of it
+    for the final runs.
+  - Earlier round-2 runs were not totalled separately, so the cumulative figure is an
+    estimate. It is well under the 60 CPU-min limit.
+- **Scratch exceeded the 1 GiB limit in both rounds.** Pytest kept each run's temporary
+  directories in the scratch area.
+  - **Round 1:** its retained directories reached about 1.6 GB. Revision 1's statement
+    "Scratch: under 10 MB" was wrong. It counted the retained check files, not pytest's
+    directories.
+  - **Round 2:** five runs' directories, about 1.3 GB together, were on disk at the same
+    time.
+  - **Peak:** about 2.9 GB on disk.
+  - **Cleanup:** all of these directories are now deleted. Scratch is 0.25 MB: the
+    pinned source copy and small check files.
+  - **Final runs:** each used a fresh `--basetemp`, deleted as soon as the run finished.
+    The larger reached 921 MiB, under the limit.
+- **For reproduction,** note that one full run of the 10 files writes about 0.9 GiB of
+  temporary files: about 0.7 GB from the v1 tests and 0.2 GB from the v2 files. Give each
+  run a fresh `--basetemp` and delete it afterwards. Do not keep two.
 
-## 4. Operational addendum
+## 5. Operations
 
-This section replaces protocol v2.1's v1-era allocation: at most 1097 s, setup ≤ 900 s,
-stop admitting forwards at 1020 s, and finalize by 1080 s.
-
-**Schedule**, in seconds from the origin captured on the job script's first executable
-line:
-
-| Deadline | s | Enforced by | Effect if missed |
-|---|---|---|---|
-| `setup_complete_by` | 2100 | driver | no forward is admitted |
-| `stop_admitting_forwards_at` | 2700 | driver | the forward is refused unexecuted and recorded; session stops |
-| `final_verification_start_by` | 3060 | driver | post-session full verification skipped and recorded |
-| `finalize_by` | 3300 | driver | recorded as a failure reason; evidence still written |
-| watchdog SIGTERM | 3420 | job script, `timeout` | driver finalizes partial evidence |
-| watchdog SIGKILL | 3480 | job script, `timeout -k 60` | hard kill; no result means UNRESOLVED |
-| PBS walltime | 3600 | PBS | |
-
-- A missed deadline gives UNRESOLVED. It never gives PASS, and never FAIL on its own.
-- One job only: no retry and no chaining.
-- The origin falls after PBS's start by the prologue time, which the 120 s between
-  SIGKILL and walltime absorbs.
-
-**Command template.** This follows Phase B's `plan/job.sh`, generated by
-`tools/launch_aurora_u2_parity.py`. Changes are marked `v2:`, and `<...>` values are fixed
-in the launch packet.
-
-```bash
-#!/bin/bash
-# Generated plan only. Execution needs separate operator admission.
-#PBS -N u2-parity
-#PBS -A ModCon
-#PBS -q debug
-#PBS -l select=1
-#PBS -l walltime=01:00:00
-#PBS -l filesystems=flare:home
-#PBS -o u2-pbs.stdout.log
-#PBS -e u2-pbs.stderr.log
-origin_epoch_s=$(date +%s.%N)   # v2: first executable line; the schedule origin
-set -euo pipefail
-umask 077
-# ... v1 checks unchanged: PBS_JOBID, PBS_NODEFILE, check_path for every input ...
-out=<new output directory>
-mkdir -- "$out"
-finish() {
-    rc=$?
-    trap - EXIT
-    hard_kill=false; [[ $rc -eq 137 ]] && hard_kill=true   # v2
-    printf '{"schema_version":1,"exit_code":%d,"hard_kill":%s,"origin_epoch_s":%s,"launch_id":"<launch id>"}\n' \
-        "$rc" "$hard_kill" "$origin_epoch_s" > "$out/exit-status.json"
-    exit "$rc"
-}
-trap finish EXIT
-trap 'exit 130' INT
-trap 'exit 143' TERM
-exec > "$out/stdout.log" 2> "$out/stderr.log"
-# ... v1 environment scrub, offline flags and module block unchanged ...
-cd -- <clean PRISM checkout at the reviewed commit>
-# ... v1 identity-file SHA256 checks, v2: plus u2_text_v2.py and u2_text_v2_score.py ...
-remaining=$(awk -v o="$origin_epoch_s" -v n="$(date +%s.%N)" \
-    'BEGIN { r = 3420 - (n - o); printf "%.3f", (r > 1 ? r : 1) }')   # v2: TERM at 3420 s
-timeout --signal=TERM --kill-after=60 "$remaining" \
-    /opt/cray/pals/1.8/bin/mpiexec -n 1 --ppn 1 <python> tools/parity/u2_text_v2.py \
-    --source-root <oracle source> --checkpoint-root <checkpoint> --output-dir "$out" \
-    --acceptance-file <fixture> --asset-manifest <asset manifest> \
-    --source-manifest <source manifest> --run-context <run context> \
-    --device xpu:0 --dtype bfloat16 --deadline-origin-epoch-s "$origin_epoch_s"
-```
-
-**`exit-status.json` codes:**
-
-| Code | Meaning |
-|---|---|
-| 1 | FAIL-screen |
-| 3 | pass candidate pending review |
-| 2 | anything else |
-| 124 | the watchdog's TERM ended the run; if the driver received it, `result.json` records `termination` |
-| 137 | SIGKILL; `hard_kill` is true |
-| 143 | the job script itself received TERM, for example from `qdel` |
-
-- **Codes 1, 2 and 3** pass through `mpiexec` and `timeout` unchanged. Phase B's
-  `exit-status.json` recorded the v1 driver's exit 1 (result `fail`) through the same
-  `mpiexec`.
-- **Codes 124 and 137** are GNU `timeout`'s documented codes: 124 on timeout without
-  `--preserve-status`, and 137 when KILL is sent.
-- **Local check:** a scaled local copy of the control flow gave exactly 2, 124, and 137
-  with `hard_kill` true, and wrote valid JSON each time. That copy sent TERM at 2 s and
-  KILL 1 s later, used a stand-in Python child, and ran on macOS's BSD `timeout`. It checks
-  the shell logic only, not PALS or PBS.
-
-**Open items for the launch packet.** The packet must still be separately reviewed.
-1. **TERM forwarding is unverified.** TERM may not reach the Python rank through PALS
-   `mpiexec`; this was not verified here.
-   - **Why the risk is bounded:** the driver's own deadlines do not depend on the signal,
-     and nothing passes without a finalized, verified result. If TERM is not forwarded,
-     the KILL at 3480 s or PBS at 3600 s ends the run, and the result is UNRESOLVED.
-   - **Decision for Infrastructure:** confirm forwarding, or run the single process
-     without `mpiexec`.
-2. **The walltime needs explicit approval.** 3600 s exceeds the earlier 1097 s ceiling
-   (0.304722 node-hours), so the board must approve 1.0 node-hour at launch.
-3. **The packet fixes the remaining details.** It must fix allocation, command, storage
-   paths, hashes and the watchdog. The run context needs every `REQUIRED_CONTEXT` key,
-   with `v2_observer_sha256` and `v2_scorer_sha256` equal to section 1. The checkout must
-   be clean at the reviewed commit.
+The schedule, completion receipt, resource accounting, launch template, exit statuses and
+open launch items are in `U2_TEXT_V2_ADDENDUM.md`. It is versioned separately and binds
+nothing until it is posted and named in the admission record.
 
 **Reproducing the tests.** The U2 loaders refuse symlinked inputs, so use a
 symlink-free source path. On macOS that means `/private/tmp/...` rather than `/tmp/...`.
 
 ```bash
-OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 \
+OMP_NUM_THREADS=2 MKL_NUM_THREADS=2 OPENBLAS_NUM_THREADS=2 \
 U2_PINNED_SOURCE_DIR=<pinned 70f21c1 source copy> \
 U2_PHASE_B_RESULT=<archived Phase B full-01/result.json> \
 python -I -B -m pytest tests/test_u2_text_v2_observer.py tests/test_u2_text_v2_scorer.py \
-    -q -p no:cacheprovider
+    -q -p no:cacheprovider --basetemp <new empty directory, deleted afterwards>
 ```
