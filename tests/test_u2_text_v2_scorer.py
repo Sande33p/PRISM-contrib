@@ -104,6 +104,44 @@ def test_without_S_only_the_2B_cap_applies():
     above = scorer.gate("short_final_block", "logits", prism_at(math.nextafter(cap, math.inf)))
     assert [v["pair"] for v in above["violations"]] == ["G:P0-O0", "G:P1-O0"]
     assert {v["limit_kind"] for v in above["violations"]} == {"cap 2B (S unavailable)"}
+    # Without S only the cap can prove a violation, so it rests on its own pair alone.
+    assert [(v["proved_by"], v["rests_on"]) for v in above["violations"]] == [
+        ("cap 2B", ["O0", "P0"]),
+        ("cap 2B", ["O0", "P1"]),
+    ]
+
+
+def violation(record, pair):
+    return {v["pair"]: v for v in record["violations"]}[pair]
+
+
+@pytest.mark.parametrize("pair", GATED)
+@pytest.mark.parametrize("quantity", scorer.QUANTITIES)
+@pytest.mark.parametrize("case_id", scorer.CASES)
+def test_a_violation_needing_T_rests_on_O0_and_O1_unless_the_cap_proves_it(case_id, quantity, pair):
+    floor, bound = scorer.FLOORS[quantity], scorer.CALIBRATION[case_id][quantity]
+    cap = 2 * bound
+    between = ["P0", "P1"] if pair == "H" else pair.removeprefix("G:").split("-")
+    own = sorted(between, key=scorer.LABELS.index)
+    with_s = sorted({*between, "O0", "O1"}, key=scorer.LABELS.index)
+    s = 1.5 * floor  # T = 2S, well below 2B
+    limit = scorer.threshold(s, floor, bound)
+    assert limit < cap
+    # Above T but not 2B: it is a violation only because S, from O0 and O1, sets T.
+    needs_t = violation(
+        scorer.gate(case_id, quantity, isolating(pair, s, math.nextafter(limit, math.inf))), pair
+    )
+    assert (needs_t["proved_by"], needs_t["rests_on"]) == ("T from S", with_s)
+    assert needs_t["between"] == between
+    # Above 2B: a violation whatever S is (T = 2S or T = 2B), on the pair's own values.
+    for s in (1.5 * floor, 1.5 * bound):
+        magnitude = math.nextafter(cap, math.inf)
+        by_cap = violation(scorer.gate(case_id, quantity, isolating(pair, s, magnitude)), pair)
+        assert (by_cap["proved_by"], by_cap["rests_on"], by_cap["between"]) == (
+            "cap 2B",
+            own,
+            between,
+        ), s
 
 
 def test_invalid_calibration_is_unresolved_unless_an_exceedance_is_observed():
@@ -127,6 +165,55 @@ def test_differences_are_taken_in_fp64_from_bf16_values_with_first_location():
     record = scorer.max_abs(a, b)
     assert record["max_abs"] == float(torch.tensor(0.1, dtype=torch.bfloat16)) == 0.10009765625
     assert record["location"] == [0, 2] and record["scalar_count"] == 6
+
+
+CANDIDATE_FILE = "empty_user-O0-0-candidate-confidence.bin"
+
+
+def boundary_findings(recorded, quota=2):
+    """check_boundary on candidates 0.9, 0.5, 0.25, 0.1: (failures with files, missing).
+
+    At quota 2 the boundary is kth 0.5, next 0.25, gap 0.25; at quota 0 or 4 there is none.
+    """
+    f = scorer.Findings()
+    candidate = torch.tensor([0.9, 0.5, 0.25, 0.1], dtype=torch.float64)
+    call = {"near_tie_margins": {"selection_boundary": recorded}}
+    scorer.check_boundary("empty_user-O0", call, candidate, torch.arange(4), 0, quota, f)
+    return [(message, sorted(files)) for message, files in f.fail], f.missing
+
+
+def test_a_selection_boundary_needs_finite_values_equal_to_the_verified_ones():
+    exact = {"kth": 0.5, "next": 0.25, "gap": 0.25}
+    assert boundary_findings(exact) == ([], [])
+    # Null or absent values are missing evidence, never FAIL.
+    assert boundary_findings(None) == ([], ["empty_user-O0: selection boundary not recorded"])
+    for recorded, unrecorded in (
+        (dict.fromkeys(exact), ["kth", "next", "gap"]),
+        ({**exact, "next": None}, ["next"]),
+        ({"kth": 0.5, "next": None}, ["next", "gap"]),
+    ):
+        message = f"empty_user-O0: selection boundary values not recorded: {unrecorded}"
+        assert boundary_findings(recorded) == ([], [message]), recorded
+    # A value that is not a finite number is outside the protocol: FAIL on result.json.
+    for value in ("0.5", True, math.nan, math.inf, [0.5], {"value": 0.5}):
+        fail, missing = boundary_findings({**exact, "kth": value})
+        message = "empty_user-O0: selection boundary values are not finite numbers: ['kth']"
+        assert (fail, missing) == ([(message, ["result.json"])], []), value
+    for recorded in ([0.5, 0.25, 0.25], "0.5", {**exact, "margin": 0.25}):
+        fail, missing = boundary_findings(recorded)
+        assert [m for m, _ in fail] == [
+            f"empty_user-O0: recorded selection boundary is malformed: {recorded!r}"
+        ]
+    # A verified wrong number fails on the candidate file, beside any missing value.
+    fail, missing = boundary_findings({"kth": None, "next": 0.3, "gap": 0.25})
+    message = "empty_user-O0: recorded selection boundary differs from the candidate file"
+    assert fail == [(f"{message}: ['next']", sorted(["result.json", CANDIDATE_FILE]))]
+    assert missing == ["empty_user-O0: selection boundary values not recorded: ['kth']"]
+    # No boundary at quota 0 or at every row: only an explicit null agrees.
+    for quota in (0, 4):
+        assert boundary_findings(None, quota) == ([], [])
+        fail, _ = boundary_findings(exact, quota)
+        assert fail == [(message, sorted(["result.json", CANDIDATE_FILE]))]
 
 
 def bare(**fields):
@@ -247,48 +334,186 @@ def test_load_evidence_verifies_every_manifest_entry_and_names_strays(tmp_path):
 DROP = object()
 
 
-def receipt_problems(root, **changes):
-    """check_receipt on a receipt for result.json and the manifest, with changes."""
+def recorded(start, scored, after=()):
+    """result.json's finalization record, with finalize_start as its last stage mark."""
+    return {
+        "finalization": {"start_s": start, "scored_s": scored, "finalize_by_s": 3300},
+        "stage_times": [
+            {"stage": "admitted", "elapsed_s": 0.0},
+            {"stage": "finalize_start", "elapsed_s": start},
+            *after,
+        ],
+    }
+
+
+def receipt_problems(root, result=None, **changes):
+    """check_receipt on a confirmed receipt for result.json and the manifest, with changes.
+
+    Unless one is given, result.json's record carries the receipt's own start and
+    scoring times, so only the change under test can disagree.
+    """
     for name in ("result.json", scorer.MANIFEST):
         (root / name).write_bytes(b"{}")
     digest = hashlib.sha256(b"{}").hexdigest()
     receipt = {
-        "schema_version": 1,
+        "schema_version": 2,
         "result_sha256": digest,
         "manifest_sha256": digest,
         "finalize_start_s": 3000.0,
-        "completed_s": 3001.0,
+        "scored_s": 3000.5,
+        "evidence_written_s": 3001.0,
         "finalize_by_s": 3300,
         "termination": None,
         "complete_within_deadline": True,
+        "withdrawn": None,
         **changes,
     }
     receipt = {key: value for key, value in receipt.items() if value is not DROP}
     (root / scorer.RECEIPT).write_text(json.dumps(receipt))
-    return scorer.check_receipt(root)
+    if result is None:
+        result = recorded(receipt.get("finalize_start_s"), receipt.get("scored_s"))
+    return scorer.check_receipt(root, result)
 
 
 def test_the_receipt_shows_completion_in_time_and_without_a_signal(tmp_path):
     assert receipt_problems(tmp_path) == ([], [])
-    assert receipt_problems(tmp_path, completed_s=3300.0) == ([], [])  # exactly the deadline
-    late = ["finalization completed at 3300.5s, not by 3300s"]
-    assert receipt_problems(tmp_path, completed_s=3300.5) == ([], late)
-    unrecorded = ["finalization receipt does not record a completion time"]
-    assert receipt_problems(tmp_path, completed_s=DROP) == ([], unrecorded)
+    exactly = receipt_problems(tmp_path, evidence_written_s=3300.0)
+    assert exactly == ([], [])  # exactly the deadline
+    late = ["finalization evidence written at 3300.5s, not by 3300s"]
+    assert receipt_problems(tmp_path, evidence_written_s=3300.5) == ([], late)
+    deadline = ["finalization receipt deadline 3400 is not finalize_by_s 3300s"]
+    assert receipt_problems(tmp_path, finalize_by_s=3400) == ([], deadline)
     signalled = ["finalization receipt records termination 'SIGTERM'"]
     assert receipt_problems(tmp_path, termination="SIGTERM") == ([], signalled)
-    silent = ["finalization receipt does not record termination"]
-    assert receipt_problems(tmp_path, termination=DROP) == ([], silent)
+    reason = "termination SIGTERM recorded by the check after the receipt was written"
+    withdrawn = [f"finalization receipt withdrawn: {reason!r}"]
+    assert receipt_problems(tmp_path, withdrawn=reason) == ([], withdrawn)
     incomplete = ["finalization receipt does not show completion within the deadline"]
     assert receipt_problems(tmp_path, complete_within_deadline=False) == ([], incomplete)
-    assert receipt_problems(tmp_path, complete_within_deadline=DROP) == ([], incomplete)
     mismatch = ["finalization receipt mismatch: result.json"]
     assert receipt_problems(tmp_path, result_sha256="0" * 64) == (mismatch, [])
+    # Only the schema-2 fields: a version or field set other than that is not a receipt.
+    old = ["finalization receipt is not schema 2: version 1, absent or extra fields []"]
+    assert receipt_problems(tmp_path, schema_version=1) == ([], old)
+    fields = "finalization receipt is not schema 2: version 2, absent or extra fields "
+    assert receipt_problems(tmp_path, completed_s=3001.0) == ([], [fields + "['completed_s']"])
+    for key, also in (
+        ("termination", ["finalization receipt does not record termination"]),
+        ("complete_within_deadline", incomplete),
+        ("withdrawn", []),
+    ):
+        expected = [f"{fields}[{key!r}]", *also]
+        assert receipt_problems(tmp_path, **{key: DROP}) == ([], expected), key
+
+
+@pytest.mark.parametrize(
+    ("changes", "problem"),
+    [
+        # A time that is not seconds after the job start is not a completion record.
+        (
+            {"evidence_written_s": -1.0},
+            "finalization receipt times are not seconds after the job start: "
+            "['evidence_written_s']",
+        ),
+        (
+            {"finalize_start_s": True, "scored_s": "3000.5"},
+            "finalization receipt times are not seconds after the job start: "
+            "['finalize_start_s', 'scored_s']",
+        ),
+        (
+            {"evidence_written_s": math.inf},
+            "finalization receipt times are not seconds after the job start: "
+            "['evidence_written_s']",
+        ),
+        # Evidence written before finalization started, or before it was scored.
+        (
+            {"evidence_written_s": 2999.0},
+            "finalization receipt chronology impossible: started 3000.0s, scored 3000.5s, "
+            "evidence written 2999.0s",
+        ),
+        (
+            {"scored_s": 2999.0},
+            "finalization receipt chronology impossible: started 3000.0s, scored 2999.0s, "
+            "evidence written 3001.0s",
+        ),
+    ],
+)
+def test_an_impossible_completion_record_is_unresolved(tmp_path, changes, problem):
+    assert receipt_problems(tmp_path, **changes) == ([], [problem])
+
+
+def test_the_receipt_times_are_those_result_json_records(tmp_path):
+    differ = "finalization receipt times differ from result.json's record "
+    scored = recorded(3000.0, 3000.25)
+    assert receipt_problems(tmp_path, scored) == ([], [differ + repr(scored["finalization"])])
+    assert receipt_problems(tmp_path, {}) == (
+        [],
+        [differ + "None", "finalization receipt start is not result.json's last stage mark"],
+    )
+    later = {"stage": "path_end", "elapsed_s": 3000.75}
+    again = {"stage": "finalize_start", "elapsed_s": 3000.0}
+    moved = {"stage": "finalize_start", "elapsed_s": 2999.5}
+    stages = recorded(3000.0, 3000.5)["stage_times"]
+    for marks in ([*stages, later], [*stages, again], [stages[0], moved]):
+        result = {**recorded(3000.0, 3000.5), "stage_times": marks}
+        last = ["finalization receipt start is not result.json's last stage mark"]
+        assert receipt_problems(tmp_path, result) == ([], last), marks
+
+
+def test_a_receipt_is_confirmed_only_once_the_marker_is_gone(tmp_path):
+    marker = "finalization not confirmed: the in-progress marker remains"
+    absent = "finalization receipt absent: finalization did not complete"
+    assert receipt_problems(tmp_path) == ([], [])
+    (tmp_path / scorer.FINALIZING).write_text("{}")
+    assert receipt_problems(tmp_path) == ([], [marker])
+    result = recorded(3000.0, 3000.5)
     (tmp_path / scorer.RECEIPT).write_text("[]")
-    assert scorer.check_receipt(tmp_path) == ([], ["finalization receipt unreadable: TypeError"])
+    unreadable = [marker, "finalization receipt unreadable: TypeError"]
+    assert scorer.check_receipt(tmp_path, result) == ([], unreadable)
     (tmp_path / scorer.RECEIPT).unlink()
-    absent = ["finalization receipt absent: finalization did not complete"]
-    assert scorer.check_receipt(tmp_path) == ([], absent)
+    assert scorer.check_receipt(tmp_path, result) == ([], [marker, absent])
+    (tmp_path / scorer.FINALIZING).unlink()
+    assert scorer.check_receipt(tmp_path, result) == ([], [absent])
+
+
+def failing_evidence(root):
+    """A measured result.json with an observed driver failure, and its manifest."""
+    raw = json.dumps(bare(driver_failure="CheckpointError: overlap")).encode()
+    (root / "result.json").write_bytes(raw)
+    manifest = {"schema_version": 1, "files": [evidence_entry("result.json", raw)]}
+    (root / scorer.MANIFEST).write_text(json.dumps(manifest))
+
+
+def test_a_report_that_is_not_delivered_is_an_error_never_a_failure(tmp_path, monkeypatch, capsys):
+    root = tmp_path / "evidence"
+    root.mkdir()
+    failing_evidence(root)
+
+    def scorer_cli(output):
+        return scorer.main(["--evidence-dir", str(root), "--output", str(output)])
+
+    output = tmp_path / "report.json"
+    assert scorer_cli(output) == 1  # delivered, and FAIL
+    delivered = output.read_bytes()
+    assert json.loads(delivered)["status"] == scorer.FAIL
+    assert json.loads(capsys.readouterr().out)["status"] == scorer.FAIL
+    # An existing report is never replaced.
+    assert scorer_cli(output) == 2 and output.read_bytes() == delivered
+    error = capsys.readouterr().err
+    assert error.startswith("scorer error: report not delivered: FileExistsError")
+
+    def failing_fsync(descriptor):
+        raise OSError("synthetic fsync failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scorer.os, "fsync", failing_fsync)
+        failed = tmp_path / "failed.json"
+        assert scorer_cli(failed) == 2 and not failed.exists()  # no partial report
+    error = capsys.readouterr().err
+    assert error == "scorer error: report not delivered: OSError: synthetic fsync failure\n"
+    unplaced = tmp_path / "absent" / "report.json"
+    assert scorer_cli(unplaced) == 2 and not unplaced.parent.exists()
+    assert "report not delivered: FileNotFoundError" in capsys.readouterr().err
 
 
 def test_unmeasured_or_incomplete_results_are_never_a_pass_candidate(tmp_path):

@@ -3,9 +3,11 @@
 
 A pure function of retained evidence: ``result.json``, its hashed sidecars and,
 from the CLI, the finalization receipt and the independently identified admission
-record. It cannot award acceptance. Its best status is a PASS-screen candidate
-pending independent review; evidence that is not from the admitted XPU runtime is
-labelled synthetic whatever its numbers say.
+record. From the CLI a pass also needs the receipt the driver confirmed: its
+in-progress marker gone and its times consistent with ``result.json``. It cannot
+award acceptance. Its best status is a PASS-screen candidate pending independent
+review; evidence that is not from the admitted XPU runtime is labelled synthetic
+whatever its numbers say.
 
 Per case, with BF16 logits and FP64 confidences compared in FP64:
 S = max|O0-O1|, H = max|P0-P1|, G = max over P0-O0, P0-O1, P1-O0, P1-O1, and
@@ -15,8 +17,10 @@ only if S <= 2B.
 Verdicts follow v2.1. Absent evidence is UNRESOLVED, never FAIL. An observed
 identity, structural, nonfinite, G or H violation is FAIL-screen even when other
 evidence is incomplete, provided every file the finding rests on verified against
-the manifest. A finding that rests on unverified bytes is reported but cannot fail
-the screen; integrity problems are reported separately and block a pass.
+the manifest. A G or H violation above 2B holds whatever S is; one at or below 2B
+needs T, so it also rests on the O0 and O1 values that set S. A finding that rests
+on unverified bytes is reported but cannot fail the screen; integrity problems are
+reported separately and block a pass.
 """
 
 from __future__ import annotations
@@ -25,6 +29,7 @@ import argparse
 import functools
 import json
 import math
+import os
 import re
 import sys
 from collections.abc import Callable
@@ -281,6 +286,21 @@ REQUIRED_STAGES = (
 )
 MANIFEST = "artifact-manifest.json"
 RECEIPT = "finalization-receipt.json"
+# Created when finalization starts; the driver removes it only after the receipt it
+# wrote has passed the completion check (see the driver's finalize).
+FINALIZING = "finalization-in-progress"
+RECEIPT_FIELDS = (
+    "schema_version",
+    "result_sha256",
+    "manifest_sha256",
+    "finalize_start_s",
+    "scored_s",
+    "evidence_written_s",
+    "finalize_by_s",
+    "termination",
+    "complete_within_deadline",
+    "withdrawn",
+)
 ACCEPTANCE_NOTE = "independent Evaluation review required; this scorer cannot award acceptance"
 DRIVER_PENDING_NOTE = "independent Evaluation acceptance pending"
 
@@ -814,14 +834,20 @@ def gate(case_id: str, quantity: str, values: dict[str, Tensor]) -> dict[str, An
         if scale is not None:
             pair["ratio_to_max_S_floor"] = pair["max_abs"] / scale
         if name != "S" and pair["max_abs"] > limit:
+            # Above 2B a violation holds whatever S is. At or below it the violation
+            # needs T, so it rests on the O0 and O1 values that set S as well.
+            by_cap = pair["max_abs"] > cap
+            rests_on = set(names[name]) if by_cap else {*names[name], *names["S"]}
             record["violations"].append(
                 {
                     "pair": name,
                     "max_abs": pair["max_abs"],
                     "limit": limit,
                     "limit_kind": record["limit_kind"],
+                    "proved_by": "cap 2B" if by_cap else "T from S",
                     "location": pair["location"],
                     "between": list(names[name]),
+                    "rests_on": sorted(rests_on, key=LABELS.index),
                 }
             )
     if s is not None and s > cap:
@@ -976,16 +1002,38 @@ def check_boundary(
         tied = (index[candidate[index] == kth] + start).tolist()
     files = (sidecar(label, "candidate_confidence_fp64"),)
     recorded_boundary = margins["selection_boundary"]
-    if isinstance(recorded_boundary, dict) and isinstance(boundary, dict):
-        absent = sorted(map(str, set(boundary) - set(recorded_boundary)))
-        if absent:
-            f.absent(f"{label}: selection boundary fields not recorded: {absent}")
-        if set(recorded_boundary) - set(boundary) or _conflicts(recorded_boundary, boundary):
+    if boundary is None:
+        # No boundary at this quota: only an explicit null agrees.
+        if recorded_boundary is not None:
             f.failed(
                 f"{label}: recorded selection boundary differs from the candidate file", *files
             )
-    elif not _same(recorded_boundary, boundary):
-        f.failed(f"{label}: recorded selection boundary differs from the candidate file", *files)
+    elif recorded_boundary is None:
+        f.absent(f"{label}: selection boundary not recorded")
+    elif not isinstance(recorded_boundary, dict) or set(recorded_boundary) - set(boundary):
+        f.failed(f"{label}: recorded selection boundary is malformed: {_brief(recorded_boundary)}")
+    else:
+        # A boundary exists, so kth, next and gap must each be a finite number: an
+        # absent or null value is missing, and anything else is checked.
+        values = {key: recorded_boundary.get(key) for key in boundary}
+        unrecorded = [key for key, value in values.items() if value is None]
+        malformed = [
+            key for key, value in values.items() if value is not None and not _is_number(value)
+        ]
+        wrong = [
+            key
+            for key, value in values.items()
+            if _is_number(value) and not _same(value, boundary[key])
+        ]
+        if unrecorded:
+            f.absent(f"{label}: selection boundary values not recorded: {unrecorded}")
+        if malformed:
+            f.failed(f"{label}: selection boundary values are not finite numbers: {malformed}")
+        if wrong:
+            f.failed(
+                f"{label}: recorded selection boundary differs from the candidate file: {wrong}",
+                *files,
+            )
     recorded = call.get("selection_boundary_ties")
     if recorded is not None and not _same(recorded, tied):
         f.failed(
@@ -1513,10 +1561,12 @@ def score_case(
     for quantity, record in gates.items():
         f.missing.extend(f"{case_id}: {m}" for m in record["missing"])
         for v in record["violations"]:
-            files = [sidecar(f"{case_id}-{s}", GATE_FILES[quantity]) for s in v["between"]]
+            # Every file the violation rests on, including O0 and O1 when it needs T.
+            files = [sidecar(f"{case_id}-{s}", GATE_FILES[quantity]) for s in v["rests_on"]]
+            basis = "holds whatever S is" if v["proved_by"] == "cap 2B" else "needs S from O0, O1"
             f.failed(
                 f"{case_id}: {quantity} {v['pair']} max |diff| {v['max_abs']!r} > "
-                f"{v['limit_kind']} {v['limit']!r} at {v['location']}",
+                f"{v['limit_kind']} {v['limit']!r} at {v['location']} ({basis})",
                 *files,
             )
     report = {
@@ -1926,7 +1976,7 @@ def load_evidence(root: Path) -> tuple[dict[str, Any] | None, list[str], list[st
     records: dict[str, dict[str, Any]] = {}
     for entry in entries:
         name = entry.get("relative_path") if isinstance(entry, dict) else None
-        if not _is_text(name) or name in records or name in (MANIFEST, RECEIPT):
+        if not _is_text(name) or name in records or name in (MANIFEST, RECEIPT, FINALIZING):
             problems.append(f"manifest entry invalid: {_brief(entry)}")
             continue
         records[name] = entry
@@ -1937,7 +1987,7 @@ def load_evidence(root: Path) -> tuple[dict[str, Any] | None, list[str], list[st
             continue
         if len(raw) != entry.get("size_bytes") or sha256(raw) != entry.get("sha256"):
             problems.append(f"manifest integrity mismatch: {name}")
-    known = {*records, MANIFEST, RECEIPT}
+    known = {*records, MANIFEST, RECEIPT, FINALIZING}  # check_receipt reports a marker
     strays = sorted(p.name for p in root.iterdir() if p.name not in known)
     if "result.json" not in records:
         return None, [*problems, "result.json is not in the artifact manifest"], strays
@@ -1956,17 +2006,28 @@ def load_evidence(root: Path) -> tuple[dict[str, Any] | None, list[str], list[st
     return result, problems, strays
 
 
-def check_receipt(root: Path) -> tuple[list[str], list[str]]:
-    """The finalization receipt: (integrity problems, completion problems)."""
+def check_receipt(root: Path, result: Any) -> tuple[list[str], list[str]]:
+    """The finalization receipt: (integrity problems, completion problems).
+
+    A pass needs the receipt the driver confirmed. The in-progress marker must be
+    gone, which happens only after the check that follows the receipt write. The
+    receipt must hash result.json and the manifest, record no signal and no
+    withdrawal, and claim completion within the deadline. Its times must be possible,
+    in time, and those of result.json's finalization record and last stage mark. An
+    impossible or contradictory record is a completion problem: UNRESOLVED, never FAIL.
+    """
+    completion: list[str] = []
+    if os.path.lexists(root / FINALIZING):
+        completion.append("finalization not confirmed: the in-progress marker remains")
     path = root / RECEIPT
     if not path.is_file():
-        return [], ["finalization receipt absent: finalization did not complete"]
+        return [], [*completion, "finalization receipt absent: finalization did not complete"]
     try:
         receipt = json.loads(safe_path(root, RECEIPT).read_bytes())
         if not isinstance(receipt, dict):
             raise TypeError("receipt is not an object")
     except Exception as exc:
-        return [], [f"finalization receipt unreadable: {type(exc).__name__}"]
+        return [], [*completion, f"finalization receipt unreadable: {type(exc).__name__}"]
     integrity: list[str] = []
     for name, key in (("result.json", "result_sha256"), (MANIFEST, "manifest_sha256")):
         try:
@@ -1975,22 +2036,66 @@ def check_receipt(root: Path) -> tuple[list[str], list[str]]:
             digest = None
         if receipt.get(key) != digest:
             integrity.append(f"finalization receipt mismatch: {name}")
-    completion: list[str] = []
-    completed = receipt.get("completed_s")
-    limit = SCHEDULE["finalize_by_s"]
-    if not _is_number(completed):
-        completion.append("finalization receipt does not record a completion time")
-    elif completed > limit:
-        completion.append(f"finalization completed at {completed!r}s, not by {limit}s")
-    # A signal before or during finalization: the receipt cannot tell which, and
-    # either one prevents a pass.
+    if not _same(receipt.get("schema_version"), 2) or set(receipt) != set(RECEIPT_FIELDS):
+        differing = sorted(map(str, set(receipt) ^ set(RECEIPT_FIELDS)))
+        completion.append(
+            f"finalization receipt is not schema 2: version {receipt.get('schema_version')!r}, "
+            f"absent or extra fields {differing}"
+        )
+    # A signal before or during finalization: either one prevents a pass.
     if "termination" not in receipt:
         completion.append("finalization receipt does not record termination")
     elif receipt["termination"] is not None:
         completion.append(f"finalization receipt records termination {receipt['termination']!r}")
+    if receipt.get("withdrawn") is not None:
+        completion.append(f"finalization receipt withdrawn: {_brief(receipt['withdrawn'])}")
     if receipt.get("complete_within_deadline") is not True:
         completion.append("finalization receipt does not show completion within the deadline")
-    return integrity, completion
+    return integrity, [*completion, *receipt_chronology(receipt, result)]
+
+
+def receipt_chronology(receipt: dict[str, Any], result: Any) -> list[str]:
+    """The receipt's times: possible, in time, and those that result.json records."""
+    limit = SCHEDULE["finalize_by_s"]
+    problems: list[str] = []
+    if not _same(receipt.get("finalize_by_s"), limit):
+        problems.append(
+            f"finalization receipt deadline {receipt.get('finalize_by_s')!r} is not "
+            f"finalize_by_s {limit}s"
+        )
+    keys = ("finalize_start_s", "scored_s", "evidence_written_s")
+    times = [receipt.get(key) for key in keys]
+    invalid = [
+        key
+        for key, value in zip(keys, times, strict=True)
+        if not (_is_number(value) and value >= 0)
+    ]
+    if invalid:
+        problems.append(
+            f"finalization receipt times are not seconds after the job start: {invalid}"
+        )
+        return problems
+    start, scored, written = times
+    if not start <= scored <= written:
+        problems.append(
+            f"finalization receipt chronology impossible: started {start!r}s, scored "
+            f"{scored!r}s, evidence written {written!r}s"
+        )
+    if written > limit:
+        problems.append(f"finalization evidence written at {written!r}s, not by {limit}s")
+    record = result.get("finalization") if isinstance(result, dict) else None
+    if not _same(record, {"start_s": start, "scored_s": scored, "finalize_by_s": limit}):
+        problems.append(
+            f"finalization receipt times differ from result.json's record {_brief(record)}"
+        )
+    marks = result.get("stage_times") if isinstance(result, dict) else None
+    marks = marks if isinstance(marks, list) else []
+    starts = [m for m in marks if isinstance(m, dict) and m.get("stage") == "finalize_start"]
+    if not (
+        len(starts) == 1 and marks[-1] is starts[0] and _same(starts[0].get("elapsed_s"), start)
+    ):
+        problems.append("finalization receipt start is not result.json's last stage mark")
+    return problems
 
 
 def read_bounded(path: Path, limit: int = 8 * 1024 * 1024) -> bytes:
@@ -2026,11 +2131,31 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     if report is None:
         return 2
-    v1.write_json(args.output, report)
-    print(
-        json.dumps({"status": report["status"], "synthetic_outcome": report["synthetic_outcome"]})
-    )
+    # Delivering the report is part of the run: a failure there is an error, never FAIL.
+    try:
+        write_report(args.output, report)
+        summary = {"status": report["status"], "synthetic_outcome": report["synthetic_outcome"]}
+        print(json.dumps(summary))
+    except Exception as exc:
+        print(f"scorer error: report not delivered: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
     return {FAIL: 1, PASS_PENDING: 3}.get(report["status"], 2)
+
+
+def write_report(path: Path, report: dict[str, Any]) -> None:
+    """Write the report once and fsync it. An existing file is never replaced, and a
+    partial file left by a failed write is removed (this call created it)."""
+    raw = (json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+    target = safe_path(path.parent, path.name)
+    stream = target.open("xb")  # FileExistsError leaves an existing report untouched
+    try:
+        with stream:
+            stream.write(raw)
+            stream.flush()
+            os.fsync(stream.fileno())
+    except BaseException:
+        target.unlink(missing_ok=True)
+        raise
 
 
 def evaluate(args: argparse.Namespace) -> dict[str, Any] | None:
@@ -2049,7 +2174,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any] | None:
     if result is None:
         report = unscored("; ".join(problems))
     else:
-        receipt_integrity, completion = check_receipt(root)
+        receipt_integrity, completion = check_receipt(root, result)
         external = set(args.external_file)
         unlisted = [f"unlisted file: {name}" for name in strays if name not in external]
         report = score(

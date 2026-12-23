@@ -751,6 +751,28 @@ def artifact_records(root: Path) -> list[dict[str, Any]]:
     return records
 
 
+WITHDRAWAL = scorer.RECEIPT + ".withdrawal"
+
+
+def write_durable(root: Path, name: str, value: Any) -> bytes:
+    """Write JSON to a new file, never over an existing one, and fsync it."""
+    raw = (json.dumps(value, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
+    with safe_path(root, name).open("xb") as stream:
+        stream.write(raw)
+        stream.flush()
+        os.fsync(stream.fileno())
+    return raw
+
+
+def sync_directory(root: Path) -> None:
+    """fsync the directory, so the entries created, replaced or removed in it persist."""
+    descriptor = os.open(safe_path(root), os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def finalize(
     result: dict[str, Any],
     root: Path,
@@ -760,11 +782,18 @@ def finalize(
 ) -> dict[str, Any]:
     """Hash and score, write result.json and its manifest once, then the receipt.
 
-    The finalization receipt is written last. A signal received or the finalize
-    deadline passed at any point up to it leaves no pass (a verified FAIL stands); so
-    does an absent receipt, which is what a kill before completion leaves.
-    ``admission`` is the run context the driver read; the independent re-score must
-    be given the admission record named by the launch packet instead.
+    The completion cutoff is the confirming check. An in-progress marker is made
+    durable first. result.json and the manifest are then written and fsynced, and the
+    receipt records the clock read after that (``evidence_written_s``) and the signal
+    state at that point. Once the receipt itself is fsynced, the check reads the
+    clock and the signal state again (:func:`confirm_receipt`). The receipt shows
+    completion only if both reads were within ``finalize_by_s`` with no signal;
+    otherwise it is withdrawn by an atomic replacement. The marker is removed only
+    after that. A kill or error at any point before the removal is durable leaves
+    the marker, and the scorer then gives no pass, as it does for an absent, late,
+    signalled or withdrawn receipt; a verified FAIL stands. ``admission`` is the run
+    context the driver read; the independent re-score must be given the admission
+    record named by the launch packet instead.
     """
     if termination is not None:
         termination.finalizing = True
@@ -774,6 +803,8 @@ def finalize(
     if start > limit:
         result["failure_reasons"].append(f"finalize deadline exceeded at {start:.3f}s")
     clock.journal = None  # hashed below; it must not change afterwards
+    write_durable(root, scorer.FINALIZING, {"finalize_start_s": start})
+    sync_directory(root)
     result["artifacts"].extend(artifact_records(root))
     try:
         score = scorer.score(result, root, admission=admission)
@@ -798,10 +829,10 @@ def finalize(
             scorer.SYNTHETIC: "synthetic-qualification-only",
         }.get(score["status"], "unresolved")
     result["failure_reasons"].append(scorer.DRIVER_PENDING_NOTE)
-    v1.write_json(root / "result.json", result)
-    raw = (root / "result.json").read_bytes()
-    v1.write_json(
-        root / scorer.MANIFEST,
+    raw = write_durable(root, "result.json", result)
+    manifest = write_durable(
+        root,
+        scorer.MANIFEST,
         {
             "schema_version": 1,
             "files": [
@@ -810,21 +841,67 @@ def finalize(
             ],
         },
     )
-    manifest = (root / scorer.MANIFEST).read_bytes()
-    completed = clock.elapsed()
+    sync_directory(root)
+    # Read after the evidence is durable; the receipt's own durability is confirmed below.
+    written = clock.elapsed()
     requested = termination.requested if termination is not None else None
     receipt = {
-        "schema_version": 1,
+        "schema_version": 2,
         "result_sha256": sha256(raw),
         "manifest_sha256": sha256(manifest),
         "finalize_start_s": start,
-        "completed_s": completed,
+        "scored_s": scored,
+        "evidence_written_s": written,
         "finalize_by_s": limit,
         "termination": requested,
-        "complete_within_deadline": completed <= limit and requested is None,
+        "complete_within_deadline": written <= limit and requested is None,
+        "withdrawn": None,
     }
-    v1.write_json(root / scorer.RECEIPT, receipt)
+    write_durable(root, scorer.RECEIPT, receipt)
+    sync_directory(root)
+    receipt = confirm_receipt(root, receipt, clock, termination)
+    os.unlink(safe_path(root, scorer.FINALIZING))
+    sync_directory(root)
     return receipt
+
+
+def confirm_receipt(
+    root: Path,
+    receipt: dict[str, Any],
+    clock: StageClock,
+    termination: Termination | None,
+) -> dict[str, Any]:
+    """The check after the receipt is durable, which is the completion cutoff.
+
+    The clock is read first, then the signal state. A receipt that shows completion
+    stands only if the clock read is within finalize_by_s and no signal is recorded;
+    otherwise a withdrawn copy, fsynced, replaces it atomically. A signal recorded
+    after this check does not withdraw it: the evidence was already durable.
+    """
+    checked = clock.elapsed()
+    signalled = termination.requested if termination is not None else None
+    limit = receipt["finalize_by_s"]
+    reasons = []
+    if checked > limit:
+        reasons.append(
+            f"checked at {checked:.3f}s after the receipt was written, past finalize_by_s {limit}s"
+        )
+    if signalled is not None:
+        reasons.append(
+            f"termination {signalled} recorded by the check after the receipt was written"
+        )
+    if not receipt["complete_within_deadline"] or not reasons:
+        return receipt
+    withdrawn = {
+        **receipt,
+        "termination": signalled,
+        "complete_within_deadline": False,
+        "withdrawn": "; ".join(reasons),
+    }
+    write_durable(root, WITHDRAWAL, withdrawn)
+    os.replace(safe_path(root, WITHDRAWAL), safe_path(root, scorer.RECEIPT))
+    sync_directory(root)
+    return withdrawn
 
 
 def execute(args: argparse.Namespace, termination: Termination | None = None) -> dict[str, Any]:
@@ -864,7 +941,8 @@ def execute(args: argparse.Namespace, termination: Termination | None = None) ->
         if root.is_relative_to(input_path.absolute()) or input_path.absolute().is_relative_to(root):
             raise CheckpointError("output/input overlap")
     root.mkdir(parents=True, exist_ok=True)
-    if any((root / name).exists() for name in ("result.json", scorer.MANIFEST, scorer.RECEIPT)):
+    prior = ("result.json", scorer.MANIFEST, scorer.RECEIPT, scorer.FINALIZING, WITHDRAWAL)
+    if any(os.path.lexists(root / name) for name in prior):
         raise v1.EvidenceError("output already contains a result; no overwrite/retry")
     if any(p.name.endswith(EVIDENCE_SUFFIXES) for p in root.iterdir()):
         raise v1.EvidenceError(
@@ -1090,7 +1168,8 @@ def run_admitted(
 def main(argv: list[str] | None = None) -> int:
     """Exit 1 FAIL-screen, 3 candidate pending independent review, 2 otherwise; never 0.
 
-    A candidate also needs the finalization receipt to show completion in time.
+    A candidate also needs the confirmed finalization receipt. An error after
+    finalization, in the receipt check or the summary, exits 2, never 1.
     """
     args = parser().parse_args(argv)
     termination = Termination()
@@ -1102,15 +1181,20 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     finally:
         termination.restore()
-    status = result["screen_score"]["status"]
-    receipt_integrity, completion = scorer.check_receipt(safe_path(args.output_dir))
-    summary = {
-        "status": result["status"],
-        "screen_status": status,
-        "failure_reasons": result["failure_reasons"],
-        "finalization": receipt_integrity + completion or "complete within the deadline",
-    }
-    print(json.dumps(summary))
+    try:
+        status = result["screen_score"]["status"]
+        root = safe_path(args.output_dir)
+        receipt_integrity, completion = scorer.check_receipt(root, result)
+        summary = {
+            "status": result["status"],
+            "screen_status": status,
+            "failure_reasons": result["failure_reasons"],
+            "finalization": receipt_integrity + completion or "complete within the deadline",
+        }
+        print(json.dumps(summary))
+    except Exception as exc:
+        print(f"U2 v2 screen report error: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 2
     if status == scorer.PASS_PENDING and (receipt_integrity or completion):
         return 2
     return {scorer.FAIL: 1, scorer.PASS_PENDING: 3}.get(status, 2)

@@ -716,6 +716,161 @@ def test_invalid_calibration_without_an_observed_failure_is_unresolved(tmp_path,
     assert_unresolved(scored)
 
 
+def gate_findings(items):
+    """(case, quantity, pair) of each gate finding among ``items``, sorted."""
+    found = []
+    for item in items:
+        if " max |diff| " in item:
+            case, quantity, pair = item.split()[:3]
+            found.append((case.removesuffix(":"), quantity, pair))
+    return sorted(found)
+
+
+def flagged(*names):
+    """Integrity problems for the named evidence files, as a manifest check reports them."""
+    return [f"manifest integrity mismatch: {name}" for name in names]
+
+
+GATED_PAIRS = ("H", "G:P0-O0", "G:P0-O1", "G:P1-O0", "G:P1-O1")
+GATE_FILE_NAMES = {"logits": "logits", "confidence": "candidate-confidence"}
+
+
+def findings_for(quantity, *pairs):
+    """short_final_block's gate findings for ``pairs``, as ``gate_findings`` lists them."""
+    return sorted(("short_final_block", quantity, pair) for pair in pairs)
+
+
+def test_a_violation_needing_T_is_unverified_unless_O0_and_O1_verify(tmp_path, generator, report):
+    """P0 and P1 logits 0.125 either side of O0 = O1: S = 0, so T = 0.04, far below 2B = 1.5.
+
+    Every gated pair, H and the four cross-pairs, is then a violation that needs T.
+    """
+    plan = Plan(offsets("short_final_block", P0=0.125, P1=-0.125))
+    _, root, session = run(tmp_path, generator, report, plan)
+    result = synthetic_result(session, root)
+    scored = score(result, root)
+    record = scored["cases"]["short_final_block"]["gates"]["logits"]
+    assert (record["S"], record["T"], record["cap_2B"], record["H"]) == (0.0, 0.04, 1.5, 0.25)
+    assert {v["pair"]: (v["proved_by"], v["rests_on"]) for v in record["violations"]} == {
+        "H": ("T from S", ["O0", "P0", "P1", "O1"]),
+        "G:P0-O0": ("T from S", ["O0", "P0", "O1"]),
+        "G:P0-O1": ("T from S", ["O0", "P0", "O1"]),
+        "G:P1-O0": ("T from S", ["O0", "P1", "O1"]),
+        "G:P1-O1": ("T from S", ["O0", "P1", "O1"]),
+    }
+    assert scored["cases"]["short_final_block"]["gates"]["confidence"]["violations"] == []
+    assert_failed(scored)
+    every = findings_for("logits", *GATED_PAIRS)
+    assert gate_findings(scored["fail"]) == every
+    # Either O0 or O1 unverified: S is unknown, so no violation below 2B is proved.
+    for suffix in ("O0", "O1"):
+        problems = flagged(f"short_final_block-{suffix}-0-logits.bin")
+        scored = score(result, root, integrity_problems=problems)
+        assert scored["fail"] == [], suffix
+        unverified = scored["fail_findings_on_unverified_evidence"]
+        assert gate_findings(unverified) == every, suffix
+        assert outcome(scored) == scorer.UNRESOLVED
+    # A file a violation does not rest on leaves it proved.
+    problems = flagged("short_final_block-O1-0-candidate-confidence.bin")
+    scored = score(result, root, integrity_problems=problems)
+    assert_failed(scored)
+    assert gate_findings(scored["fail"]) == every
+    # One PRISM execution unverified: the other's pairs with O0 and O1 stand.
+    for suffix, other in (("P0", "P1"), ("P1", "P0")):
+        problems = flagged(f"short_final_block-{suffix}-0-logits.bin")
+        scored = score(result, root, integrity_problems=problems)
+        assert_failed(scored, suffix)
+        standing = findings_for("logits", f"G:{other}-O0", f"G:{other}-O1")
+        assert gate_findings(scored["fail"]) == standing, suffix
+        held = findings_for("logits", "H", f"G:{suffix}-O0", f"G:{suffix}-O1")
+        unverified = scored["fail_findings_on_unverified_evidence"]
+        assert gate_findings(unverified) == held, suffix
+
+
+def test_a_violation_above_2B_needs_only_its_own_pair(tmp_path, generator, report):
+    # 1.75 below the others, above 2B = 1.5; lowering a non-winning logit keeps the
+    # confidence ranks, so the selection and its boundary hold.
+    plan = Plan(offsets("short_final_block", P0=-1.75))
+    _, root, session = run(tmp_path, generator, report, plan)
+    result = synthetic_result(session, root)
+    record = score(result, root)["cases"]["short_final_block"]["gates"]["logits"]
+    assert {v["pair"]: (v["proved_by"], v["rests_on"]) for v in record["violations"]} == {
+        "H": ("cap 2B", ["P0", "P1"]),
+        "G:P0-O0": ("cap 2B", ["O0", "P0"]),
+        "G:P0-O1": ("cap 2B", ["P0", "O1"]),
+    }
+    # O1 unverified: S is unknown, but H and P0-O0 exceed 2B whatever S is.
+    scored = score(result, root, integrity_problems=flagged("short_final_block-O1-0-logits.bin"))
+    assert_failed(scored)
+    assert gate_findings(scored["fail"]) == findings_for("logits", "H", "G:P0-O0")
+    unverified = scored["fail_findings_on_unverified_evidence"]
+    assert gate_findings(unverified) == findings_for("logits", "G:P0-O1")
+
+
+def test_confidence_violations_rest_on_the_confidence_files_that_set_S(tmp_path, generator, report):
+    # The lowest-ranked row of P0 and P1: logits 1.25 and 0.625 off (H 0.625), FP64
+    # confidence about 0.0163 and 0.0057 off (H about 0.0105). Every gated pair of both
+    # quantities lies between T (0.04 and 0.004) and 2B (1.5 and about 0.0715), and the
+    # row stays lowest-ranked, so the selection holds.
+    deltas = {"P0": 1.25, "P1": 0.625}
+    plan = Plan({INDEX[f"short_final_block-{s}"]: [(3, 100, d)] for s, d in deltas.items()})
+    _, root, session = run(tmp_path, generator, report, plan)
+    result = synthetic_result(session, root)
+    scored = score(result, root)
+    gates = scored["cases"]["short_final_block"]["gates"]
+    for quantity in scorer.QUANTITIES:
+        violations = gates[quantity]["violations"]
+        proved_by = {v["pair"]: v["proved_by"] for v in violations}
+        assert proved_by == dict.fromkeys(GATED_PAIRS, "T from S"), quantity
+        location = {"logits": [3, 100], "confidence": [3]}[quantity]
+        assert all(v["location"] == location for v in violations), quantity
+    assert_failed(scored)
+    every = {quantity: findings_for(quantity, *GATED_PAIRS) for quantity in scorer.QUANTITIES}
+    both = sorted(every["logits"] + every["confidence"])
+    assert gate_findings(scored["fail"]) == both
+    # O0's or O1's file for one quantity unverified: only that quantity loses its S,
+    # and every violation of the other quantity stands.
+    for suffix in ("O0", "O1"):
+        for quantity, other in (("logits", "confidence"), ("confidence", "logits")):
+            context = (suffix, quantity)
+            name = GATE_FILE_NAMES[quantity]
+            problems = flagged(f"short_final_block-{suffix}-0-{name}.bin")
+            scored = score(result, root, integrity_problems=problems)
+            assert_failed(scored, context)
+            assert gate_findings(scored["fail"]) == every[other], context
+            unverified = scored["fail_findings_on_unverified_evidence"]
+            assert gate_findings(unverified) == every[quantity], context
+    # Both of O1's files unverified: nothing is proved.
+    problems = flagged(*(f"short_final_block-O1-0-{n}.bin" for n in GATE_FILE_NAMES.values()))
+    scored = score(result, root, integrity_problems=problems)
+    assert scored["fail"] == [] and outcome(scored) == scorer.UNRESOLVED
+    assert gate_findings(scored["fail_findings_on_unverified_evidence"]) == both
+
+
+BOUNDARY = ("near_tie_margins", "selection_boundary")
+
+
+def test_null_selection_boundary_values_are_unresolved_and_malformed_ones_fail(
+    tmp_path, generator, report
+):
+    """Every first step here has a selection boundary, so its values are required."""
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    for nulls in (None, {"kth": None, "next": None, "gap": None}):
+        damaged = json.loads(json.dumps(result))
+        for capture in damaged["session"]["captures"]:
+            capture["calls"][0]["near_tie_margins"]["selection_boundary"] = nulls
+        scored = score(damaged, root)
+        assert_unresolved(scored, nulls)
+        assert sum("selection boundary" in item for item in scored["missing"]) == len(LABELS)
+    boundary = at("empty_user-P1", *CALL, *BOUNDARY)
+    for key in ("kth", "next", "gap"):
+        assert_unresolved(score(altered(result, (*boundary, key), None), root), key)
+        for value in ("0.5", True, math.nan, math.inf, [0.5]):
+            assert_failed(score(altered(result, (*boundary, key), value), root), (key, value))
+    assert_failed(score(altered(result, boundary, [0.5, 0.25, 0.25]), root))
+
+
 @pytest.mark.parametrize("suffix", ["O0", "P0"])
 def test_nonfinite_logits_fail_on_either_path(tmp_path, generator, report, suffix):
     plan = Plan(offsets("short_final_block", **{suffix: math.nan}))
@@ -969,8 +1124,9 @@ def test_finalization_past_its_deadline_leaves_no_pass(
     clock = v2.StageClock(origin, wall=lambda: origin + 3299.0, monotonic=lambda: now[0])
     scoring_with(monkeypatch, lambda: now.__setitem__(0, 2.0))
     receipt = finalized(result, root, clock=clock)
-    assert (receipt["finalize_start_s"], receipt["completed_s"]) == (3299.0, 3301.0)
-    assert receipt["complete_within_deadline"] is False
+    times = ("finalize_start_s", "scored_s", "evidence_written_s")
+    assert [receipt[key] for key in times] == [3299.0, 3301.0, 3301.0]
+    assert receipt["complete_within_deadline"] is False and receipt["withdrawn"] is None
     assert "finalization scored at 3301.000s, past finalize_by_s 3300s" in result["failure_reasons"]
     # A missed deadline prevents a pass; a verified FAIL stands.
     expected = scorer.UNRESOLVED if quota == 2 else scorer.FAIL
@@ -978,7 +1134,7 @@ def test_finalization_past_its_deadline_leaves_no_pass(
     code, rescored = rescore(tmp_path, root, "late")
     assert code == 2 and rescored["embedded_status_matches"]
     assert outcome(rescored) == expected
-    assert "finalization completed at 3301.0s, not by 3300s" in rescored["missing"]
+    assert "finalization evidence written at 3301.0s, not by 3300s" in rescored["missing"]
 
 
 def test_a_signal_during_finalization_leaves_no_pass(tmp_path, generator, report, monkeypatch):
@@ -994,6 +1150,90 @@ def test_a_signal_during_finalization_leaves_no_pass(tmp_path, generator, report
     code, rescored = rescore(tmp_path, root, "signalled")
     assert code == 2 and rescored["embedded_status_matches"]
     assert_unresolved(rescored)
+
+
+def during_receipt_write(monkeypatch, effect):
+    """Run ``effect`` once the receipt is written and fsynced, before the check that follows."""
+    real = v2.write_durable
+
+    def writing(root, name, value):
+        raw = real(root, name, value)
+        if name == scorer.RECEIPT:
+            effect()
+        return raw
+
+    monkeypatch.setattr(v2, "write_durable", writing)
+
+
+def test_a_late_check_after_the_receipt_write_withdraws_the_receipt(
+    tmp_path, generator, report, monkeypatch
+):
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    origin, now = 1_000_000.0, [0.0]
+    clock = v2.StageClock(origin, wall=lambda: origin + 3299.0, monotonic=lambda: now[0])
+    during_receipt_write(monkeypatch, lambda: now.__setitem__(0, 2.0))
+    receipt = finalized(result, root, clock=clock)
+    # The evidence was durable at 3299 s, but the check after the receipt write was late.
+    assert_pass_candidate(result["screen_score"])
+    assert (receipt["evidence_written_s"], receipt["complete_within_deadline"]) == (3299.0, False)
+    late = "checked at 3301.000s after the receipt was written, past finalize_by_s 3300s"
+    assert receipt["withdrawn"] == late and receipt["termination"] is None
+    assert json.loads((root / scorer.RECEIPT).read_bytes()) == receipt
+    assert not (root / scorer.FINALIZING).exists() and not (root / v2.WITHDRAWAL).exists()
+    code, rescored = rescore(tmp_path, root, "late-check")
+    assert code == 2 and rescored["embedded_status_matches"] is False
+    assert_unresolved(rescored)
+    assert f"finalization receipt withdrawn: {late!r}" in rescored["missing"]
+
+
+def test_a_signal_after_the_receipt_write_withdraws_the_receipt(
+    tmp_path, generator, report, monkeypatch
+):
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    termination = v2.Termination()
+    during_receipt_write(monkeypatch, lambda: termination._handle(signal.SIGTERM, None))
+    receipt = finalized(result, root, termination=termination)  # deferred, never raised
+    assert result["termination"] is None  # result.json was durable before the signal
+    assert_pass_candidate(result["screen_score"])
+    assert receipt["termination"] == "SIGTERM" and receipt["complete_within_deadline"] is False
+    signalled = "termination SIGTERM recorded by the check after the receipt was written"
+    assert receipt["withdrawn"] == signalled
+    assert json.loads((root / scorer.RECEIPT).read_bytes()) == receipt
+    assert not (root / scorer.FINALIZING).exists() and not (root / v2.WITHDRAWAL).exists()
+    code, rescored = rescore(tmp_path, root, "signal-after-write")
+    assert code == 2 and rescored["embedded_status_matches"] is False
+    assert_unresolved(rescored)
+    assert "finalization receipt records termination 'SIGTERM'" in rescored["missing"]
+    assert f"finalization receipt withdrawn: {signalled!r}" in rescored["missing"]
+
+
+class Killed(BaseException):
+    """A kill nothing in the driver handles, as SIGKILL would be."""
+
+
+def test_a_kill_before_the_check_leaves_the_receipt_unconfirmed(
+    tmp_path, generator, report, monkeypatch
+):
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+
+    def kill():
+        raise Killed
+
+    during_receipt_write(monkeypatch, kill)
+    with pytest.raises(Killed):
+        finalized(result, root)
+    # The receipt on disk claims completion, but the check never ran.
+    written = json.loads((root / scorer.RECEIPT).read_bytes())
+    assert written["complete_within_deadline"] is True and written["withdrawn"] is None
+    assert (root / scorer.FINALIZING).is_file()
+    code, rescored = rescore(tmp_path, root, "killed")
+    assert code == 2 and rescored["embedded_status_matches"] is False
+    assert_unresolved(rescored)
+    assert "finalization not confirmed: the in-progress marker remains" in rescored["missing"]
+    assert rescored["integrity"] == []  # the marker is a known file, not an unlisted one
 
 
 def test_a_missing_or_altered_receipt_leaves_no_pass(tmp_path, generator, report):
@@ -1257,14 +1497,29 @@ def test_execute_records_a_scored_result_for_each_admission_refusal(
     with pytest.raises(v1.EvidenceError, match="partial prior evidence"):
         v2.execute(v2.parser().parse_args(argv))
     assert sorted(path.name for path in partial.iterdir()) == ["short_final_block-O0-0-logits.bin"]
-    # A receipt left alone by an earlier finalization is a prior result too.
-    stale = tmp_path / "stale"
-    stale.mkdir()
-    (stale / scorer.RECEIPT).write_text("{}\n")
-    argv[argv.index(str(partial))] = str(stale)
-    with pytest.raises(v1.EvidenceError, match="no overwrite"):
-        v2.execute(v2.parser().parse_args(argv))
-    assert sorted(path.name for path in stale.iterdir()) == [scorer.RECEIPT]
+    # A receipt, marker or withdrawal left by an earlier finalization is a prior result too.
+    previous = str(partial)
+    for name in (scorer.RECEIPT, scorer.FINALIZING, v2.WITHDRAWAL):
+        stale = tmp_path / f"stale-{name}"
+        stale.mkdir()
+        (stale / name).write_text("{}\n")
+        argv[argv.index(previous)] = previous = str(stale)
+        with pytest.raises(v1.EvidenceError, match="no overwrite"):
+            v2.execute(v2.parser().parse_args(argv))
+        assert sorted(path.name for path in stale.iterdir()) == [name]
+
+
+def test_a_receipt_check_error_after_finalization_exits_2_never_1(tmp_path, monkeypatch, capsys):
+    def broken(*args):
+        raise OSError("synthetic receipt read failure")
+
+    monkeypatch.setattr(scorer, "check_receipt", broken)
+    context = {"v2_observer_sha256": "0" * 64}  # refused and scored FAIL
+    code, _, output = execute_refused(tmp_path, monkeypatch, context, {}, "xpu:0")
+    assert code == 2
+    error = "U2 v2 screen report error: OSError: synthetic receipt read failure\n"
+    assert capsys.readouterr().err.endswith(error)
+    assert_refusal_finalized(output, 1, "EvidenceError: executing v2_observer_sha256 differs")
 
 
 def test_execute_refuses_an_unrecordable_hook_registry_before_the_checkpoint_loads(

@@ -1,9 +1,12 @@
-# U2 BF16 first-step screen, protocol v2.1: operational addendum (draft A1)
+# U2 BF16 first-step screen, protocol v2.1: operational addendum (draft A1, reissued)
 
-**Status.** Draft for Evaluation's freeze check. It binds nothing until it is posted
-unchanged as a versioned Paperclip document, and the admission record names that
-document's revision and the SHA256 of its body (`operational_addendum_revision`,
-`operational_addendum_sha256`). It authorizes no job.
+**Status.** Draft for Evaluation's freeze check. Review r2 did not adopt the first issue
+(package revision 2, SHA256
+`516029ab340349cd1f33ce61c871ba68fcdf01c20df60cdc06ceaae46d4bd1da`). This reissue
+corrects its completion and signal claims (finding R2-1) and carries revision 3's hashes.
+It binds nothing until it is posted unchanged as a versioned Paperclip document, and the
+admission record names that document's revision and the SHA256 of its body
+(`operational_addendum_revision`, `operational_addendum_sha256`). It authorizes no job.
 
 **Applies to.**
 - Protocol v2.1: document revision `0c0c0960-ae5f-42ea-af3b-342e910ce9ea`, body SHA256
@@ -13,8 +16,8 @@ document's revision and the SHA256 of its body (`operational_addendum_revision`,
 
 | File | SHA256 |
 |---|---|
-| `tools/parity/u2_text_v2.py` (driver) | `ffff7ea75c51d97195ff1cbf680b5e7cdf6963fd4eeb2a39f53b711a1181f43e` |
-| `tools/parity/u2_text_v2_score.py` (scorer) | `61a938ae29751536cf3e7ade80daab2fc1b83e9931d06ae2ca1f596072a29969` |
+| `tools/parity/u2_text_v2.py` (driver) | `6702e50f83464a9c1d398beafbc65a7d1a928b61d9868fd7b70fb3ef3e9eef22` |
+| `tools/parity/u2_text_v2_score.py` (scorer) | `53096457fadd49fd80e3108627355b62250630c5da70d6d7a5ca04692162d3b6` |
 | `tools/parity/u2_text.py` (v1 evaluator, frozen) | `74366e7678bbefa3d6b7ffd54b76478759e76f6bed07140cee9a8cd961ec691e` |
 | `tests/fixtures/u2_aurora_text_parity_v1.json` (frozen) | `103aeddaf7175f74513f29ca748d3b331726468b5d35fdeff033079c9843c48f` |
 
@@ -33,14 +36,14 @@ that is not within [0, 3600) s before its own start.
 | `setup_complete_by` | 2100 | driver, when the pre-session full verification ends | no forward is admitted; recorded |
 | `stop_admitting_forwards_at` | 2700 | driver, before each forward | the forward is refused unexecuted and recorded; the session stops |
 | `final_verification_start_by` | 3060 | driver | the post-session full verification is skipped and recorded |
-| `finalize_by` | 3300 | driver; the receipt records completion | no pass; the evidence is still written |
+| `finalize_by` | 3300 | driver: the receipt records when the evidence was durable, and the check after the receipt confirms or withdraws it (section 2) | no pass; the evidence is still written |
 | watchdog SIGTERM | 3420 | job script, `timeout` | the driver records the signal and finalizes partial evidence |
-| watchdog SIGKILL | 3480 | job script, `timeout -k 60` | hard kill; no receipt |
+| watchdog SIGKILL | 3480 | job script, `timeout -k 60` | hard kill; no confirmed receipt |
 | PBS walltime | 3600 | PBS | |
 
-- **No pass, and no FAIL on its own.** A missed deadline, a signal or an absent receipt
-  never gives a pass, and never gives FAIL by itself. A FAIL whose evidence verified
-  stands.
+- **No pass, and no FAIL on its own.** A missed deadline, a signal, or an absent,
+  unconfirmed or withdrawn receipt never gives a pass, and never gives FAIL by itself. A
+  FAIL whose evidence verified stands.
 - **The scorer re-checks the recorded stage times.** Each required stage must be
   recorded, the times must not decrease, and each stage must fall within its deadline.
   Every path must be admitted before 2700 s. A recorded schedule other than this one is
@@ -50,33 +53,89 @@ that is not within [0, 3600) s before its own start.
 
 ## 2. Completion receipt
 
-`finalize` writes `result.json`, then `artifact-manifest.json`, then
-`finalization-receipt.json`. Each is written once, with exclusive create.
+**Order of writes.** `finalize` creates each file once, with exclusive create, and fsyncs
+it. It fsyncs the output directory after each step.
+1. `finalization-in-progress`, a marker, as finalization starts.
+2. `result.json`, then `artifact-manifest.json`.
+3. `finalization-receipt.json`.
+4. The confirming check (below). To withdraw the receipt, it writes a withdrawn copy to
+   `finalization-receipt.json.withdrawal` and renames it over the receipt atomically.
+5. The marker is removed.
 
-| Receipt field | Meaning |
+| Receipt field (schema 2) | Meaning |
 |---|---|
+| `schema_version` | 2 |
 | `result_sha256`, `manifest_sha256` | SHA256 of the two files as written |
-| `finalize_start_s`, `completed_s`, `finalize_by_s` | elapsed seconds from the origin |
-| `termination` | the first SIGTERM or SIGINT received before or during finalization; otherwise null |
-| `complete_within_deadline` | true only if `completed_s` ≤ `finalize_by_s` and no signal was received |
+| `finalize_start_s` | the `finalize_start` stage mark, which must be `result.json`'s last stage mark |
+| `scored_s` | the clock read after scoring |
+| `evidence_written_s` | the clock read after `result.json` and the manifest were fsynced and the directory synced |
+| `finalize_by_s` | 3300 |
+| `termination` | the first SIGTERM or SIGINT recorded when the receipt was built, counting from the handler's installation at driver start; otherwise null. A withdrawn copy carries the signal the check found |
+| `complete_within_deadline` | true only if `evidence_written_s` ≤ `finalize_by_s` and `termination` is null; false in a withdrawn copy |
+| `withdrawn` | null; in a withdrawn copy, the check's reasons |
 
-A pass candidate (exit 3) needs a receipt that meets all of these:
-- it exists and parses;
-- its two hashes match the retained `result.json` and manifest; a mismatch is an
-  integrity problem;
-- it records completion by 3300 s, `termination` null and `complete_within_deadline`
-  true; otherwise the result is UNRESOLVED, or FAIL if a verified failure stands.
+Times are elapsed seconds from the origin. `result.json`'s `finalization` record holds
+`start_s`, `scored_s` and `finalize_by_s`, which must equal the receipt's.
+
+**The completion cutoff is the confirming check.** It runs once the receipt is durable.
+It reads the clock, then the signal state. If the receipt shows completion and the clock
+read is past 3300 s, or a signal has been recorded, the receipt is withdrawn. The marker
+is removed only after the check.
+
+**A pass candidate (exit 3) needs all of these** in the independent re-score. Otherwise
+the result is UNRESOLVED, or FAIL if a verified failure stands.
+- The marker is absent.
+- The receipt exists and parses, and it is schema 2 with exactly the fields above.
+- Its two hashes match the retained `result.json` and manifest. A mismatch is an
+  integrity problem.
+- `termination` and `withdrawn` are null, and `complete_within_deadline` is true.
+- Its times are finite and not negative, with `finalize_start_s` ≤ `scored_s` ≤
+  `evidence_written_s` ≤ 3300, and `finalize_by_s` is 3300.
+- `finalize_start_s` and `scored_s` equal `result.json`'s `finalization` record, and
+  `finalize_start_s` is its last stage mark.
+
+An impossible or contradictory record is UNRESOLVED, never FAIL.
+
+**What a confirmed receipt guarantees,** given the reviewed driver:
+- `result.json` and the manifest were durable by 3300 s;
+- the receipt was then durable, and the check after it read the clock at or before
+  3300 s;
+- no SIGTERM or SIGINT was recorded from the handler's installation through that check.
+
+A standing receipt does not retain the check's own clock reading; a withdrawn copy
+records it in `withdrawn`.
+
+**What it does not cover.**
+- **The steps after the check:** removing the marker, syncing the directory and exiting.
+  A kill or error before the marker's removal is durable leaves the marker, so the
+  result is UNRESOLVED. A signal after the check is not recorded and changes nothing
+  retained.
+- **The pre-finalization window** (below).
+- **What the driver cannot observe:** SIGKILL, a node failure or PBS ending the job. These
+  leave the marker or no receipt, so the result is UNRESOLVED.
 
 **Signal handling.**
+- **During the session:** the first SIGTERM or SIGINT raises once and the session
+  unwinds. Finalization records it in `result.json` and the receipt, so there is no pass.
 - **During finalization:** signals are deferred from the first statement of `finalize`
-  and recorded, not raised. A signal during finalization therefore still leaves a
-  complete, scored and hashed record.
+  and recorded, not raised. The record is still complete, scored and hashed.
+  - A signal recorded before the receipt is built is in its `termination`.
+  - A signal recorded after that, up to the check, withdraws the receipt.
 - **Just before finalization:** a first signal in the few instructions between the end of
-  the session and that statement aborts finalization instead. That leaves no result and
-  no receipt, so the outcome is UNRESOLVED. This errs toward no outcome, never toward a
-  pass; a FAIL observed in that session would be lost.
-- **Later signals:** a second signal is ignored. A signal after the receipt is written
-  changes nothing that is retained.
+  the session and that first statement aborts finalization instead. That leaves no
+  result and no receipt, so the outcome is UNRESOLVED. This errs toward no outcome, never
+  toward a pass; a FAIL observed in that session would be lost. Review r2 accepted this
+  as a disclosed limitation.
+- **Later signals:** a second signal is ignored. A signal after the check changes nothing
+  retained. Exit codes then come from `timeout` or the shell (section 5); the independent
+  re-score decides the outcome.
+
+**Tested** with an injected clock and local signal handlers, not with PBS or PALS:
+- a clock read past 3300 s at the check withdraws the receipt;
+- a signal recorded after the receipt write withdraws it;
+- a kill between the receipt write and the check leaves the marker, which is UNRESOLVED;
+- finalization whose evidence is written after 3300 s gives no pass;
+- impossible, negative, non-finite or contradictory receipt times are UNRESOLVED.
 
 ## 3. Resource accounting
 
@@ -152,9 +211,9 @@ python -I tools/parity/u2_text_v2_score.py --evidence-dir <output directory> \
 | Code | Meaning |
 |---|---|
 | 1 | FAIL-screen |
-| 3 | pass candidate pending review; needs a complete receipt (section 2) |
-| 2 | anything else, including a refusal, an internal error or synthetic evidence |
-| 124 | the watchdog's TERM ended the run; if the driver received it, `result.json` and the receipt record `termination` |
+| 3 | pass candidate pending review; needs the confirmed receipt (section 2) |
+| 2 | anything else, including a refusal, an internal error, an error after finalization or synthetic evidence |
+| 124 | the watchdog's TERM ended the run. A TERM the driver recorded by the confirming check is in `result.json`, the receipt or its withdrawn copy, and none of these is a pass |
 | 137 | SIGKILL; `hard_kill` is true |
 | 143 | the job script itself received TERM, for example from `qdel` |
 
@@ -176,7 +235,7 @@ The launch packet must still be separately reviewed.
 1. **TERM forwarding is unverified.** TERM may not reach the Python rank through PALS
    `mpiexec`.
    - **Why the risk is bounded:** the driver's own deadlines do not depend on the signal,
-     and nothing passes without a complete receipt. If TERM is not forwarded, the KILL
+     and nothing passes without a confirmed receipt. If TERM is not forwarded, the KILL
      at 3480 s or PBS at 3600 s ends the run, and the result is UNRESOLVED.
    - **Decision for Infrastructure:** confirm forwarding, or run the single process
      without `mpiexec`.
