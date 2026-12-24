@@ -1,0 +1,248 @@
+# U2 engineering test v1: projector-only training on one Aurora XPU tile
+
+**Status:** prepared; not yet run. **Claim:** none. This is engineering evidence only.
+
+## Purpose
+
+The test checks that the PR4 native path trains on Aurora: forward, backward and
+AdamW on `U2ContinuousProjector`, peak XPU memory, atomic checkpoints, and a restart
+in a new process that continues the same run.
+
+- The targets are existing AstroPRISM spectrum captions, used only as stand-ins.
+- U2 and AION-1 stay frozen; only the projector (Linear 768→2048, FP32) trains.
+- `U2NativeAdapter` and its admission path are not used.
+
+The PRI-36 split marks every row `hold`, and its split document does not authorise
+training. This run is the projector-only engineering test the user chose. No loss
+value from it supports a scientific claim, and it does not change the hold.
+
+## What runs
+
+`tools/u2_engtest/pbs/engtest_debug.pbs` runs four steps on one debug node, each as
+one rank on tile 0 (`ZE_FLAT_DEVICE_HIERARCHY=FLAT`, `ZE_AFFINITY_MASK=0`):
+
+| Step | Environment | Tool | What it does |
+|---|---|---|---|
+| `extract` | AION (polymathic-aion 0.0.2) | `extract_aion_spectrum_features.py` | Frozen AION-1 Base spectrum features `[416, 273, 768]` FP32, the captions, and a manifest |
+| `part-a` | U2 parity | `train_projector.py` | Fresh run, forced stop after step 8 |
+| `part-b` | U2 parity | `train_projector.py --resume --reference-dir` | Resumes to step 16, then trains an uninterrupted 0→16 reference in the same process |
+| `check` | U2 parity | `verify_continuity.py` | Compares part-a plus part-b with the reference |
+
+Each training process verifies the source and asset manifests and strict-loads U2
+once, in BF16 on `xpu:0`, through the existing loader, exactly as the parity runner
+does. It then builds `U2NativeForward` with `NativeConfigV1(profile="u2_split_v1")`.
+
+Each micro-step does the following:
+
+1. Compile one caption with the existing text/denoise compiler.
+2. Attach its 273 feature rows with `prepare_native_batch`.
+3. Run `U2NativeForward.forward` and take `native_objective` with the reference policy.
+4. Backpropagate into the projector.
+
+Each optimizer step clips gradients to norm 1.0, steps AdamW and checks that the frozen
+weights have not changed. A full rehash of the frozen weights ends every run.
+
+## Inputs and pinned identities
+
+The tools refuse to run if any of these do not match.
+
+**Objects.** The 416 `fit` rows of the PRI-36 split manifest:
+
+- Paperclip document `c382cb18-9529-4ad4-9c3d-986ecb8d41eb`, revision `1355cfed-86c7-4651-86fa-00d0e112974c` (number 2).
+- Body SHA256 `e197fa2f755f5c9f5295ab26b31935e03f8fe8d3751668d0c7034f4d7f620c8b`.
+- 340 groups, all from the original train split.
+
+The split CSV is committed byte for byte as `tools/u2_engtest/pri36_p3_split.csv`
+(SHA256 `5310197f47491d68708efe940365a5f3f03797e5ab64f98777c59b77920b7097`). The
+extractor also checks the candidate-to-row mapping hash
+`f8defba6a387a2ae2a675a5ece2098a44ef314490585962c13f3eb37c54ff712`.
+
+**Data.** AstroPRISM release `77c577500423771a9fddeb22a37ad86624b7fe86`:
+
+- `SHA256SUMS` itself must hash to `36803855c1cf56d64715ee40e7e8a36091c46049d4148de4e0a2cbf7e9b0f50f`.
+- The four spectrum arrays (646 × 7781), `metadata/candidates.jsonl` and `data/spectrum_caption/train.parquet` must match both their `SHA256SUMS` entries and the pins in the extractor.
+- Caption rows must carry the constants the AstroPRISM prepare tool writes (accepted, reviewed, `training_allowed`, `alignment_training`, train split). The rows must also match the split CSV's IDs and groups.
+
+**Encoder.** AION-1 Base, `polymathic-ai/aion-base` at revision
+`40541618104bab0fa85c8af68daeb867a720bb8c`, from PRI-36 encoder manifest document
+`423d3b6c-cc62-4eb9-82f9-9358c7e53575`, revision `ab5182cd-8f9f-4594-a92d-a3025e374952`.
+Four files are pinned by size and hash:
+
+| File | Pin |
+|---|---|
+| `model.safetensors` | SHA256 `b89465b7…234b` |
+| `config.json` | git blob `6f1f456a…` |
+| `codecs/spectrum/model.safetensors` | SHA256 `37734361…3c9b` |
+| `codecs/spectrum/config.json` | git blob `cf222587…` |
+
+The spectrum path mirrors the AstroPRISM implementation (935d2ba):
+
+1. Build `DESISpectrum` from FP32 copies of flux, ivar and wavelength plus the boolean mask.
+2. `SpectrumCodec.encode` gives 273 tokens.
+3. `AION.encode(..., num_encoder_tokens=273)` gives `[273, 768]`.
+
+Every parameter is frozen and the codec runs in FP32. The PRI-36 delivery-validation
+document (`0b9d6e19-68ae-4aa4-b91c-12f8b986928f`, revision
+`ef42c587-a83e-40a5-8666-7e3e7b979a1f`) is recorded in the feature manifest.
+
+**Feature identity.** The manifest's `feature_identity` holds exactly the five fields
+PR4 requires: `modality = spectrum`, plus the encoder and codec revisions and digests.
+Each digest is the SHA256 of the canonical file-identity record. Every sample's
+`source_digest` hashes the dataset revision, the candidate index and its four spectrum
+rows. The projector checkpoint manifest is built by PR4's `projector_manifest` from
+this identity.
+
+**U2.** The source root, source manifest and asset manifest are the ones admitted for
+Phase B, and both manifests are given by SHA256. The checkpoint root is the directory
+named `nvidia`.
+
+## Training configuration (fixed before data)
+
+| Setting | Value |
+|---|---|
+| Optimizer steps | 16 (forced stop after 8) |
+| Micro-steps per step | 4, one sample each |
+| Learning rate | AdamW 1e-4, betas (0.9, 0.999), eps 1e-8, no weight decay |
+| Gradient clip | norm 1.0 |
+| Seed and block size | seed 0, block size 32 |
+| Objective policy | `reference` |
+| `--min-admitted` | 64, the number of samples one 16-step run draws |
+
+The sample order is a seeded SHA256 permutation of the admitted samples for each
+epoch. The compile seed of each micro-step is also a SHA256 function of the seed and
+the micro-step index. The initial projector comes from the seed inside a forked RNG.
+None of the numbers depends on global RNG state, so a resumed run recomputes exactly
+the schedule an uninterrupted run would.
+
+Captions are never truncated. A sample is excluded, and the reason recorded in
+`data-plan.json`, in these cases:
+
+- its caption contains a reserved U2 marker or tokens outside the plain-text domain;
+- its text rows exceed the position limit;
+- its text rows plus 273 feature rows exceed `min(768, model positions)`.
+
+## Checkpoints, resume and stopping
+
+Checkpoint files:
+
+- `checkpoints/state-stepNNNNNN.pt` holds PR4's `save_projector_checkpoint` payload, the AdamW state, the step, the data cursor, every RNG state and the identity context. The context covers the train, native-config, data-plan, feature-manifest and projector-manifest digests, the caption codec identity and the full `U2NativeForward.binding`.
+- A sidecar `.pt.json` records the file's SHA256 and size. `latest.json` points to the newest checkpoint.
+- Every file is written to a temporary name, fsynced and renamed. Checkpoints are never overwritten.
+
+Resume reads the checkpoint with `weights_only=True`. It refuses any difference in the
+context, step or cursor, then restores the projector, the optimizer and every RNG
+state. Run directories, step logs and run records are exclusive, so a label cannot be
+reused.
+
+Each process stops cleanly when the next step would cross the deadline (job start plus
+58 minutes, less a 300 s margin). The margin is for the final checkpoint and the full
+frozen-weight rehash. A deadline stop exits with 3 and leaves a resumable checkpoint.
+Exit codes are 0 for done, 2 for refused and 1 for failed.
+
+## Continuity check
+
+The check compares part-a plus part-b with the uninterrupted reference.
+
+These must match exactly:
+
+- the statuses;
+- the link from part-b back to part-a's final checkpoint, by step and SHA256;
+- every identity digest and the binding;
+- step coverage 1..16;
+- the full micro-step schedule: sample, compile seed and batch digest.
+
+These must agree within tolerances fixed now, because the U2 oracle was not bitwise
+repeatable on XPU in Phase B:
+
+| Quantity | Tolerance |
+|---|---|
+| Per-micro-step loss | rtol 0.02 plus atol 1e-3 |
+| Final projector distance, relative to the reference weights | ≤ 0.01 |
+| Final projector distance, relative to the reference's movement from its initial weights | ≤ 0.1 |
+
+The movement-relative measure catches a lost optimizer state or a restart from initial
+weights even when the weights barely move. The check also reports bitwise flags for
+the losses, the projector and the optimizer state. On CPU the synthetic tests require
+bitwise equality.
+
+## Deviations from the requested design, and why
+
+1. **The extractor is standalone.** It mirrors the 935d2ba spectrum path, because that code is not on the PR4 branch and this change adds files only.
+2. **AION is checked by file bytes, not by the snapshot name.** The board recorded the Aurora copy's revision as unverified. The snapshot directory name is an explicit `--aion-revision` argument, and symlinks may not leave the repository directory.
+3. **Each micro-step holds one sample.** 273 feature rows plus the prompt and caption must fit the 768-position native limit. Captions that do not fit are excluded and recorded, never cut.
+4. **The reference run shares part-b's process.** This avoids a third U2 load of several minutes. The resume itself still happens in a new process.
+5. **On XPU, losses and weights are checked within tolerances.** On CPU the tests prove exact resume.
+6. **Global RNG states are saved and restored although training draws none of them.** A resumed process therefore leaves the RNG exactly where an uninterrupted one would.
+
+## Job plan, outputs and storage
+
+**Resources.** One debug node for at most 1:00:00 walltime, on `ModCon`, with
+`filesystems=flare`. Add `home` if any input lives in home. Expected use is 0.5 to
+0.75 node-hours, with a hard cap of 1.0.
+
+**Time estimates.** These are unmeasured:
+
+- extraction: 3–5 min;
+- each U2 load with manifest checks: 3–6 min, twice;
+- 32 optimizer steps: 8 + 8 + 16 reference, 128 micro-steps at 2–6 s each;
+- three full frozen rehashes: 1–2 min each.
+
+The deadline guard bounds the total.
+
+**Exit status.** The job stops at the first failing step and exits with its
+status: 2 refused (an input, manifest or runtime check failed closed), 1 failed, 3 deadline stop (a resumable
+checkpoint remains), 4 module or directory setup failed. `steps.tsv` records each
+step's status and times.
+
+**Outputs.** Everything goes in one new directory, `<output-root>/u2-engtest-<jobid>/`, on flare:
+
+| Output | Size |
+|---|---|
+| `features/`: `features.npy` (416 × 273 × 768 FP32), codec tokens, `samples.jsonl`, `manifest.json` | about 350 MB |
+| `run/`, `reference/`: data plan, step logs (loss, gradient norm, step time and peak memory per step), run records, U2 provenance | a few MB |
+| Three checkpoints | about 19 MB each |
+| `continuity.json`, `steps.tsv`, and a copy of the env file, repository HEAD and module lists under `inputs/` and `logs/` | small |
+
+Total: about 0.45 GB. Nothing is published.
+
+## Site facts needed before submission
+
+Put these in an env file on flare and pass it with `qsub -v ENGTEST_ENV=<env file>`.
+It must hold paths only, never tokens or secrets.
+
+| Variable | Meaning |
+|---|---|
+| `ENGTEST_REPO` | PRISM checkout at the engineering-test commit. Optionally set `ENGTEST_EXPECTED_COMMIT`. |
+| `ENGTEST_OUTPUT_ROOT` | Existing parent directory on flare |
+| `ENGTEST_DATASET_ROOT` | AstroPRISM release root (77c5775…) |
+| `ENGTEST_AION_MODULES`, `ENGTEST_AION_PYTHON` | Modules and Python with polymathic-aion 0.0.2 |
+| `ENGTEST_AION_CACHE_DIR`, `ENGTEST_AION_REVISION` | HF cache holding `models--polymathic-ai--aion-base`, and its snapshot name (40 hex) |
+| `ENGTEST_PARITY_MODULES`, `ENGTEST_PARITY_PYTHON` | The Phase B U2 parity environment |
+| `ENGTEST_U2_SOURCE_ROOT`, `ENGTEST_U2_SOURCE_MANIFEST`, `ENGTEST_U2_SOURCE_MANIFEST_SHA256` | U2 source and its manifest |
+| `ENGTEST_U2_CHECKPOINT_ROOT`, `ENGTEST_U2_ASSET_MANIFEST`, `ENGTEST_U2_ASSET_MANIFEST_SHA256` | U2 weights (`nvidia`) and the asset manifest |
+| Optional: `ENGTEST_MODULE_USE`, `ENGTEST_AION_DEVICE`, `ENGTEST_LAUNCH_FLAGS` | Default device `xpu:0`; default flags `-n 1 -ppn 1 --cpu-bind depth --depth 8` |
+
+Read-only checks that confirm them:
+
+```bash
+git -C <repo> rev-parse HEAD; git -C <repo> status --porcelain
+cd <dataset-root> && sha256sum SHA256SUMS && sha256sum -c --quiet SHA256SUMS
+ls <aion-cache>/models--polymathic-ai--aion-base/snapshots/
+sha256sum <aion-cache>/models--polymathic-ai--aion-base/snapshots/<rev>/model.safetensors \
+          <aion-cache>/models--polymathic-ai--aion-base/snapshots/<rev>/codecs/spectrum/model.safetensors
+<aion-python> -c 'import importlib.metadata as m; print(m.version("polymathic-aion"), m.version("torch"))'
+sha256sum <u2-source-manifest> <u2-asset-manifest>
+<parity-python> -c 'import torch, transformers; print(torch.__version__, transformers.__version__)'
+module avail frameworks 2>&1 | tail -n 5
+df -h <output-root>; myprojectquotas
+qstat -Qf debug | grep -E 'resources_max|enabled|started'
+```
+
+`torch.xpu.is_available()` is only meaningful on a compute node. The job records it
+and the device properties in each run record.
+
+## What this test does not show
+
+- Anything about caption quality, alignment or science.
+- Multi-tile or multi-node behaviour.
+- Throughput beyond one tile, or the full 768-feature-row profile with longer captions.

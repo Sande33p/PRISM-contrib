@@ -1,0 +1,215 @@
+"""Synthetic CPU tests for the engineering-test command lines.
+
+The training CLI runs end to end with an injected loader that returns the PR4
+toy ``BoundCheckpoint`` forward, so argument handling, refusal order, exit
+codes, the in-process reference run and the continuity CLI are covered without
+a real model, tokenizer or accelerator.
+"""
+
+from __future__ import annotations
+
+import importlib.util
+import json
+import sys
+from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
+import torch
+from src.training import u2_projector_engtest as engtest
+
+from test_u2_engtest_train import fake_codec, fresh_forward, write_features
+from test_u2_native_contract import CONTRACT, SYNTHETIC
+
+TOOLS = Path(__file__).resolve().parents[1] / "tools" / "u2_engtest"
+HEX = "a" * 64
+
+
+@pytest.fixture(autouse=True)
+def cpu_threads():
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    yield
+    torch.set_num_threads(previous)
+
+
+@pytest.fixture(scope="module")
+def cli():
+    modules = {}
+    for name in ("train_projector", "verify_continuity"):
+        spec = importlib.util.spec_from_file_location(
+            f"u2_engtest_{name}_cli", TOOLS / f"{name}.py"
+        )
+        module = importlib.util.module_from_spec(spec)
+        sys.modules[spec.name] = module
+        spec.loader.exec_module(module)
+        modules[name] = module
+    yield SimpleNamespace(**modules)
+    for module in modules.values():
+        sys.modules.pop(module.__name__, None)
+
+
+def toy_loader(cli, calls):
+    def loader(args):
+        calls.append(args.label)
+        return cli.train_projector.Runtime(
+            fresh_forward(), SYNTHETIC, CONTRACT, fake_codec(), {"toy": "identity"}, {"toy": "x"}
+        )
+
+    return loader
+
+
+def argv(base, features, label, *extra):
+    return [
+        "--features-dir",
+        str(features),
+        "--features-manifest-sha256",
+        engtest.sha256_file(features / "manifest.json"),
+        "--source-root",
+        str(base / "source"),
+        "--source-manifest",
+        str(base / "source.json"),
+        "--source-manifest-sha256",
+        HEX,
+        "--checkpoint-root",
+        str(base / "nvidia"),
+        "--asset-manifest",
+        str(base / "assets.json"),
+        "--asset-manifest-sha256",
+        HEX,
+        "--device",
+        "cpu",
+        "--run-dir",
+        str(base / "run"),
+        "--label",
+        label,
+        "--steps",
+        "4",
+        "--grad-accum",
+        "2",
+        "--lr",
+        "1e-3",
+        "--block-size",
+        "4",
+        *extra,
+    ]
+
+
+def status(capsys):
+    lines = capsys.readouterr().out.splitlines()
+    assert len(lines) == 1
+    return json.loads(lines[0])
+
+
+def test_split_run_resume_and_reference_pass_the_continuity_cli(cli, tmp_path, capsys):
+    features = write_features(tmp_path / "features")
+    calls = []
+    first = argv(tmp_path, features, "part-a", "--force-stop-after-step", "2")
+    assert cli.train_projector.main(first, loader=toy_loader(cli, calls)) == 0
+    part_a = status(capsys)
+    assert part_a["status"] == "written"
+    assert [(r["status"], r["end_step"]) for r in part_a["runs"]] == [("forced_stop", 2)]
+
+    reference = tmp_path / "reference"
+    second = argv(tmp_path, features, "part-b", "--resume", "--reference-dir", str(reference))
+    assert cli.train_projector.main(second, loader=toy_loader(cli, calls)) == 0
+    part_b = status(capsys)
+    assert [(r["label"], r["status"], r["start_step"], r["end_step"]) for r in part_b["runs"]] == [
+        ("part-b", "completed", 2, 4),
+        ("reference", "completed", 0, 4),
+    ]
+    assert calls == ["part-a", "part-b"]  # one load per process; the reference reuses it
+    for path in (
+        tmp_path / "run" / "u2-provenance-part-b.json",
+        reference / "u2-provenance-reference.json",
+    ):
+        assert json.loads(path.read_text()) == {"toy": "x"}
+
+    output = tmp_path / "continuity.json"
+    check = ["--run-dir", str(tmp_path / "run"), "--reference-dir", str(reference)]
+    assert cli.verify_continuity.main([*check, "--output", str(output)]) == 0
+    assert status(capsys)["status"] == "passed"
+    report = json.loads(output.read_text())
+    assert report["passed"] and report["loss_bitwise"] and report["projector"]["bitwise"]
+    assert report["tolerances"] == cli.verify_continuity.DEFAULT_TOLERANCES
+    assert cli.verify_continuity.main([*check, "--output", str(output)]) == 2
+    assert status(capsys)["status"] == "refused"
+    nan = tmp_path / "nan.json"
+    assert cli.verify_continuity.main([*check, "--output", str(nan), "--loss-rtol", "nan"]) == 2
+    assert status(capsys)["status"] == "refused" and not nan.exists()
+
+
+@pytest.mark.parametrize(
+    "case",
+    [
+        "existing_run_dir",
+        "reference_label",
+        "bad_label",
+        "forced_stop_with_reference",
+        "resume_without_checkpoint",
+        "features_manifest_sha256",
+        "steps",
+    ],
+)
+def test_refusals_come_before_the_model_load(cli, tmp_path, capsys, case):
+    features = write_features(tmp_path / "features")
+    label, extra = "part-a", []
+    if case in ("existing_run_dir", "resume_without_checkpoint"):
+        (tmp_path / "run").mkdir()
+        extra = ["--resume"] if case == "resume_without_checkpoint" else []
+    elif case == "reference_label":
+        label = "reference"
+    elif case == "bad_label":
+        label = "Part_A"
+    elif case == "forced_stop_with_reference":
+        extra = ["--force-stop-after-step", "1", "--reference-dir", str(tmp_path / "ref")]
+    args = argv(tmp_path, features, label, *extra)
+    if case == "features_manifest_sha256":
+        args[args.index("--features-manifest-sha256") + 1] = HEX
+    elif case == "steps":
+        args[args.index("--steps") + 1] = "0"
+    calls = []
+    assert cli.train_projector.main(args, loader=toy_loader(cli, calls)) == 2
+    refused = status(capsys)
+    assert refused["status"] == "refused" and refused["phase"] == "admission"
+    assert calls == []
+
+
+def test_malformed_manifest_hash_is_a_usage_error(cli, tmp_path):
+    features = write_features(tmp_path / "features")
+    args = argv(tmp_path, features, "part-a")
+    args[args.index("--asset-manifest-sha256") + 1] = "A" * 64
+    with pytest.raises(SystemExit) as info:
+        cli.train_projector.main(args, loader=toy_loader(cli, []))
+    assert info.value.code == 2
+
+
+def test_deadline_stop_exits_3_and_the_run_resumes(cli, tmp_path, capsys):
+    features = write_features(tmp_path / "features")
+    now = [1000.0]
+
+    def clock():
+        now[0] += 40.0
+        return now[0]
+
+    deadline = ["--deadline-unix", "1300", "--deadline-margin-s", "60"]
+    args = argv(tmp_path, features, "part-a", *deadline, "--first-step-estimate-s", "60")
+    assert cli.train_projector.main(args, loader=toy_loader(cli, []), clock=clock) == 3
+    stopped = status(capsys)
+    assert stopped["status"] == "deadline_stop"
+    assert [(r["status"], r["end_step"]) for r in stopped["runs"]] == [("deadline_stop", 2)]
+    resumed = argv(tmp_path, features, "part-b", "--resume")
+    assert cli.train_projector.main(resumed, loader=toy_loader(cli, [])) == 0
+    assert [(r["start_step"], r["end_step"]) for r in status(capsys)["runs"]] == [(2, 4)]
+
+
+def test_a_loader_runtime_error_is_reported_as_failed(cli, tmp_path, capsys):
+    features = write_features(tmp_path / "features")
+
+    def broken(args):
+        raise RuntimeError("device lost")
+
+    assert cli.train_projector.main(argv(tmp_path, features, "part-a"), loader=broken) == 1
+    failed = status(capsys)
+    assert failed["status"] == "failed" and failed["error"] == "device lost"
+    assert not (tmp_path / "run").exists()

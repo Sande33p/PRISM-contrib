@@ -1,0 +1,170 @@
+#!/bin/bash -l
+#PBS -N u2-engtest
+#PBS -A ModCon
+#PBS -q debug
+#PBS -l select=1
+#PBS -l walltime=01:00:00
+#PBS -l filesystems=flare
+#PBS -j oe
+#
+# U2 projector-only engineering test: one debug node, one rank on one XPU tile.
+#
+#   1. extract  frozen AION-1 Base spectrum features for the 416 PRI-36 fit objects
+#   2. part-a   train U2ContinuousProjector, forced stop at ENGTEST_STOP_AT
+#   3. part-b   resume in a new process to ENGTEST_STEPS, then an uninterrupted
+#               reference run in the same process (no third model load)
+#   4. check    verify schedule, identities, losses and the final projector
+#
+# Engineering evidence only: captions are stand-in targets, U2 and AION stay
+# frozen, and nothing here supports a scientific claim. Nothing is installed or
+# downloaded and no token file is read. Site facts come from an env file that
+# defines the ENGTEST_* names below (see docs/experiments/u2_engtest_v1.md):
+#
+#   qsub -v ENGTEST_ENV=<env file on flare> tools/u2_engtest/pbs/engtest_debug.pbs
+#
+# Exit status: 0 all steps passed; otherwise the status of the first failing
+# step (2 refused, 1 failed, 3 deadline stop, 4 module or directory setup
+# failed). steps.tsv records every step.
+
+set -euo pipefail
+umask 077
+
+if [[ -z "${PBS_JOBID:-}" ]]; then
+  echo "submit this script with qsub" >&2
+  exit 2
+fi
+if [[ -z "${ENGTEST_ENV:-}" || ! -f "${ENGTEST_ENV}" ]]; then
+  echo "ENGTEST_ENV must name the site env file" >&2
+  exit 2
+fi
+# shellcheck source=/dev/null
+source "${ENGTEST_ENV}"
+
+required=(
+  ENGTEST_REPO ENGTEST_OUTPUT_ROOT ENGTEST_DATASET_ROOT
+  ENGTEST_AION_MODULES ENGTEST_AION_PYTHON ENGTEST_AION_CACHE_DIR ENGTEST_AION_REVISION
+  ENGTEST_PARITY_MODULES ENGTEST_PARITY_PYTHON
+  ENGTEST_U2_SOURCE_ROOT ENGTEST_U2_SOURCE_MANIFEST ENGTEST_U2_SOURCE_MANIFEST_SHA256
+  ENGTEST_U2_CHECKPOINT_ROOT ENGTEST_U2_ASSET_MANIFEST ENGTEST_U2_ASSET_MANIFEST_SHA256
+)
+for name in "${required[@]}"; do
+  if [[ -z "${!name:-}" ]]; then
+    echo "ENGTEST_ENV does not define ${name}" >&2
+    exit 2
+  fi
+done
+
+# Fixed before data: 16 steps of 4 micro-steps, forced stop after step 8.
+steps="${ENGTEST_STEPS:-16}"
+stop_at="${ENGTEST_STOP_AT:-8}"
+grad_accum="${ENGTEST_GRAD_ACCUM:-4}"
+lr="${ENGTEST_LR:-1e-4}"
+seed="${ENGTEST_SEED:-0}"
+min_admitted="${ENGTEST_MIN_ADMITTED:-64}"
+aion_device="${ENGTEST_AION_DEVICE:-xpu:0}"
+aion_batch="${ENGTEST_AION_BATCH_SIZE:-16}"
+margin_s="${ENGTEST_DEADLINE_MARGIN_S:-300}"
+launcher="/opt/cray/pals/1.8/bin/mpiexec"
+read -r -a launch_flags <<< "${ENGTEST_LAUNCH_FLAGS:--n 1 -ppn 1 --cpu-bind depth --depth 8}"
+
+started="$(date +%s)"
+# Leave two minutes of the hour for the continuity check and the job epilogue.
+deadline="$((started + 3600 - 120))"
+
+out="${ENGTEST_OUTPUT_ROOT}/u2-engtest-${PBS_JOBID%%.*}"
+mkdir -- "${out}"
+mkdir -- "${out}/logs" "${out}/inputs"
+printf 'step\texit\tstart_unix\tend_unix\n' > "${out}/steps.tsv"
+trap 'printf "job\t%s\t%s\t%s\n" "$?" "${started}" "$(date +%s)" >> "${out}/steps.tsv"' EXIT
+trap 'echo "signal received; stopping" >&2; exit 143' INT TERM
+
+cp -- "${ENGTEST_ENV}" "${out}/inputs/engtest.env"
+head="$(git -C "${ENGTEST_REPO}" rev-parse HEAD 2> /dev/null || echo unknown)"
+printf '%s\n' "${head}" > "${out}/inputs/repo-head.txt"
+git -C "${ENGTEST_REPO}" status --porcelain --untracked-files=no \
+  > "${out}/inputs/repo-status.txt" 2>&1 || echo "git status unavailable" >> "${out}/inputs/repo-status.txt"
+if [[ -n "${ENGTEST_EXPECTED_COMMIT:-}" ]]; then
+  if [[ "${head}" != "${ENGTEST_EXPECTED_COMMIT}" || -s "${out}/inputs/repo-status.txt" ]]; then
+    echo "repository is not the expected clean commit" >&2
+    exit 2
+  fi
+fi
+
+# Offline, no tokens, no telemetry. The variables are cleared, not read.
+unset HF_TOKEN HUGGING_FACE_HUB_TOKEN WANDB_API_KEY OPENAI_API_KEY PAPERCLIP_API_KEY
+export HF_HUB_OFFLINE=1 TRANSFORMERS_OFFLINE=1 HF_DATASETS_OFFLINE=1 HF_HUB_DISABLE_TELEMETRY=1
+export HF_TOKEN_PATH="${out}/inputs/no-token" WANDB_MODE=disabled PYTHONDONTWRITEBYTECODE=1
+export ZE_FLAT_DEVICE_HIERARCHY=FLAT ZE_AFFINITY_MASK=0 OMP_NUM_THREADS=8
+
+# run_step NAME MODULES PYTHON SCRIPT [ARGS...]: one process on tile 0 with its own modules.
+run_step() {
+  local name="$1" modules="$2" python="$3"
+  shift 3
+  local begin code=0
+  begin="$(date +%s)"
+  # errexit does not apply inside a subshell on the left of ||, so every
+  # setup command that matters is checked explicitly (status 4).
+  (
+    set +u
+    module purge
+    if [[ -n "${ENGTEST_MODULE_USE:-}" ]]; then
+      module use "${ENGTEST_MODULE_USE}" || exit 4
+    fi
+    # shellcheck disable=SC2086
+    module load ${modules} || exit 4
+    module list > "${out}/logs/${name}.modules" 2>&1
+    set -u
+    cd -- "${ENGTEST_REPO}" || exit 4
+    exec "${launcher}" "${launch_flags[@]}" "${python}" "$@"
+  ) > "${out}/logs/${name}.out" 2> "${out}/logs/${name}.err" || code=$?
+  printf '%s\t%s\t%s\t%s\n' "${name}" "${code}" "${begin}" "$(date +%s)" >> "${out}/steps.tsv"
+  echo "${name}: exit ${code}; $(tail -n 1 "${out}/logs/${name}.out" 2>/dev/null || true)"
+  return "${code}"
+}
+
+run_step extract "${ENGTEST_AION_MODULES}" "${ENGTEST_AION_PYTHON}" \
+  tools/u2_engtest/extract_aion_spectrum_features.py \
+  --dataset-root "${ENGTEST_DATASET_ROOT}" \
+  --aion-cache-dir "${ENGTEST_AION_CACHE_DIR}" \
+  --aion-revision "${ENGTEST_AION_REVISION}" \
+  --output-dir "${out}/features" \
+  --device "${aion_device}" \
+  --batch-size "${aion_batch}" \
+  --purpose engineering-test
+
+features_sha="$(sha256sum "${out}/features/manifest.json" | cut -d ' ' -f 1)"
+train=(
+  tools/u2_engtest/train_projector.py
+  --features-dir "${out}/features"
+  --features-manifest-sha256 "${features_sha}"
+  --source-root "${ENGTEST_U2_SOURCE_ROOT}"
+  --source-manifest "${ENGTEST_U2_SOURCE_MANIFEST}"
+  --source-manifest-sha256 "${ENGTEST_U2_SOURCE_MANIFEST_SHA256}"
+  --checkpoint-root "${ENGTEST_U2_CHECKPOINT_ROOT}"
+  --asset-manifest "${ENGTEST_U2_ASSET_MANIFEST}"
+  --asset-manifest-sha256 "${ENGTEST_U2_ASSET_MANIFEST_SHA256}"
+  --device xpu:0
+  --run-dir "${out}/run"
+  --steps "${steps}"
+  --grad-accum "${grad_accum}"
+  --lr "${lr}"
+  --seed "${seed}"
+  --min-admitted "${min_admitted}"
+  --deadline-unix "${deadline}"
+  --deadline-margin-s "${margin_s}"
+)
+
+run_step part-a "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
+  "${train[@]}" --label part-a --force-stop-after-step "${stop_at}"
+
+run_step part-b "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
+  "${train[@]}" --label part-b --resume --reference-dir "${out}/reference"
+
+run_step check "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
+  tools/u2_engtest/verify_continuity.py \
+  --run-dir "${out}/run" \
+  --reference-dir "${out}/reference" \
+  --output "${out}/continuity.json"
+
+du -sh -- "${out}" > "${out}/inputs/disk-usage.txt" 2>&1 || true
+echo "u2-engtest finished; outputs in ${out}"
