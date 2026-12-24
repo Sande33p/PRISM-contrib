@@ -1077,6 +1077,7 @@ CONTEXT_FIELDS = (
 RUN_IDENTITY_FIELDS = (
     "u2_provenance_sha256",
     "source_manifest_sha256",
+    "imported_source_manifest_sha256",
     "asset_manifest_sha256",
     "checkpoint_repository",
     "checkpoint_revision",

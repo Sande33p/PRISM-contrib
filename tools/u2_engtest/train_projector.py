@@ -2,8 +2,9 @@
 """Step 2 of the U2 engineering test: train only U2ContinuousProjector on frozen features.
 
 Run in the U2 parity environment; nothing is installed or downloaded. The
-process checks its paths and the feature set first, then verifies the source
-and asset manifests, strict-loads U2 once through the existing loader (the
+process checks its paths, its two source manifests and the feature set first,
+then verifies the source and asset manifests, strict-loads U2 once through the
+existing loader (the
 pinned imports allow one load per process), builds ``U2NativeForward`` and
 calls ``src.training.u2_projector_engtest.train``. ``--resume`` continues a run
 from its latest checkpoint. ``--reference-dir`` then trains an uninterrupted
@@ -41,6 +42,7 @@ from src.backends.u2_checkpoint import (
     UnsupportedRuntimeError,
     load_checkpoint,
     require_import_runtime,
+    safe_path,
     verify_manifest,
 )
 from src.backends.u2_native import NativeConfigV1, U2NativeForward
@@ -53,6 +55,7 @@ from src.training import u2_projector_engtest as engtest
 REFERENCE_LABEL = "reference"
 _LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _HEX = re.compile(r"[0-9a-f]{64}")
+_MANIFEST_LIMIT = 64 * 1024 * 1024  # the bound verify_manifest applies
 
 
 @dataclass(frozen=True)
@@ -79,8 +82,20 @@ def parse_args(argv: Sequence[str] | None) -> argparse.Namespace:
     parser.add_argument("--features-dir", type=Path, required=True)
     parser.add_argument("--features-manifest-sha256", type=_hex, required=True)
     parser.add_argument("--source-root", type=Path, required=True)
-    parser.add_argument("--source-manifest", type=Path, required=True)
+    parser.add_argument(
+        "--source-manifest",
+        type=Path,
+        required=True,
+        help="the six-entry preflight list (source-manifest.json) that preflight_u2 reads",
+    )
     parser.add_argument("--source-manifest-sha256", type=_hex, required=True)
+    parser.add_argument(
+        "--imported-source-manifest",
+        type=Path,
+        required=True,
+        help="the imported-source trust manifest (a JSON object) that verify_manifest checks",
+    )
+    parser.add_argument("--imported-source-manifest-sha256", type=_hex, required=True)
     parser.add_argument("--checkpoint-root", type=Path, required=True)
     parser.add_argument("--asset-manifest", type=Path, required=True)
     parser.add_argument("--asset-manifest-sha256", type=_hex, required=True)
@@ -162,6 +177,66 @@ def check_paths(args: argparse.Namespace) -> None:
         raise engtest.EngtestRefused("--reference-dir must be a new directory beside the run")
 
 
+def _unique_pairs(items: list[tuple[str, Any]]) -> dict[str, Any]:
+    result: dict[str, Any] = {}
+    for key, value in items:
+        if key in result:
+            raise ValueError(f"duplicate JSON key: {key}")
+        result[key] = value
+    return result
+
+
+def _no_constant(value: str) -> Any:
+    raise ValueError(f"nonfinite JSON: {value}")
+
+
+def _pinned_json(path: Path, expected_sha256: str, flag: str) -> Any:
+    """Read one bounded manifest, check its pinned SHA256 and parse it strictly."""
+    try:
+        local = safe_path(path.parent, path.name)
+    except CheckpointError as exc:
+        raise engtest.EngtestRefused(f"{flag}: {exc}") from exc
+    if not local.is_file() or local.stat().st_size > _MANIFEST_LIMIT:
+        raise engtest.EngtestRefused(f"{flag} must name a bounded regular file")
+    raw = local.read_bytes()
+    if engtest.sha256_hex(raw) != expected_sha256:
+        raise engtest.EngtestRefused(f"{flag} does not match its pinned SHA256")
+    try:
+        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_no_constant)
+    except (UnicodeError, ValueError) as exc:
+        raise engtest.EngtestRefused(f"{flag} is not strict JSON: {exc}") from exc
+
+
+def check_source_manifests(args: argparse.Namespace) -> None:
+    """Refuse unpinned or swapped source manifests before the features or the model load.
+
+    U2 has two source manifests in different formats, and the parity runner
+    takes them separately too. ``--source-manifest`` is the six-entry preflight
+    list that ``preflight_u2`` reads. ``--imported-source-manifest`` is the
+    trust manifest, an object with a ``files`` object, that
+    ``verify_manifest(kind="source")`` checks. Each check needs its own file:
+    job 9258197 gave the list to both and was refused with "expected JSON
+    object". The loader still checks the contents; this only refuses a wrong
+    file early, from its format.
+    """
+    preflight = _pinned_json(args.source_manifest, args.source_manifest_sha256, "--source-manifest")
+    if not isinstance(preflight, list) or not all(isinstance(e, dict) for e in preflight):
+        raise engtest.EngtestRefused(
+            "--source-manifest must be the six-entry preflight list (a JSON list of file "
+            "entries), not the imported-source trust manifest"
+        )
+    imported = _pinned_json(
+        args.imported_source_manifest,
+        args.imported_source_manifest_sha256,
+        "--imported-source-manifest",
+    )
+    if not isinstance(imported, dict) or not isinstance(imported.get("files"), dict):
+        raise engtest.EngtestRefused(
+            "--imported-source-manifest must be the imported-source trust manifest (a JSON "
+            "object with a files object), not the six-entry preflight list"
+        )
+
+
 def _jsonable(value: Any) -> Any:
     if isinstance(value, Mapping):
         return {str(key): _jsonable(item) for key, item in value.items()}
@@ -206,10 +281,11 @@ def runtime_record(device: torch.device, device_identity: str) -> dict[str, Any]
 def load_u2_runtime(args: argparse.Namespace) -> Runtime:
     """Verify manifests and strict-load U2 exactly as the parity runner does."""
     device = torch.device(args.device)
+    # The trust manifest, not the preflight list; preflight_u2 below reads the list.
     source = verify_manifest(
         args.source_root,
-        args.source_manifest,
-        expected_sha256=args.source_manifest_sha256,
+        args.imported_source_manifest,
+        expected_sha256=args.imported_source_manifest_sha256,
         kind="source",
     )
     require_import_runtime(device)
@@ -255,6 +331,7 @@ def load_u2_runtime(args: argparse.Namespace) -> Runtime:
     identities = {
         "u2_provenance_sha256": engtest.sha256_hex(engtest.canonical(provenance).encode()),
         "source_manifest_sha256": args.source_manifest_sha256,
+        "imported_source_manifest_sha256": args.imported_source_manifest_sha256,
         "asset_manifest_sha256": args.asset_manifest_sha256,
         "checkpoint_repository": files.identity["repository"],
         "checkpoint_revision": files.identity["revision"],
@@ -311,6 +388,7 @@ def main(
     try:
         config, control, reference_control = build_controls(args)
         check_paths(args)
+        check_source_manifests(args)
         features = engtest.load_feature_set(
             args.features_dir, expected_manifest_sha256=args.features_manifest_sha256
         )

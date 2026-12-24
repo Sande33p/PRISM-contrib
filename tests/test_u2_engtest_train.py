@@ -41,6 +41,7 @@ CAPTIONS = (
 SYNTHETIC_IDENTITIES = {
     "u2_provenance_sha256": "1" * 64,
     "source_manifest_sha256": "2" * 64,
+    "imported_source_manifest_sha256": "9" * 64,
     "asset_manifest_sha256": "3" * 64,
     "checkpoint_repository": "synthetic/u2-toy",
     "checkpoint_revision": "synthetic-revision-v1",

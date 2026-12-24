@@ -3,11 +3,14 @@
 The training CLI runs end to end with an injected loader that returns the PR4
 toy ``BoundCheckpoint`` forward, so argument handling, refusal order, exit
 codes, the in-process reference run and the continuity CLI are covered without
-a real model, tokenizer or accelerator.
+a real model, tokenizer or accelerator. The real loader's two source-manifest
+checks also run, on six synthetic source files that are hashed and never
+executed; its checkpoint half and the model load are stubbed.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib.util
 import json
 import sys
@@ -16,6 +19,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from src.backends import u2_checkpoint as checkpoint
+from src.backends import u2_preflight as preflight
 from src.training import u2_projector_engtest as engtest
 
 from test_u2_engtest_train import (
@@ -73,7 +78,26 @@ def toy_loader(cli, calls):
     return loader
 
 
+def source_manifests(base):
+    """The two source manifests where the Phase B inputs keep them; written once.
+
+    The preflight list and the trust object only need the right shapes here;
+    ``pinned_like_source`` writes contents the real checks accept.
+    """
+    inputs = base / "inputs"
+    inputs.mkdir(parents=True, exist_ok=True)
+    listing = inputs / "source-manifest.json"
+    trust = inputs / "imported-source-manifest.json"
+    if not listing.exists():
+        listing.write_text(json.dumps([{"path": "a.py", "sha256": HEX, "revision": "toy"}]))
+    if not trust.exists():
+        record = {"source_revision": "toy", "files": {"a.py": {"bytes": 1, "sha256": HEX}}}
+        trust.write_text(json.dumps(record))
+    return listing, trust
+
+
 def argv(base, features, label, *extra):
+    listing, trust = source_manifests(base)
     return [
         "--features-dir",
         str(features),
@@ -82,9 +106,13 @@ def argv(base, features, label, *extra):
         "--source-root",
         str(base / "source"),
         "--source-manifest",
-        str(base / "source.json"),
+        str(listing),
         "--source-manifest-sha256",
-        HEX,
+        engtest.sha256_file(listing),
+        "--imported-source-manifest",
+        str(trust),
+        "--imported-source-manifest-sha256",
+        engtest.sha256_file(trust),
         "--checkpoint-root",
         str(base / "nvidia"),
         "--asset-manifest",
@@ -240,6 +268,142 @@ def test_malformed_manifest_hash_is_a_usage_error(cli, tmp_path):
     with pytest.raises(SystemExit) as info:
         cli.train_projector.main(args, loader=toy_loader(cli, []))
     assert info.value.code == 2
+
+
+@pytest.mark.parametrize(
+    ("case", "message"),
+    [
+        # Job 9258197: the preflight list was given to the trust check as well.
+        ("list_for_both", "--imported-source-manifest must be the imported-source trust manifest"),
+        ("swapped", "--source-manifest must be the six-entry preflight list"),
+        ("source_sha256", "--source-manifest does not match its pinned SHA256"),
+        ("imported_sha256", "--imported-source-manifest does not match its pinned SHA256"),
+        ("duplicate_key", "--imported-source-manifest is not strict JSON"),
+        ("missing", "--imported-source-manifest must name a bounded regular file"),
+    ],
+)
+def test_source_manifest_refusals_come_before_the_model_load(cli, tmp_path, capsys, case, message):
+    features = write_features(tmp_path / "features")
+    args = argv(tmp_path, features, "part-a")
+    listing, trust = source_manifests(tmp_path)
+
+    def give(flag, path, digest=None):
+        args[args.index(flag) + 1] = str(path)
+        args[args.index(f"{flag}-sha256") + 1] = digest or engtest.sha256_file(path)
+
+    if case == "list_for_both":
+        give("--imported-source-manifest", listing)
+    elif case == "swapped":
+        give("--source-manifest", trust)
+        give("--imported-source-manifest", listing)
+    elif case == "source_sha256":
+        give("--source-manifest", listing, HEX)
+    elif case == "imported_sha256":
+        give("--imported-source-manifest", trust, HEX)
+    elif case == "duplicate_key":
+        duplicate = tmp_path / "duplicate.json"
+        duplicate.write_text('{"files": {}, "files": {}}')
+        give("--imported-source-manifest", duplicate)
+    else:
+        give("--imported-source-manifest", tmp_path / "absent.json", HEX)
+    calls = []
+    assert cli.train_projector.main(args, loader=toy_loader(cli, calls)) == 2
+    refused = status(capsys)
+    assert refused["status"] == "refused" and refused["phase"] == "admission"
+    assert refused["error_type"] == "EngtestRefused" and refused["error"].startswith(message)
+    assert calls == []
+
+
+@pytest.fixture
+def pinned_like_source(tmp_path, monkeypatch):
+    """Six never-executed source files and both manifests in the formats Phase B admitted.
+
+    Only the six content hashes are substituted, as in test_u2_preflight; the
+    source revision and both manifest checks are the real ones.
+    """
+    source = tmp_path / "source"
+    hashes = {}
+    for name in preflight.SOURCE_HASHES:
+        path = source / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(f"raise RuntimeError('must never execute: {name}')\n")
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(preflight, "SOURCE_HASHES", hashes)
+    monkeypatch.setattr(checkpoint, "SOURCE_HASHES", hashes)
+    inputs = tmp_path / "inputs"
+    inputs.mkdir()
+    revision = preflight.SOURCE_REVISION
+    listing = [{"path": n, "sha256": d, "revision": revision} for n, d in hashes.items()]
+    (inputs / "source-manifest.json").write_text(json.dumps(listing))
+    files = {n: {"bytes": (source / n).stat().st_size, "sha256": d} for n, d in hashes.items()}
+    trust = {"source_revision": revision, "files": files}
+    (inputs / "imported-source-manifest.json").write_text(json.dumps(trust))
+    (tmp_path / "nvidia").mkdir()
+    return tmp_path
+
+
+def test_each_source_check_refuses_the_other_manifest_format(pinned_like_source):
+    """Why job 9258197 was refused, and why no one manifest can serve both checks."""
+    base = pinned_like_source
+    listing, trust = source_manifests(base)
+    with pytest.raises(checkpoint.CheckpointError, match="^expected JSON object$"):
+        checkpoint.verify_manifest(
+            base / "source", listing, expected_sha256=engtest.sha256_file(listing), kind="source"
+        )
+    requirements = preflight.U2PreflightRequirements("sha256:" + "0" * 64, "llada2_moe")
+    report = preflight.preflight_u2(
+        base / "source", base / "nvidia", requirements, source_manifest=trust
+    )
+    assert "source manifest: source manifest must be a list" in report.incompatible
+    assert not report.source_verified
+
+
+class _ReachedLoad(Exception):
+    pass
+
+
+def test_the_real_loader_gives_each_source_check_its_own_manifest(
+    cli, pinned_like_source, monkeypatch
+):
+    base = pinned_like_source
+    listing, trust = source_manifests(base)
+    module = cli.train_projector
+    args = module.parse_args(argv(base, write_features(base / "features"), "part-a"))
+    module.check_source_manifests(args)
+    real_verify, real_preflight = module.verify_manifest, module.preflight_u2
+    seen = {"verified": []}
+
+    def verify(root, manifest, *, expected_sha256, kind, variant_prefix=None):
+        seen["verified"].append((kind, manifest, expected_sha256))
+        if kind == "source":  # the real trust check, on the synthetic source
+            return real_verify(root, manifest, expected_sha256=expected_sha256, kind=kind)
+        return SimpleNamespace(files={}, identity={}, read=lambda name: b"")  # no weights here
+
+    def preflight_u2(*positional, **keywords):
+        seen["report"] = real_preflight(*positional, **keywords)
+        seen["preflight_manifest"] = keywords["source_manifest"]
+        return seen["report"]
+
+    def load(files, source, **keywords):
+        seen["source"] = source
+        raise _ReachedLoad
+
+    monkeypatch.setattr(module, "verify_manifest", verify)
+    monkeypatch.setattr(module, "preflight_u2", preflight_u2)
+    monkeypatch.setattr(module, "require_import_runtime", lambda device: None)
+    monkeypatch.setattr(module, "tokenizer_digest", lambda artifacts: "sha256:" + "0" * 64)
+    monkeypatch.setattr(module, "load_checkpoint", load)
+    with pytest.raises(_ReachedLoad):
+        module.load_u2_runtime(args)
+    assert seen["verified"] == [
+        ("source", trust, engtest.sha256_file(trust)),
+        ("checkpoint", base / "assets.json", HEX),
+    ]
+    assert seen["source"].manifest_sha256 == engtest.sha256_file(trust)
+    assert dict(seen["source"].identity) == {"revision": preflight.SOURCE_REVISION}
+    assert seen["preflight_manifest"] == listing
+    assert seen["report"].source_verified
+    assert not [item for item in seen["report"].incompatible if item.startswith("source")]
 
 
 def test_deadline_stop_exits_3_and_the_run_resumes(cli, tmp_path, capsys):

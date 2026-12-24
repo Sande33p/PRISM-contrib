@@ -1,6 +1,7 @@
 # U2 engineering test v1: projector-only training on one Aurora XPU tile
 
-**Status:** prepared; not yet run. **Claim:** none. This is engineering evidence only.
+**Status:** the first job, 9258197, was refused at admission before any training (see
+**U2** below); the cause is fixed and the test has not run yet. **Claim:** none. This is engineering evidence only.
 
 ## Purpose
 
@@ -92,9 +93,18 @@ Each digest is the SHA256 of the canonical file-identity record. Every sample's
 rows. The projector checkpoint manifest is built by PR4's `projector_manifest` from
 this identity.
 
-**U2.** The source root, source manifest and asset manifest are the ones admitted for
-Phase B, and both manifests are given by SHA256. The checkpoint root is the directory
-named `nvidia`.
+**U2.** The source root, both source manifests and the asset manifest are the ones
+admitted for Phase B, and every manifest is given by SHA256. The checkpoint root is the
+directory named `nvidia`.
+
+U2 has two source manifests in different formats, and the parity runner takes them
+separately. The source manifest (`source-manifest.json`) is the six-entry preflight
+list that `preflight_u2` reads. The imported source manifest is the trust manifest, a
+JSON object with a `files` object, that `verify_manifest(kind="source")` checks; Phase B
+named it in its run context as `imported_source_manifest`. The first job, 9258197, gave
+the preflight list to both checks. It was refused at admission ("expected JSON object")
+before any training, so the training command now takes `--imported-source-manifest`
+separately and refuses a swapped or unpinned manifest before anything loads.
 
 ## Training configuration (fixed before data)
 
@@ -246,7 +256,8 @@ It must hold paths only, never tokens or secrets.
 | `ENGTEST_AION_MODULES`, `ENGTEST_AION_PYTHON` | Modules and Python with polymathic-aion 0.0.2 |
 | `ENGTEST_AION_CACHE_DIR`, `ENGTEST_AION_REVISION` | HF cache holding `models--polymathic-ai--aion-base`, and its snapshot name (40 hex) |
 | `ENGTEST_PARITY_MODULES`, `ENGTEST_PARITY_PYTHON` | The Phase B U2 parity environment |
-| `ENGTEST_U2_SOURCE_ROOT`, `ENGTEST_U2_SOURCE_MANIFEST`, `ENGTEST_U2_SOURCE_MANIFEST_SHA256` | U2 source and its manifest |
+| `ENGTEST_U2_SOURCE_ROOT`, `ENGTEST_U2_SOURCE_MANIFEST`, `ENGTEST_U2_SOURCE_MANIFEST_SHA256` | U2 source and its six-entry preflight list |
+| `ENGTEST_U2_IMPORTED_SOURCE_MANIFEST`, `ENGTEST_U2_IMPORTED_SOURCE_MANIFEST_SHA256` | The imported-source trust manifest (Phase B's `imported_source_manifest`) |
 | `ENGTEST_U2_CHECKPOINT_ROOT`, `ENGTEST_U2_ASSET_MANIFEST`, `ENGTEST_U2_ASSET_MANIFEST_SHA256` | U2 weights (`nvidia`) and the asset manifest |
 | Optional: `ENGTEST_MODULE_USE`, `ENGTEST_AION_DEVICE`, `ENGTEST_LAUNCH_FLAGS` | Default device `xpu:0`; default flags `-n 1 -ppn 1 --cpu-bind depth --depth 8` |
 
@@ -259,7 +270,7 @@ ls <aion-cache>/models--polymathic-ai--aion-base/snapshots/
 sha256sum <aion-cache>/models--polymathic-ai--aion-base/snapshots/<rev>/model.safetensors \
           <aion-cache>/models--polymathic-ai--aion-base/snapshots/<rev>/codecs/spectrum/model.safetensors
 <aion-python> -c 'import importlib.metadata as m; print(m.version("polymathic-aion"), m.version("torch"))'
-sha256sum <u2-source-manifest> <u2-asset-manifest>
+sha256sum <u2-source-manifest> <u2-imported-source-manifest> <u2-asset-manifest>
 <parity-python> -c 'import torch, transformers; print(torch.__version__, transformers.__version__)'
 module avail frameworks 2>&1 | tail -n 5
 df -h <output-root>; myprojectquotas
