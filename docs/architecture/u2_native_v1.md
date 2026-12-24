@@ -59,7 +59,9 @@ prefixes = split_prefix_batch(batch_features, batch_valid, sample_ids, provenanc
   sample takes the exact text-only path. An all-invalid prefix is rejected.
   There is no learned missing-modality token.
 - Inference also bounds prefix storage to 2 MiB per request, 128 MiB per
-  adapter and 128 entries, reserved and released with request admission.
+  adapter and 128 entries. A new request's exact snapshot size is charged
+  before any feature byte is copied, so snapshots still being copied count
+  against the adapter bound, and a failed copy releases its charge once.
 
 `NativeConfigV1` bounds default to these ceilings and may only be lowered. The
 `synthetic` profile admits source-named CPU toys for tests only.
@@ -80,6 +82,16 @@ Prefix rows have positions `0..P_s-1` and are clean, unsupervised and weight
 zero. Text positions, clean copies included, shift once by `P_s`. `text_rows`
 and `original_to_native` map text-batch rows and source positions to native
 rows.
+
+Revalidation includes the schedule, because the mask trusts block IDs. Each
+noisy turn is recompiled from its uncorrupted tokens, natural length and the
+batch block size, and its block, type and loss-weight rows must be the
+compiler's own, BOA, think-marker and tail rules included. Each sample's turns
+must keep the compiler's order: context and noisy turns by turn ID, then the
+clean copies in the same order. A batch with swapped, renumbered or shifted
+block IDs, or whose `block_size` differs from the one its rows were compiled
+with, is rejected before any feature copy or mask. Nothing is repaired and no
+random state is drawn.
 
 The text-to-text block of `allowed` is exactly the text batch's
 `attention_allowed()`.
@@ -211,24 +223,66 @@ adapter.native_provenance("r1")  # prefix row count and content identity
 `src/backends/u2_text_runtime.py` with an optional prefix: temperature zero, no
 guidance, low-confidence reveal, every scheduled forward including quota-zero
 steps, whole-block commits and no KV cache. Without a prefix it matches that
-loop step for step. Admission first reserves `P + prompt + 1 + max_new_tokens`
-positions against capacity. Each forward sees the prefix, prompt, BOA,
-committed blocks and the current noisy block, and runs through
+loop step for step. It checks `P + prompt + 1 + max_new_tokens` positions
+against capacity before its first forward. Each forward sees the prefix,
+prompt, BOA, committed blocks and the current noisy block, and runs through
 `ExecutionControl.run_model_call`, so processed positions include the prefix.
 
 The adapter copies and freezes the projector at construction. Its digest is
 part of the runtime identity, so new weights need a new adapter, and old
-request IDs never replay with them. The adapter validates and snapshots each
-prefix, then reserves an immutable binding per request ID under its own lock,
-which is never held across model work. A reused ID with different text or
-conditioning raises `RequestConflictError`; an identical one delegates to the
-canonical adapter's replay and in-progress handling. Terminal caching,
-cancellation and replay stay with the one canonical `U2ReferenceAdapter`.
-Bindings and its records share the 128-entry bound and are never evicted. A
-new reservation is removed only when the canonical adapter rejected the
-request before recording it (`ValueError` or `LedgerCapacityError`); every
-other outcome keeps it. `UsageReceipt.prompt_tokens` still counts only the
-submitted text IDs.
+request IDs never replay with them.
+
+Before any feature copy, storage charge, binding or canonical work, the
+adapter checks the request and prefix metadata, the per-request storage bound,
+the feature identity and the conservative length
+`P + len(prompt_ids) + 1 + max_new_tokens`, with `P` valid prefix rows,
+against the bound context capacity (at most 768). A request over that bound
+leaves no binding, charge or record, so its ID stays free for a corrected
+request. A new request ID then gets an immutable binding, charged its exact
+snapshot size under the adapter's lock. The copy is made outside the lock and
+becomes the binding's owned snapshot; the lock is never held across copies,
+hashing, model work or cancellation. A duplicate caller never copies: it
+waits for a pending snapshot, then compares a digest streamed from its own
+valid rows. A reused ID with different text or conditioning raises
+`RequestConflictError`; an identical one delegates to the canonical adapter's
+replay and in-progress handling. Terminal caching, cancellation and replay
+stay with the one canonical `U2ReferenceAdapter`. Bindings and its records
+share the 128-entry bound and are never evicted.
+
+Once created, a binding follows the six invariants listed in the
+`U2NativeAdapter` docstring:
+
+1. Identical callers share one binding; a different text or conditioning
+   payload raises `RequestConflictError` before canonical work.
+2. The canonical adapter rejects a tokenizer digest, an out-of-vocabulary
+   prompt or a full ledger before inserting a record.
+3. Replay and a live duplicate (`RequestInProgressError`) keep the binding.
+4. The runtime marks the binding entered before any check or projection.
+   Runtime exceptions become cached terminal receipts, a `BaseException` is
+   re-raised after caching, and outcomes the guard cannot classify are kept
+   as ambiguous.
+5. Cancellation before entry gives the canonical cancelled receipt without
+   running the runtime; after entry it is cooperative.
+6. A rejection raised by the canonical adapter releases the charge only after
+   the last caller exits, and only if no accepted, entered or ambiguous
+   outcome holds the binding.
+
+These are scoped invariants of the supported paths, not a rule about
+exception types. The canonical adapter can raise a `ValueError` about an
+existing record (`RequestConflictError` subclasses `ValueError`), and its
+terminal receipt construction validates too. On the supported paths the guard
+keeps conflicting payloads from reaching the canonical adapter, valid
+execution controls make normal finalization valid, and runtime entry marks
+the binding held before anything later can fail. A rejection added between
+record insertion and runtime entry, or a broader fault model, would need this
+classification revisited.
+
+Inference re-hashes every model, projector and prefix byte when it consumes a
+binding, and again before the runtime reports any outcome: completion, or a
+budget, cancellation or error exit. The per-call checks in between compare
+tensor storage, version counters, frozen flags and hooks. A failed check ends
+in an error receipt, never a complete, budget or cancelled one.
+`UsageReceipt.prompt_tokens` still counts only the submitted text IDs.
 
 ## Versioned schemas
 
@@ -288,8 +342,11 @@ python -B -m pytest -q -p no:cacheprovider \
   a shared expert, rotary attention), bound under the `synthetic` profile. It
   is not the pinned model and runs no pinned code. Against it the file checks
   text-only and prefix forward equivalence, router observation, prefix layout,
-  masks and length bounds, malformed inputs, request binding, replay,
-  conflicts, rollback and cancellation, and multi-layer reachability.
+  masks and length bounds, malformed inputs, non-canonical schedules and turn
+  orders, request binding, replay, conflicts, rollback and cancellation,
+  storage charged before copies (with copies held at barriers), the
+  conservative context bound, chunked prefix digests, frozen-byte re-hashes
+  at runtime entry and at every exit, and multi-layer reachability.
 - [`tests/test_u2_native_gradients.py`](../../tests/test_u2_native_gradients.py)
   checks gradients. The functional routed block matches a dense differentiable
   oracle, including the routing-weight derivative. Projector gradients agree

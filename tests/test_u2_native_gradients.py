@@ -96,7 +96,7 @@ def eval_branch(layer, hidden, observe):
     return layer.module.mlp(hidden)[0]
 
 
-# C4a: one routed block against an independent dense oracle.
+# One routed block against an independent dense oracle.
 
 
 def dense_moe(block, hidden, *, detach_weights=False):
@@ -171,7 +171,7 @@ def test_routed_derivatives_equal_a_dense_oracle_and_finite_differences(monkeypa
         assert missed > max(MISS, 10 * error), f"shortcut relative error only {missed:.3e}"
 
 
-# C4b: end-to-end projector gradients against finite differences.
+# End-to-end projector gradients against finite differences.
 
 
 def unit_direction(seed):
@@ -302,7 +302,7 @@ def test_frozen_checks_catch_gradients_flags_and_bytes():
         forward.verify_frozen(full=True)
 
 
-# C4c: projector checkpoint identity and binding compatibility.
+# Projector checkpoint identity and binding compatibility.
 
 
 def manifest_for(forward, policy=REFERENCE_POLICY, features=FEATURES):

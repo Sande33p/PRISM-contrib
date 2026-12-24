@@ -27,9 +27,11 @@ Results are wiring evidence, not checkpoint or model parity.
 
 import copy
 import dataclasses
+import hashlib
 import math
+import random
 import threading
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from types import SimpleNamespace
 
 import pytest
@@ -565,7 +567,8 @@ def native(dtype=torch.float64, *, max_positions=768, config=SYNTHETIC, **change
 
 
 def two_block_sample(sample_id):
-    # The mask-topology tests' sample under the V=64 contract: P, N1a, N1b, N2a, N2b, C1a-C2b.
+    # The mask-topology tests' sample under the V=64 contract: one context row, two
+    # noisy blocks of two rows, then the clean copies of those four rows.
     return DenoiseSample(
         sample_id,
         (TextTurn((1,), kind="context"), TextTurn((5, 6, 7, EOA), kind="answer")),
@@ -928,22 +931,31 @@ def test_entry_ledger_is_shared_and_never_evicts(monkeypatch):
     first = adapter.generate(NativeRequestV1(text_request("a")))
     adapter.generate(NativeRequestV1(text_request("b"), prefix(0, 2)))
     steps = Steps(monkeypatch, adapter)
-    with pytest.raises(LedgerCapacityError, match="native binding ledger is full"):
-        adapter.generate(NativeRequestV1(text_request("c")))
+    reserved = adapter._reserved_bytes
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", no_copy)
+    for pfx in (None, prefix(0, 2, seed=1)):  # a full ledger rejects before any copy
+        with pytest.raises(LedgerCapacityError, match="native binding ledger is full"):
+            adapter.generate(NativeRequestV1(text_request("c"), pfx))
     assert adapter.native_provenance("c") is None and steps.calls == 0
+    assert adapter._reserved_bytes == reserved and set(adapter._bindings) == {"a", "b"}
     assert adapter.generate(NativeRequestV1(text_request("a"))) is first
 
 
-def test_prefix_byte_ledger_rejects_without_eviction():
+def test_prefix_byte_ledger_rejects_without_eviction(monkeypatch):
     admitted = admit_prefix(prefix(0, 2), SYNTHETIC)
     nbytes = admitted.nbytes
     assert nbytes == 2 * 768 * 4 + 2 * 8 + len(admitted.provenance_json)
     config = NativeConfigV1(profile="synthetic", max_adapter_prefix_bytes=nbytes + 64)
     adapter, _, _ = adapter_and_oracle(config=config)
-    adapter.generate(NativeRequestV1(text_request("a"), prefix(0, 2)))
+    first = adapter.generate(NativeRequestV1(text_request("a"), prefix(0, 2)))
+    # A full ledger rejects before any feature byte is copied; a duplicate of an
+    # admitted request compares a streamed digest and never copies either.
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", no_copy)
     with pytest.raises(LedgerCapacityError, match="native prefix storage is full"):
         adapter.generate(NativeRequestV1(text_request("b"), prefix(0, 2, seed=1)))
     assert adapter.native_provenance("b") is None and adapter._reserved_bytes == nbytes
+    assert adapter.generate(NativeRequestV1(text_request("a"), prefix(0, 2))) is first
+    assert set(adapter._bindings) == {"a"} and adapter._reserved_bytes == nbytes
     # Text-only requests reserve no prefix bytes and still fit.
     assert adapter.generate(NativeRequestV1(text_request("c"))).error_code is None
     assert adapter._reserved_bytes == nbytes
@@ -1144,6 +1156,324 @@ def test_native_step_rejects_dual_ids_and_mismatched_metadata(monkeypatch):
         for rows, changed, message in cases:
             with pytest.raises(ValueError, match=message):
                 U2NativeForward._step(forward, rows, changed)
+
+
+# Admission storage, the conservative context bound and frozen-byte checks.
+
+
+class WatchedEvent(threading.Event):
+    """An Event that records when a caller starts waiting on it."""
+
+    def __init__(self):
+        super().__init__()
+        self.waiting = threading.Event()
+
+    def wait(self, timeout=None):
+        self.waiting.set()
+        return super().wait(timeout)
+
+
+class Interrupted(BaseException):
+    """A non-Exception interruption inside a copy, as KeyboardInterrupt would be."""
+
+
+def test_pending_snapshots_count_against_the_aggregate_bound(monkeypatch):
+    nbytes = admit_prefix(prefix(0, 2), SYNTHETIC).nbytes
+    cap = 2 * nbytes + 64
+    adapter, _, _ = adapter_and_oracle(
+        config=NativeConfigV1(profile="synthetic", max_adapter_prefix_bytes=cap)
+    )
+    snapshot = u2_native._snapshot_prefix
+    barrier = threading.Barrier(3, timeout=WAIT)
+    charged = []
+
+    def gated(*args):
+        charged.append(adapter._reserved_bytes)
+        if len(charged) > 2:
+            raise AssertionError("a snapshot started beyond the aggregate bound")
+        barrier.wait()  # both snapshots are charged and neither has finished
+        barrier.wait()  # a third admission has been tried meanwhile
+        return snapshot(*args)
+
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", gated)
+    requests = [
+        NativeRequestV1(text_request(name), prefix(0, 2, seed=seed))
+        for name, seed in (("a", 1), ("b", 2))
+    ]
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(adapter.generate, request) for request in requests]
+        try:
+            barrier.wait()
+            assert adapter._reserved_bytes == 2 * nbytes and set(adapter._bindings) == {"a", "b"}
+            assert adapter.native_provenance("a") is None and adapter.native_provenance("b") is None
+            with pytest.raises(LedgerCapacityError, match="native prefix storage is full"):
+                adapter.generate(NativeRequestV1(text_request("c"), prefix(0, 2, seed=3)))
+            assert adapter._reserved_bytes == 2 * nbytes and set(adapter._bindings) == {"a", "b"}
+        finally:
+            barrier.wait()
+        results = [future.result(timeout=WAIT) for future in futures]
+    # Each copy began only after its own charge; the total never passed the bound.
+    assert len(charged) == 2 and nbytes <= min(charged) and max(charged) == 2 * nbytes <= cap
+    assert all(result.error_code is None for result in results)
+    assert adapter._reserved_bytes == 2 * nbytes and set(adapter._bindings) == {"a", "b"}
+
+
+def test_duplicates_of_a_pending_snapshot_wait_and_never_copy(monkeypatch):
+    adapter, oracle, head = adapter_and_oracle()
+    pfx = prefix(0, 3, seed=6)
+    nbytes = admit_prefix(pfx, SYNTHETIC).nbytes
+    steps = Steps(monkeypatch, adapter, block=1)
+    snapshot = u2_native._snapshot_prefix
+    copying, resume = threading.Event(), threading.Event()
+    copies = []
+
+    def gated(*args):
+        copies.append(adapter._reserved_bytes)
+        copying.set()
+        if not resume.wait(WAIT):
+            raise TimeoutError("the test never resumed the snapshot")
+        return snapshot(*args)
+
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", gated)
+    with ThreadPoolExecutor(max_workers=3) as pool:
+        owner = pool.submit(adapter.generate, NativeRequestV1(text_request(), pfx))
+        try:
+            assert copying.wait(WAIT)
+            pending = adapter._bindings["native-1"]
+            assert not pending.ready.is_set() and adapter.native_provenance("native-1") is None
+            pending.ready = WatchedEvent()
+            # A different text or conditioning kind conflicts at once; a prefix of the
+            # same request waits for the snapshot and then compares streamed digests.
+            with pytest.raises(RequestConflictError):
+                adapter.generate(NativeRequestV1(text_request(prompt_ids=(43,)), pfx))
+            with pytest.raises(RequestConflictError):
+                adapter.generate(NativeRequestV1(text_request()))
+            same = pool.submit(
+                adapter.generate, NativeRequestV1(text_request(), prefix(0, 3, seed=6))
+            )
+            assert pending.ready.waiting.wait(WAIT)
+            other = pool.submit(
+                adapter.generate, NativeRequestV1(text_request(), prefix(0, 3, seed=7))
+            )
+            resume.set()
+            with pytest.raises(RequestConflictError):
+                other.result(timeout=WAIT)
+            # Either the owner or the duplicate runs; the other sees it in progress.
+            done, running = wait((owner, same), timeout=WAIT, return_when=FIRST_COMPLETED)
+            assert len(done) == len(running) == 1
+            with pytest.raises(RequestInProgressError):
+                done.pop().result()
+            steps.release.set()
+            result = running.pop().result(timeout=WAIT)
+        finally:
+            resume.set()
+            steps.release.set()
+    assert copies == [nbytes] and adapter._reserved_bytes == nbytes
+    assert result == oracle_result(adapter, oracle, head, text_request(), pfx)
+    assert adapter.generate(NativeRequestV1(text_request(), pfx)) is result
+    assert copies == [nbytes] and set(adapter._bindings) == {"native-1"}
+    assert steps.calls == result.usage.observed_model_calls
+
+
+@pytest.mark.parametrize("error", (RuntimeError, Interrupted), ids=("error", "interrupt"))
+def test_a_failed_snapshot_releases_its_charge_and_the_request_id(error, monkeypatch):
+    adapter, _, _ = adapter_and_oracle()
+    nbytes = admit_prefix(prefix(0, 2), SYNTHETIC).nbytes
+    steps = Steps(monkeypatch, adapter)
+    snapshot = u2_native._snapshot_prefix
+    charged = []
+
+    def broken(*_args):
+        charged.append(adapter._reserved_bytes)
+        raise error("synthetic snapshot failure")
+
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", broken)
+    with pytest.raises(error, match="synthetic snapshot failure"):
+        adapter.generate(NativeRequestV1(text_request(), prefix(0, 2)))
+    assert charged == [nbytes] and adapter._reserved_bytes == 0 and adapter._bindings == {}
+    assert adapter._reference._records == {} and adapter.native_provenance("native-1") is None
+    assert steps.calls == 0
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", snapshot)
+    retried = adapter.generate(NativeRequestV1(text_request(), prefix(0, 2)))
+    assert retried.error_code is None and steps.calls == retried.usage.observed_model_calls > 0
+    assert adapter._reserved_bytes == nbytes and set(adapter._bindings) == {"native-1"}
+
+
+def test_nonfinite_valid_rows_fail_the_copy_and_free_the_request_id(monkeypatch):
+    adapter, _, _ = adapter_and_oracle()
+    steps = Steps(monkeypatch, adapter)
+    with pytest.raises(ValueError, match="valid prefix features must be finite"):
+        adapter.generate(NativeRequestV1(text_request(), changed_prefix(features=nan_row(0))))
+    assert adapter._reserved_bytes == 0 and adapter._bindings == {}
+    assert adapter._reference._records == {} and steps.calls == 0
+    assert adapter.generate(NativeRequestV1(text_request(), prefix(0, 3))).error_code is None
+
+
+@pytest.mark.parametrize("error", (RuntimeError, Interrupted), ids=("error", "interrupt"))
+def test_a_failed_duplicate_digest_leaves_the_binding_and_its_charge(error, monkeypatch):
+    adapter, _, _ = adapter_and_oracle()
+    first = adapter.generate(NativeRequestV1(text_request(), prefix(0, 2)))
+    binding, reserved = adapter._bindings["native-1"], adapter._reserved_bytes
+    steps = Steps(monkeypatch, adapter)
+
+    def broken(_plan):
+        raise error("synthetic digest failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(u2_native, "_snapshot_prefix", no_copy)
+        patch.setattr(u2_native._PrefixPlan, "digest", broken)
+        with pytest.raises(error, match="synthetic digest failure"):
+            adapter.generate(NativeRequestV1(text_request(), prefix(0, 2)))
+    assert adapter._bindings == {"native-1": binding} and binding.in_flight == 0
+    assert adapter._reserved_bytes == reserved and steps.calls == 0
+    assert adapter.generate(NativeRequestV1(text_request(), prefix(0, 2))) is first
+
+
+@pytest.mark.parametrize("rows", (273, 0), ids=("prefix", "text-only"))
+def test_the_conservative_length_is_checked_before_any_copy_charge_or_record(rows, monkeypatch):
+    adapter, _, _ = adapter_and_oracle()
+    steps = Steps(monkeypatch, adapter)
+    project, snapshot = u2_native._project, u2_native._snapshot_prefix
+    projected = []
+
+    def spy(*args):
+        projected.append(args)
+        return project(*args)
+
+    monkeypatch.setattr(u2_native, "_project", spy)
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", no_copy)
+    pfx = prefix(0, rows) if rows else None
+    fits = 768 - rows - 1 - 128  # prompt IDs that exactly fill 768 positions: 366 or 639
+    over = text_request(prompt_ids=(41,) * (fits + 1), max_new_tokens=128)
+    message = "requested sequence of 769 positions exceeds the admitted context capacity of 768"
+    with pytest.raises(ValueError, match=message):
+        adapter.generate(NativeRequestV1(over, pfx))
+    assert adapter._reserved_bytes == 0 and adapter._bindings == {}
+    assert adapter._reference._records == {} and adapter.native_provenance("native-1") is None
+    assert steps.calls == 0 and projected == []
+    # The corrected request reuses the ID; one budgeted call shows the bound runs.
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", snapshot)
+    exact = text_request(prompt_ids=(41,) * fits, max_new_tokens=128, max_model_calls=1)
+    result = adapter.generate(NativeRequestV1(exact, pfx))
+    assert result.finish_reason == "budget" and result.error_code is None
+    assert steps.calls == 1 and len(projected) == (1 if rows else 0)
+
+
+@pytest.mark.parametrize("lowered", ("model", "config"))
+def test_lowered_capacities_bound_admission_the_same_way(lowered, monkeypatch):
+    if lowered == "model":
+        bound, config = bind(build_toy(), max_positions=40), SYNTHETIC
+    else:
+        bound, config = bind(build_toy()), NativeConfigV1(profile="synthetic", max_positions=40)
+    adapter = U2NativeAdapter(bound, projector(), config, feature_identity=FEATURES)
+    assert adapter._forward.capacity == 40
+    steps = Steps(monkeypatch, adapter)
+    snapshot = u2_native._snapshot_prefix
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", no_copy)
+    with pytest.raises(
+        ValueError, match="41 positions exceeds the admitted context capacity of 40"
+    ):
+        adapter.generate(NativeRequestV1(text_request(prompt_ids=(41,) * 31), prefix(0, 4)))
+    assert adapter._bindings == {} and adapter._reserved_bytes == 0 and steps.calls == 0
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", snapshot)
+    fits = text_request(prompt_ids=(41,) * 30, max_model_calls=1)
+    assert adapter.generate(NativeRequestV1(fits, prefix(0, 4))).finish_reason == "budget"
+    assert steps.calls == 1
+
+
+FROZEN = ("model", "projector", "prefix")
+
+
+def alias(adapter, target):
+    """A writable NumPy view of one frozen tensor; its edits bypass version counters."""
+    if target == "model":
+        tensor = adapter._forward._bound.model.lm_head.weight
+    elif target == "projector":
+        tensor = adapter._projector.linear.weight
+    else:
+        tensor = adapter._bindings["native-1"].prefix.features
+    return tensor.detach().numpy()
+
+
+@pytest.mark.parametrize("target", FROZEN)
+def test_frozen_bytes_are_rehashed_before_inference_consumes_a_binding(target, monkeypatch):
+    adapter, _, _ = adapter_and_oracle()
+    steps = Steps(monkeypatch, adapter)
+    project, canonical = u2_native._project, adapter._reference.generate
+    projected = []
+
+    def spy(*args):
+        projected.append(args)
+        return project(*args)
+
+    def changed_then_run(request):
+        alias(adapter, target)[0, 0] += 1.0  # after admission, before the runtime entry
+        return canonical(request)
+
+    monkeypatch.setattr(u2_native, "_project", spy)
+    monkeypatch.setattr(adapter._reference, "generate", changed_then_run)
+    result = adapter.generate(NativeRequestV1(text_request(), prefix(0, 2)))
+    assert (result.finish_reason, result.error_code) == ("error", "runtime_error")
+    assert result.output_ids == () and steps.calls == result.usage.observed_model_calls == 0
+    assert projected == [] and adapter.native_provenance("native-1")["accepted"]
+    monkeypatch.setattr(adapter._reference, "generate", canonical)
+    assert adapter.generate(NativeRequestV1(text_request(), prefix(0, 2))) is result
+
+
+class Mutating(Steps):
+    """Native steps that edit one frozen tensor through a NumPy alias after call one."""
+
+    def __init__(self, monkeypatch, adapter, target, **options):
+        super().__init__(monkeypatch, adapter, **options)
+        self._adapter, self._target = adapter, target
+
+    def __call__(self, projected, inputs):
+        logits = super().__call__(projected, inputs)
+        if self.calls == 1 and self._target is not None:
+            alias(self._adapter, self._target)[0, 0] += 1.0
+        return logits
+
+
+EXITS = {
+    "complete": ({}, {}, ("length", "eoa"), None),
+    "budget": ({"max_model_calls": 1}, {}, ("budget",), None),
+    "cancelled": ({}, {"block": 1}, ("cancelled",), None),
+    "error": ({}, {"fail": 2}, ("error",), "model_call_failed"),
+}
+
+
+@pytest.mark.parametrize("target", (None, *FROZEN), ids=("unchanged", *FROZEN))
+@pytest.mark.parametrize("stop", tuple(EXITS))
+def test_every_exit_rehashes_frozen_bytes_before_its_receipt(stop, target, monkeypatch):
+    changes, options, finishes, code = EXITS[stop]
+    adapter, _, _ = adapter_and_oracle()
+    steps = Mutating(monkeypatch, adapter, target, **options)
+    forward, fulls = adapter._forward, []
+    verify = forward.verify_frozen
+
+    def recorded(*, full=False):
+        fulls.append(full)
+        verify(full=full)
+
+    monkeypatch.setattr(forward, "verify_frozen", recorded)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(
+            adapter.generate, NativeRequestV1(text_request(**changes), prefix(0, 2))
+        )
+        try:
+            if stop == "cancelled":
+                assert steps.entered.wait(WAIT) and adapter.cancel("native-1")
+        finally:
+            steps.release.set()
+        result = future.result(timeout=WAIT)
+    # Two full re-hashes bracket inference; the per-call checks between them are cheap.
+    assert fulls[0] and fulls[-1] and fulls.count(True) == 2
+    assert steps.calls == result.usage.observed_model_calls
+    if target is None:
+        assert result.finish_reason in finishes and result.error_code == code
+    else:
+        assert result.finish_reason == "error" and not result.usage.complete
+        assert result.error_code == (code or "runtime_error")
 
 
 # Prefix rows, layout, the 768 boundary and malformed inputs.
@@ -1407,6 +1737,73 @@ def test_admission_needs_plain_tensors_and_reads_only_valid_rows():
         admitted.verify()
 
 
+def tensors_in(value):
+    """Yield every tensor inside nested call arguments or results."""
+    if isinstance(value, torch.Tensor):
+        yield value
+    elif isinstance(value, list | tuple):
+        for item in value:
+            yield from tensors_in(item)
+    elif isinstance(value, dict):
+        for item in value.values():
+            yield from tensors_in(item)
+
+
+class LargestAllocation(torch.overrides.TorchFunctionMode):
+    """Record the largest new storage that any torch call inside the block returns."""
+
+    def __init__(self):
+        super().__init__()
+        self.nbytes = 0
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        result = func(*args, **kwargs)
+        inputs = {tensor.untyped_storage().data_ptr() for tensor in tensors_in((args, kwargs))}
+        for tensor in tensors_in(result):
+            storage = tensor.untyped_storage()
+            if storage.data_ptr() not in inputs:
+                self.nbytes = max(self.nbytes, storage.nbytes())
+        return result
+
+
+def legacy_prefix_digest(admitted):
+    """The whole-snapshot digest formula, written independently of the streamed one."""
+
+    def tensor_bytes(tensor):
+        header = f"{tensor.dtype}:{tuple(tensor.shape)}:".encode()
+        return header + tensor.contiguous().view(torch.uint8).numpy().tobytes()
+
+    digest = hashlib.sha256()
+    for part in (
+        b"prism_u2_continuous_prefix_v1",
+        str(admitted.sample_id).encode(),
+        str(admitted.physical_rows).encode(),
+        tensor_bytes(admitted.features),
+        tensor_bytes(admitted.source_positions),
+        admitted.provenance_json.encode(),
+    ):
+        digest.update(len(part).to_bytes(8, "big") + part)
+    return "sha256:" + digest.hexdigest()
+
+
+@pytest.mark.parametrize("dtype", u2_native.FEATURE_DTYPES, ids=str)
+def test_prefix_digests_stream_bounded_chunks_with_unchanged_values(dtype):
+    pfx = prefix(4, 273, valid=[i % 7 != 3 for i in range(273)], seed=5, dtype=dtype)
+    admitted = admit_prefix(pfx, SYNTHETIC)
+    expected = legacy_prefix_digest(admitted)
+    assert admitted.digest == expected and admitted.rows == 234
+    bound = 16 * 768 * admitted.features.element_size()
+    for features, gather in ((admitted.features, False), (pfx.features, True)):
+        spy = LargestAllocation()
+        with spy:
+            digest = u2_native._prefix_digest(
+                4, 273, features, admitted.source_positions, admitted.provenance_json, gather=gather
+            )
+        # Only the in-place form gathers, one chunk of rows at a time; neither copies whole.
+        assert digest == expected and spy.nbytes <= bound and (spy.nbytes > 0) == gather
+
+
 def test_split_prefix_batch_views_admit_like_single_prefixes():
     generator = torch.Generator().manual_seed(4)
     features = torch.randn((2, 3, 768), generator=generator, dtype=torch.float64).float()
@@ -1444,6 +1841,297 @@ def test_malformed_text_batches_are_rejected():
         )
     with pytest.raises(ValueError, match="must be a DenoiseBatch"):
         prepare_native_batch(dataclasses.asdict(text), {}, SYNTHETIC)
+
+
+# Per-turn schedules: block, type and temporal metadata must be the compiler's own.
+
+
+def no_mask(*_args, **_kwargs):
+    raise AssertionError("a native mask was built for a rejected text batch")
+
+
+def think_sample(sample_id, think=(THINK_OPEN, 5, 6), *, think_boa=False):
+    return DenoiseSample(
+        sample_id,
+        (
+            TextTurn((1, 2), kind="context"),
+            TextTurn(tuple(think), kind="think", add_boa=think_boa),
+            TextTurn((7, 8), kind="answer"),
+        ),
+    )
+
+
+def multi_turn_sample(sample_id):
+    return DenoiseSample(
+        sample_id,
+        (
+            TextTurn((1, 2), kind="context"),
+            TextTurn((5, 6, EOA), kind="answer"),
+            TextTurn((3,), kind="context"),
+            TextTurn((7, EOA), kind="answer"),
+        ),
+    )
+
+
+def turn_rows(text, turn_id, offsets, streams):
+    """Rows at ``offsets`` inside the named streams of one turn of sample 0."""
+    rows = []
+    for span in text.spans:
+        if (span.sample_id, span.turn_id) == (0, turn_id) and span.stream in streams:
+            assert all(span.start + offset < span.stop for offset in offsets)
+            rows.extend(span.start + offset for offset in offsets)
+    assert rows
+    return rows
+
+
+def edit(text, turn_id, offsets, *, streams=("noisy", "clean"), token=None, **columns):
+    """Copy ``text`` with one turn's rows changed; ``token`` replaces the uncorrupted ID."""
+    rows = turn_rows(text, turn_id, offsets, streams)
+    changed = {}
+    for name, value in columns.items():
+        tensor = getattr(text, name).clone()
+        tensor[rows] = value
+        changed[name] = tensor
+    if token is not None:
+        ids, labels = text.input_ids.clone(), text.labels.clone()
+        for row in rows:
+            if int(labels[row]) == IGNORE_INDEX:
+                ids[row] = token
+            else:
+                labels[row] = token
+        changed.update(input_ids=ids, labels=labels)
+    return dataclasses.replace(text, **changed)
+
+
+def relabel_turns(text, mapping):
+    """Rename turn IDs consistently in the rows, the spans and the original-position map."""
+    turns = text.turn_ids.clone()
+    for old, new in mapping.items():
+        turns[text.turn_ids == old] = new
+    spans = tuple(
+        dataclasses.replace(span, turn_id=mapping.get(span.turn_id, span.turn_id))
+        for span in text.spans
+    )
+    original = tuple(
+        dataclasses.replace(item, turn_id=mapping.get(item.turn_id, item.turn_id))
+        for item in text.original_to_merged
+    )
+    return dataclasses.replace(text, turn_ids=turns, spans=spans, original_to_merged=original)
+
+
+def reorder_spans(text, order):
+    """Move whole spans of a one-sample batch; rows, positions and the map follow them."""
+    spans = [text.spans[i] for i in order]
+    rows = [row for span in spans for row in range(span.start, span.stop)]
+    rows += range(len(rows), int(text.input_ids.shape[0]))
+    moved_to = {old: new for new, old in enumerate(rows)}
+    index = torch.tensor(rows)
+    columns = {name: getattr(text, name)[index] for name in (*TEXT_FIELDS, "position_ids")}
+    moved, cursor = [], 0
+    for span in spans:
+        size = span.stop - span.start
+        moved.append(dataclasses.replace(span, start=cursor, stop=cursor + size))
+        cursor += size
+    positions, noisy = columns["position_ids"], {}
+    for span in moved:
+        if span.stream != "clean":
+            positions[span.start : span.stop] = torch.arange(span.start, span.stop)
+        if span.stream == "noisy":
+            noisy[span.turn_id] = span
+    for span in moved:
+        if span.stream == "clean":
+            source = noisy[span.turn_id].start
+            positions[span.start : span.stop] = positions[source : source + span.stop - span.start]
+    original = tuple(
+        dataclasses.replace(
+            item, merged_positions=tuple(moved_to[r] for r in item.merged_positions)
+        )
+        for item in text.original_to_merged
+    )
+    return dataclasses.replace(text, **columns, spans=tuple(moved), original_to_merged=original)
+
+
+def schedule_features(text):
+    """Name the compiler rules that a canonical text batch exercises."""
+    features, answers = set(), {}
+    for span in text.spans:
+        if span.stream != "noisy":
+            continue
+        ids = text.input_ids[span.start : span.stop].tolist()
+        labels = text.labels[span.start : span.stop].tolist()
+        tokens = [i if y == IGNORE_INDEX else y for i, y in zip(ids, labels, strict=True)]
+        if tokens[0] == BOA and int(text.type_ids[span.start]) == 1:
+            features.add("boa")
+        if THINK_OPEN in tokens:
+            features.add("think-marker" if tokens[0] == THINK_OPEN else "mid-marker")
+        if THINK_CLOSE in tokens[: span.natural_length]:
+            features.add("think-close")
+        if span.stop - span.start > span.natural_length:
+            features.add("tail")
+        answers[span.sample_id] = answers.get(span.sample_id, 0) + (span.kind == "answer")
+    if any(count > 1 for count in answers.values()):
+        features.add("multi-turn")
+    if len({span.sample_id for span in text.spans}) > 1:
+        features.add("multi-sample")
+    return features
+
+
+def rng_states():
+    return random.getstate(), torch.random.get_rng_state()
+
+
+def assert_rng_unchanged(before):
+    assert random.getstate() == before[0] and torch.equal(torch.random.get_rng_state(), before[1])
+
+
+# Block IDs a nine-row two-block sample could carry: the first two change which
+# rows attend to which; the third keeps the relation but is still not canonical.
+SWAPPED_BLOCKS = {
+    "swapped": [-1, 1, 1, 0, 0, 1, 1, 0, 0],
+    "renumbered": [-1, 2, 2, 1, 1, 2, 2, 1, 1],
+    "shifted": [-1, 1, 1, 2, 2, 1, 1, 2, 2],
+}
+
+
+@pytest.mark.parametrize("case", tuple(SWAPPED_BLOCKS))
+def test_noncanonical_block_ids_are_rejected_before_any_mask(case, monkeypatch):
+    text = text_pack(two_block_sample(0))
+    assert text.block_ids.tolist() == [-1, 0, 0, 1, 1, 0, 0, 1, 1]
+    changed = dataclasses.replace(text, block_ids=torch.tensor(SWAPPED_BLOCKS[case]))
+    relation_changed = not torch.equal(changed.attention_allowed(), text.attention_allowed())
+    assert relation_changed == (case != "shifted")
+    monkeypatch.setattr(u2_native, "_assemble", no_mask)
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", no_copy)
+    before = rng_states()
+    for prefixes in ({}, {0: prefix(0, 2)}):
+        with pytest.raises(ValueError, match="noisy turn schedule differs from the canonical"):
+            prepare_native_batch(changed, prefixes, SYNTHETIC)
+    assert_rng_unchanged(before)
+
+
+SCHEDULE = "noisy turn schedule differs from the canonical compiler"
+ORDER = "turn order differs from the canonical layout"
+NONCANONICAL = {
+    "block-size-up": (
+        lambda: dataclasses.replace(text_pack(two_block_sample(0)), block_size=3),
+        SCHEDULE,
+    ),
+    "block-size-down": (
+        lambda: dataclasses.replace(text_pack(two_block_sample(0), block_size=4), block_size=2),
+        SCHEDULE,
+    ),
+    "boa-type": (lambda: edit(text_pack(sample(0)), 1, (0,), type_ids=3), SCHEDULE),
+    "boa-block": (lambda: edit(text_pack(sample(0)), 1, (0,), block_ids=1), SCHEDULE),
+    "think-marker-type": (lambda: edit(text_pack(think_sample(0)), 1, (0,), type_ids=3), SCHEDULE),
+    "think-marker-block": (
+        lambda: edit(text_pack(think_sample(0)), 1, (0,), block_ids=1),
+        SCHEDULE,
+    ),
+    "think-close-replaced": (lambda: edit(text_pack(think_sample(0)), 1, (3,), token=9), SCHEDULE),
+    "tail-block": (
+        lambda: edit(
+            text_pack(sample(0), block_size=3), 1, (5, 6), streams=("noisy",), block_ids=2
+        ),
+        SCHEDULE,
+    ),
+    "tail-weight": (
+        lambda: edit(
+            text_pack(sample(0), block_size=3), 1, (5, 6), streams=("noisy",), loss_weights=1.0
+        ),
+        SCHEDULE,
+    ),
+    "tail-token": (
+        lambda: edit(text_pack(sample(0), block_size=3), 1, (5, 6), streams=("noisy",), token=9),
+        SCHEDULE,
+    ),
+    "turn-ids-swapped": (
+        lambda: relabel_turns(text_pack(multi_turn_sample(0)), {0: 1, 1: 0}),
+        ORDER,
+    ),
+    "turn-ids-skipped": (lambda: relabel_turns(text_pack(multi_turn_sample(0)), {3: 4}), ORDER),
+    "copies-swapped": (
+        lambda: reorder_spans(text_pack(multi_turn_sample(0)), (0, 1, 2, 3, 5, 4)),
+        ORDER,
+    ),
+    "copies-interleaved": (
+        lambda: reorder_spans(text_pack(multi_turn_sample(0)), (0, 1, 4, 2, 3, 5)),
+        ORDER,
+    ),
+}
+
+
+@pytest.mark.parametrize("case", tuple(NONCANONICAL))
+def test_noncanonical_schedules_and_turn_orders_are_rejected(case, monkeypatch):
+    build, message = NONCANONICAL[case]
+    text = build()
+    monkeypatch.setattr(u2_native, "_assemble", no_mask)
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", no_copy)
+    before = rng_states()
+    for prefixes in ({}, {0: prefix(0, 2)}):
+        with pytest.raises(ValueError, match=message):
+            prepare_native_batch(text, prefixes, SYNTHETIC)
+    assert_rng_unchanged(before)
+
+
+def test_reordering_spans_in_place_keeps_the_canonical_batch():
+    text = text_pack(multi_turn_sample(0))
+    assert [span.stream for span in text.spans] == [
+        "context",
+        "noisy",
+        "context",
+        "noisy",
+        "clean",
+        "clean",
+    ]
+    same = reorder_spans(text, range(len(text.spans)))
+    for name in (*TEXT_FIELDS, "position_ids"):
+        assert torch.equal(getattr(same, name), getattr(text, name)), name
+    assert same.spans == text.spans and same.original_to_merged == text.original_to_merged
+    native_digest = prepare_native_batch(same, {}, SYNTHETIC).digest
+    assert native_digest == prepare_native_batch(text, {}, SYNTHETIC).digest
+
+
+CANONICAL = {
+    "think-marker": (lambda: (think_sample(0),), 2, {"think-marker", "think-close", "tail"}),
+    "think-mid-marker": (
+        lambda: (think_sample(0, (5, THINK_OPEN, 6, 7)),),
+        2,
+        {"mid-marker", "tail"},
+    ),
+    "think-closed": (
+        lambda: (think_sample(0, (THINK_OPEN, 5, THINK_CLOSE)),),
+        3,
+        {"think-marker", "think-close", "tail"},
+    ),
+    "think-boa": (lambda: (think_sample(0, (5, 6, 7), think_boa=True),), 3, {"boa"}),
+    "answer-without-boa": (lambda: (two_block_sample(0),), 2, set()),
+    "short-tails": (
+        lambda: (sample(0, answer=(5,)), sample(1, answer=())),
+        4,
+        {"boa", "tail", "multi-sample"},
+    ),
+    "multi-turn": (lambda: (multi_turn_sample(0),), 2, {"multi-turn", "tail"}),
+    "multi-sample": (
+        lambda: (sample(3), think_sample(1), multi_turn_sample(2)),
+        3,
+        {"boa", "think-marker", "think-close", "tail", "multi-turn", "multi-sample"},
+    ),
+}
+
+
+@pytest.mark.parametrize("case", tuple(CANONICAL))
+def test_canonical_schedules_are_admitted_unchanged(case):
+    build, block_size, features = CANONICAL[case]
+    samples = build()
+    text = text_pack(*samples, block_size=block_size, pad=2)
+    assert schedule_features(text) == features
+    before = rng_states()
+    absent = prepare_native_batch(text, {}, SYNTHETIC)
+    assert torch.equal(absent.allowed, text.attention_allowed())
+    first = samples[0].sample_id
+    conditioned = prepare_native_batch(text, {first: prefix(first, 2)}, SYNTHETIC)
+    assert conditioned.length == absent.length + 2
+    assert_rng_unchanged(before)
 
 
 @pytest.mark.parametrize(

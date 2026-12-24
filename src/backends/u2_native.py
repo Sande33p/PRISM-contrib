@@ -65,6 +65,8 @@ from ..data.diffusion_batch import (
     DenoiseBatch,
     OriginalPosition,
     TextTokenContract,
+    TextTurn,
+    _prepare_turn,
 )
 from ..data.diffusion_batch import SCHEMA_VERSION as TEXT_BATCH_SCHEMA
 from ..modules import projector as _projector_module
@@ -112,6 +114,7 @@ MAX_PROVENANCE_BYTES = 64 * 1024
 MAX_REQUEST_PREFIX_BYTES = 2 * 1024 * 1024
 MAX_ADAPTER_PREFIX_BYTES = 128 * 1024 * 1024
 MAX_ENTRIES = 128
+_HASH_ROWS = 16
 PROFILES = ("u2_split_v1", "synthetic")
 PROVENANCE_FIELDS = (
     "modality",
@@ -340,16 +343,38 @@ def _prefix_nbytes(rows: int, element_size: int, provenance_bytes: int) -> int:
 
 
 def _prefix_digest(
-    sample_id: int, physical_rows: int, features: Tensor, source: Tensor, provenance: str
+    sample_id: int,
+    physical_rows: int,
+    features: Tensor,
+    source: Tensor,
+    provenance: str,
+    *,
+    gather: bool = False,
 ) -> str:
-    return _sha256(
-        PREFIX_SCHEMA.encode(),
-        str(sample_id).encode(),
-        str(physical_rows).encode(),
-        _tensor_bytes(features),
-        _tensor_bytes(source),
-        provenance.encode(),
-    )
+    """Digest compacted rows; with ``gather``, the rows ``features[source]`` in place.
+
+    Rows are hashed in chunks of ``_HASH_ROWS``, so hashing never holds a full
+    copy. Both forms hash the bytes of one contiguous ``[rows, 768]`` snapshot,
+    so a caller's prefix can be compared with an owned one without copying it.
+    """
+    rows = int(source.numel()) if gather else int(features.shape[0])
+    header = f"{features.dtype}:{(rows, *features.shape[1:])}:".encode()
+    size = len(header) + rows * math.prod(features.shape[1:]) * features.element_size()
+    digest = hashlib.sha256()
+    for part in (PREFIX_SCHEMA.encode(), str(sample_id).encode(), str(physical_rows).encode()):
+        digest.update(len(part).to_bytes(8, "big") + part)
+    digest.update(size.to_bytes(8, "big") + header)
+    data = features.detach()
+    for start in range(0, rows, _HASH_ROWS):
+        if gather:
+            index = source[start : start + _HASH_ROWS].to(data.device)
+            chunk = data.index_select(0, index)
+        else:
+            chunk = data[start : start + _HASH_ROWS]
+        digest.update(chunk.to("cpu").contiguous().reshape(-1).view(torch.uint8).numpy())
+    for part in (_tensor_bytes(source), provenance.encode()):
+        digest.update(len(part).to_bytes(8, "big") + part)
+    return "sha256:" + digest.hexdigest()
 
 
 def _provenance_json(provenance: object, config: NativeConfigV1) -> str:
@@ -767,6 +792,55 @@ def _check_original(b: DenoiseBatch, col: dict[str, list[Any]], count: int) -> N
         raise ValueError("original-position map is inconsistent")
 
 
+def _check_schedule(b: DenoiseBatch, col: dict[str, list[Any]]) -> None:
+    """Require the compiler's own schedule for every noisy turn and turn order per sample.
+
+    A noisy turn's uncorrupted tokens (labels on masked rows), natural length
+    and the batch block size fix its block, type and loss-weight rows through
+    the compiler's BOA, think-marker and tail rules. The turn is recompiled
+    without corruption and compared row by row; clean copies were already
+    matched to their noisy turns. Nothing is repaired and no RNG is drawn.
+    """
+    c = b.contract
+    ids, labels, types = col["input_ids"], col["labels"], col["type_ids"]
+    for span in b.spans:
+        if span.stream != "noisy":
+            continue
+        rows = slice(span.start, span.stop)
+        tokens = [
+            t if y == IGNORE_INDEX else y for t, y in zip(ids[rows], labels[rows], strict=True)
+        ]
+        boa = tokens[0] == c.boa_token_id and types[span.start] == 1
+        try:
+            if c.mask_token_id in tokens:
+                raise ValueError("uncorrupted text contains the mask token")
+            turn = TextTurn(tuple(tokens[int(boa) : span.natural_length]), span.kind, boa)
+            compiled = _prepare_turn(turn, c, b.block_size, 0)
+        except ValueError as exc:
+            raise ValueError("noisy turn schedule differs from the canonical compiler") from exc
+        weights = torch.tensor(compiled.weights, dtype=torch.float32).tolist()
+        if (
+            compiled.natural_length != span.natural_length
+            or compiled.clean_ids != tokens
+            or compiled.blocks != col["block_ids"][rows]
+            or compiled.types != types[rows]
+            or weights != col["loss_weights"][rows]
+        ):
+            raise ValueError("noisy turn schedule differs from the canonical compiler")
+    by_sample: dict[int, list[BatchSpan]] = {}
+    for span in b.spans:
+        by_sample.setdefault(span.sample_id, []).append(span)
+    for spans in by_sample.values():
+        primary = [s for s in spans if s.stream != "clean"]
+        copies = [s for s in spans if s.stream == "clean"]
+        if (
+            spans != primary + copies
+            or [s.turn_id for s in primary] != list(range(len(primary)))
+            or [s.turn_id for s in copies] != [s.turn_id for s in primary if s.stream == "noisy"]
+        ):
+            raise ValueError("turn order differs from the canonical layout")
+
+
 def _check_text_batch(b: DenoiseBatch) -> list[tuple[int, int, int]]:
     """Revalidate an owned text batch; return ``(sample_id, start, stop)`` per sample."""
     col = {name: getattr(b, name).tolist() for name in _TEXT_FIELDS}
@@ -782,6 +856,7 @@ def _check_text_batch(b: DenoiseBatch) -> list[tuple[int, int, int]]:
             raise ValueError("sample rows must be contiguous")
         else:
             samples.append((sample_id, i, i + 1))
+    _check_schedule(b, col)
     return samples
 
 
@@ -793,11 +868,13 @@ def prepare_native_batch(
     """Revalidate a text batch and insert each sample's compacted prefix before its text.
 
     Admission order: physical prefix rows (per prefix and per pack) before any
-    copy; owned text-batch snapshot and revalidation; prefix metadata and provenance;
-    native length ``S_text + sum(valid rows) <= config.max_positions``; only
-    then feature snapshots and the native mask. A missing key or ``None``
+    copy; owned text-batch snapshot and revalidation, including each noisy
+    turn's compiler schedule (blocks, types and loss weights recompiled from
+    its uncorrupted tokens) and each sample's turn order; prefix metadata and
+    provenance; native length ``S_text + sum(valid rows) <= config.max_positions``;
+    only then feature snapshots and the native mask. A missing key or ``None``
     value is an explicit absent prefix: that sample keeps the exact text path.
-    No truncation or padding repair is attempted.
+    No truncation, padding or schedule repair is attempted.
     """
     if type(config) is not NativeConfigV1:
         raise ValueError("config must be a NativeConfigV1")
@@ -1766,15 +1843,44 @@ class NativeRequestV1:
     schema_version: str = NATIVE_REQUEST_SCHEMA
 
 
-@dataclass
+@dataclass(frozen=True, eq=False)
+class _PrefixPlan:
+    """A prechecked request prefix: bounded metadata and exact stored size, no copy yet."""
+
+    prefix: ContinuousPrefixV1
+    physical_rows: int
+    mask: Tensor
+    rows: int
+    provenance: str
+    nbytes: int
+
+    def digest(self) -> str:
+        """Stream the digest an owned snapshot of these rows would have, without copying."""
+        source = self.mask.nonzero().flatten().contiguous()
+        features = self.prefix.features
+        return _prefix_digest(
+            self.prefix.sample_id,
+            self.physical_rows,
+            features,
+            source,
+            self.provenance,
+            gather=True,
+        )
+
+
+@dataclass(eq=False)
 class _Binding:
     request: TextRequest
-    prefix: AdmittedPrefix | None
+    conditioned: bool
     nbytes: int
-    in_flight: int = 0
+    prefix: AdmittedPrefix | None = None
+    in_flight: int = 1
     accepted: bool = False
     entered: bool = False
     ambiguous: bool = False
+    # Set once the owned snapshot exists (text-only bindings start set); a
+    # failed snapshot removes the binding before setting it.
+    ready: threading.Event = field(default_factory=threading.Event, repr=False)
 
     @property
     def held(self) -> bool:
@@ -1804,16 +1910,56 @@ def _project(projector: U2ContinuousProjector, features: Tensor) -> Tensor:
 class U2NativeAdapter:
     """Native binding guard around one canonical :class:`U2ReferenceAdapter`.
 
-    The guard validates and snapshots each prefix, reserves an immutable
-    binding per request ID under its own lock (never held across model work or
-    cancellation), and delegates terminal caching, replay and cancellation to
-    the canonical adapter. Bindings and records share ``config.max_entries``
-    and are never evicted. A new reservation is removed only when the
-    canonical adapter rejected it before creating a record (``ValueError`` or
-    ``LedgerCapacityError``, raised before ``_records`` is written); any other
-    outcome keeps it. The projector is copied and frozen at construction and
-    its digest is part of the runtime identity: a new projector needs a new
-    adapter, and old request IDs never replay with new weights.
+    Admission checks, before any feature copy, reservation or canonical work:
+    the request and prefix metadata, the per-request storage bound, the
+    projector feature identity and the conservative native length
+    ``P + len(prompt_ids) + 1 + max_new_tokens`` (``P`` valid prefix rows)
+    against the bound context capacity. A new binding then charges its exact
+    snapshot size to ``config.max_adapter_prefix_bytes`` under the guard's
+    lock; the snapshot is copied outside the lock and either becomes the
+    binding's owned prefix or releases that charge exactly once. A duplicate
+    caller never copies: it waits for a pending snapshot, then compares a
+    streamed digest of its own valid rows. The lock is never held across
+    copies, hashing, model work or cancellation. Bindings and records share
+    ``config.max_entries`` and are never evicted.
+
+    Binding lifetime around the canonical adapter:
+
+    1. The guard compares the full request and prefix digest under its lock:
+       identical callers share one binding, and a different text or
+       conditioning payload raises ``RequestConflictError`` before canonical
+       work.
+    2. The canonical adapter rejects a tokenizer digest, an out-of-vocabulary
+       prompt or a full ledger before inserting a record; the guard requires
+       the exact ``TextRequest`` type first.
+    3. Replay returns the cached receipt and a live duplicate raises
+       ``RequestInProgressError``; both keep the binding.
+    4. The runtime marks the binding entered before any check or projection.
+       Runtime exceptions become cached terminal receipts, a ``BaseException``
+       is re-raised after caching, and outcomes the guard cannot classify are
+       kept as ambiguous.
+    5. Cancellation before entry gives the canonical cancelled receipt without
+       running the runtime; after entry it is cooperative.
+    6. A rejection raised by the canonical adapter releases the charge only when
+       the last caller exits and no accepted, entered or ambiguous outcome
+       holds the binding.
+
+    These are scoped invariants of the supported paths, not a rule about
+    exception types: the canonical adapter can raise a ``ValueError`` about an
+    existing record (``RequestConflictError`` subclasses it), and its terminal
+    receipt construction validates too. The guard keeps conflicting payloads
+    from reaching it, valid execution controls make normal finalization valid,
+    and runtime entry marks the binding held before anything later can fail.
+    A rejection added between record insertion and runtime entry, or a broader
+    fault model, would need invariant 6 revisited.
+
+    Inference re-hashes the full model, projector and prefix bytes when it
+    consumes a binding and again before it returns or propagates an ordinary
+    exception (budget, cancellation and error exits included); a failed check
+    becomes a cached error receipt. The projector is copied and frozen at
+    construction and its digest is part of the runtime identity: a new
+    projector needs a new adapter, and old request IDs never replay with new
+    weights.
     """
 
     def __init__(
@@ -1884,7 +2030,8 @@ class U2NativeAdapter:
             if digest != self._projector_digest:
                 raise ValueError("adapter projector bytes changed")
 
-    def _admit(self, native_request: object) -> tuple[TextRequest, AdmittedPrefix | None]:
+    def _admit(self, native_request: object) -> tuple[TextRequest, _PrefixPlan | None]:
+        """Check everything that needs no feature copy; nothing is copied or reserved."""
         if (
             type(native_request) is not NativeRequestV1
             or native_request.schema_version != NATIVE_REQUEST_SCHEMA
@@ -1893,42 +2040,90 @@ class U2NativeAdapter:
         request, prefix = native_request.request, native_request.prefix
         if type(request) is not TextRequest:
             raise ValueError("a native request carries one canonical TextRequest")
-        if prefix is None:
-            return request, None
-        admitted = admit_prefix(
-            prefix, self._config, byte_limit=self._config.max_request_prefix_bytes
-        )
-        provenance = json.loads(admitted.provenance_json)
-        if any(provenance[key] != value for key, value in self._feature_identity.items()):
-            raise ValueError("prefix feature identity differs from the adapter projector")
-        return request, admitted
+        plan = None
+        if prefix is not None:
+            physical, mask, rows, provenance = _precheck_prefix(prefix, self._config)
+            nbytes = _prefix_nbytes(rows, prefix.features.element_size(), len(provenance))
+            if nbytes > self._config.max_request_prefix_bytes:
+                raise ValueError("prefix exceeds the per-request storage bound")
+            record = json.loads(provenance)
+            if any(record[key] != value for key, value in self._feature_identity.items()):
+                raise ValueError("prefix feature identity differs from the adapter projector")
+            plan = _PrefixPlan(prefix, physical, mask, rows, provenance, nbytes)
+        rows = 0 if plan is None else plan.rows
+        total = rows + len(request.prompt_ids) + 1 + request.max_new_tokens
+        if total > self._forward.capacity:
+            raise ValueError(
+                f"requested sequence of {total} positions exceeds the admitted context "
+                f"capacity of {self._forward.capacity}"
+            )
+        return request, plan
 
-    def _reserve(self, request: TextRequest, prefix: AdmittedPrefix | None) -> _Binding:
-        digest = None if prefix is None else prefix.digest
-        with self._lock:
-            binding = self._bindings.get(request.request_id)
-            if binding is not None:
-                held = None if binding.prefix is None else binding.prefix.digest
-                if binding.request != request or held != digest:
+    def _reserve(self, request: TextRequest, plan: _PrefixPlan | None) -> tuple[_Binding, bool]:
+        """Create or join the request's binding; True means this caller fills it.
+
+        A new conditioned binding is charged its exact snapshot size before
+        any feature byte is copied, so pending snapshots count against the
+        aggregate bound. A duplicate waits for a pending binding outside the
+        lock, then joins only if the digest streamed from its own rows matches.
+        """
+        candidate: str | None = None
+        while True:
+            with self._lock:
+                binding = self._bindings.get(request.request_id)
+                if binding is None:
+                    nbytes = 0 if plan is None else plan.nbytes
+                    if len(self._bindings) >= self._config.max_entries:
+                        raise LedgerCapacityError("native binding ledger is full")
+                    if self._reserved_bytes + nbytes > self._config.max_adapter_prefix_bytes:
+                        raise LedgerCapacityError("native prefix storage is full")
+                    binding = _Binding(request, plan is not None, nbytes)
+                    if plan is None:
+                        binding.ready.set()
+                    self._bindings[request.request_id] = binding
+                    self._reserved_bytes += nbytes
+                    return binding, plan is not None
+                if binding.request != request or binding.conditioned != (plan is not None):
                     raise RequestConflictError(
                         "request ID already has a different text or conditioning payload"
                     )
-                binding.in_flight += 1
-                return binding
-            nbytes = 0 if prefix is None else prefix.nbytes
-            if len(self._bindings) >= self._config.max_entries:
-                raise LedgerCapacityError("native binding ledger is full")
-            if self._reserved_bytes + nbytes > self._config.max_adapter_prefix_bytes:
-                raise LedgerCapacityError("native prefix storage is full")
-            binding = _Binding(request, prefix, nbytes, in_flight=1)
-            self._bindings[request.request_id] = binding
-            self._reserved_bytes += nbytes
-            return binding
+                ready = binding.ready.is_set()
+                if ready and (plan is None or candidate is not None):
+                    held = None if binding.prefix is None else binding.prefix.digest
+                    if held != candidate:
+                        raise RequestConflictError(
+                            "request ID already has a different text or conditioning payload"
+                        )
+                    binding.in_flight += 1
+                    return binding, False
+            if not ready:
+                binding.ready.wait()
+            elif plan is not None:
+                candidate = plan.digest()
+
+    def _fill(self, binding: _Binding, plan: _PrefixPlan) -> None:
+        """Copy a reserved prefix outside the lock; a failure releases the charge once."""
+        admitted = None
+        try:
+            snapshot = _snapshot_prefix(plan.prefix, plan.physical_rows, plan.mask, plan.provenance)
+            if snapshot.nbytes != binding.nbytes:
+                raise ValueError("prefix storage changed during admission")
+            admitted = snapshot
+        finally:
+            with self._lock:
+                if admitted is None:
+                    del self._bindings[binding.request.request_id]
+                    self._reserved_bytes -= binding.nbytes
+                else:
+                    binding.prefix = admitted
+                binding.ready.set()
 
     def generate(self, native_request: NativeRequestV1) -> TextResult:
         """Admit, reserve and delegate one native request; replay identical ones."""
-        request, prefix = self._admit(native_request)
-        binding = self._reserve(request, prefix)
+        request, plan = self._admit(native_request)
+        binding, owner = self._reserve(request, plan)
+        if owner and plan is not None:
+            self._fill(binding, plan)
         outcome = "ambiguous"
         try:
             result = self._reference.generate(request)
@@ -1958,29 +2153,30 @@ class U2NativeAdapter:
     def _run_admitted(self, request: TextRequest, control: ExecutionControl) -> str:
         with self._lock:
             binding = self._bindings.get(request.request_id)
-            if binding is None or binding.request != request:
+            if binding is None or binding.request != request or not binding.ready.is_set():
                 raise RuntimeError("request reached the native runtime without its binding")
             binding.entered = True
             prefix = binding.prefix
         forward = self._forward
-        forward.verify_frozen()
-        self._verify_projector(full=True)
+
+        def check(*, full: bool = False) -> None:
+            forward.verify_frozen(full=full)
+            self._verify_projector(full=full)
+            if prefix is not None:
+                prefix.verify(full=full)
+
+        # Acceptance boundary: every model, projector and prefix byte is
+        # re-hashed before inference consumes the binding.
+        check(full=True)
         with torch.inference_mode():
             if prefix is None:
                 projected = torch.zeros(
                     (0, U2_HIDDEN_SIZE), dtype=forward.dtype, device=forward.device
                 )
             else:
-                prefix.verify(full=True)
                 projected = _project(self._projector, prefix.features.to(forward.device))
                 projected = projected.to(forward.dtype)
         rows = 0 if prefix is None else prefix.rows
-
-        def check() -> None:
-            forward.verify_frozen()
-            self._verify_projector()
-            if prefix is not None:
-                prefix.verify()
 
         def step(inputs: StepInputs) -> Tensor:
             check()
@@ -1988,28 +2184,35 @@ class U2NativeAdapter:
             check()
             return logits
 
-        terminal = generate_blocks(
-            request,
-            control,
-            step,
-            tokens=forward.tokens,
-            prefix_rows=rows,
-            capacity=forward.capacity,
-            dtype=forward.dtype,
-            device=forward.device,
-        )
-        check()
+        try:
+            terminal = generate_blocks(
+                request,
+                control,
+                step,
+                tokens=forward.tokens,
+                prefix_rows=rows,
+                capacity=forward.capacity,
+                dtype=forward.dtype,
+                device=forward.device,
+            )
+        except Exception:
+            # Completion boundary for budget, cancellation and error exits: a
+            # changed byte replaces the stop with a runtime error.
+            check(full=True)
+            raise
+        check(full=True)
         return terminal
 
     def native_provenance(self, request_id: str) -> dict[str, Any] | None:
         """Return the linked native request provenance, or None for an unknown ID.
 
         It records the prefix row count and content identity; the canonical
-        receipt keeps counting only submitted text IDs as prompt tokens.
+        receipt keeps counting only submitted text IDs as prompt tokens. A
+        binding whose prefix snapshot is still being copied has no provenance.
         """
         with self._lock:
             binding = self._bindings.get(request_id)
-            if binding is None:
+            if binding is None or not binding.ready.is_set():
                 return None
             prefix = binding.prefix
             return {
