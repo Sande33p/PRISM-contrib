@@ -1,16 +1,22 @@
 #!/usr/bin/env python3
 """Check that a forced stop plus resume reproduces an uninterrupted engineering-test run.
 
-Reads the ``part-a`` and ``part-b`` records and step logs in ``--run-dir`` and
-the ``reference`` run in ``--reference-dir``, compares them with
-``src.training.u2_projector_engtest.verify_continuity`` and writes the report
-to ``--output``, which must be a new file. The micro-step schedule and every
-identity digest must match exactly. Losses and the final projector must agree
-within tolerances that are fixed before the job, because the U2 oracle was not
-bitwise repeatable on XPU; bitwise flags are reported as well. This checks the
-engineering of stop and resume only; it carries no scientific claim.
+Reads the ``part-a`` and ``part-b`` records, step logs and final checkpoints
+in ``--run-dir`` and the ``reference`` run in ``--reference-dir``, compares them
+with ``src.training.u2_projector_engtest.verify_continuity`` and writes the
+report to ``--output``, which must be a new file. The protocol is pinned on the
+command line (``--expected-steps``, ``--expected-stop-step`` and
+``--expected-grad-accum``), never read from the evidence. Every record is parsed
+strictly and validated before any comparison: every identity must be present
+and equal, every step must hold a complete micro-step record and the schedule
+must match exactly. Losses and the final projector must agree within tolerances
+that are fixed before the job, because the U2 oracle was not bitwise repeatable
+on XPU; bitwise flags are reported as well. This checks the engineering of stop
+and resume only; it carries no scientific claim.
 
-Prints one JSON status line. Exit codes: 0 passed, 1 failed, 2 refused.
+Prints one JSON status line. Exit codes: 0 passed; 1 failed, which includes
+malformed, non-finite or incomplete evidence; 2 refused, meaning the check
+could not run (a bad argument, a missing run directory or an existing output).
 """
 
 from __future__ import annotations
@@ -41,6 +47,9 @@ def main(argv: Sequence[str] | None = None) -> int:
     parser.add_argument("--run-dir", type=Path, required=True)
     parser.add_argument("--reference-dir", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--expected-steps", type=int, required=True)
+    parser.add_argument("--expected-stop-step", type=int, required=True)
+    parser.add_argument("--expected-grad-accum", type=int, required=True)
     for name, value in DEFAULT_TOLERANCES.items():
         parser.add_argument("--" + name.replace("_", "-"), type=float, default=value)
     args = parser.parse_args(argv)
@@ -50,7 +59,14 @@ def main(argv: Sequence[str] | None = None) -> int:
             raise engtest.EngtestRefused("the output file already exists")
         if any(not 0.0 <= value < float("inf") for value in tolerances.values()):
             raise engtest.EngtestRefused("tolerances must be finite and non-negative")
-        report = engtest.verify_continuity(args.run_dir, args.reference_dir, **tolerances)
+        report = engtest.verify_continuity(
+            args.run_dir,
+            args.reference_dir,
+            expected_steps=args.expected_steps,
+            expected_stop_step=args.expected_stop_step,
+            expected_grad_accum=args.expected_grad_accum,
+            **tolerances,
+        )
         engtest.write_json(args.output, report)
     except (engtest.EngtestRefused, OSError, KeyError, TypeError, ValueError) as exc:
         status = {"status": "refused", "error_type": type(exc).__name__, "error": str(exc)}
@@ -58,6 +74,8 @@ def main(argv: Sequence[str] | None = None) -> int:
         return 2
     status = {
         "status": "passed" if report["passed"] else "failed",
+        "schema": report["schema"],
+        "checks": report["checks"],
         "failures": report["failures"],
         "loss_bitwise": report["loss_bitwise"],
         "projector": report["projector"],

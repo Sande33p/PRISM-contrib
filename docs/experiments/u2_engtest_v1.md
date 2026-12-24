@@ -141,15 +141,32 @@ Exit codes are 0 for done, 2 for refused and 1 for failed.
 
 ## Continuity check
 
-The check compares part-a plus part-b with the uninterrupted reference.
+The check compares part-a plus part-b with the uninterrupted reference. It writes
+schema `prism_u2_engtest_continuity_v2`. The protocol (16 steps of 4 micro-steps,
+forced stop after step 8) is pinned on its command line and never read from the
+evidence.
+
+The check trusts nothing it reads:
+
+- Every run record and step-log line is parsed strictly. `NaN`, `Infinity` and
+  out-of-range numbers are rejected.
+- Every record is validated for schema, fields and types before any comparison.
+- Malformed, non-finite or incomplete evidence is a listed failure, never a skip.
 
 These must match exactly:
 
-- the statuses;
-- the link from part-b back to part-a's final checkpoint, by step and SHA256;
-- every identity digest and the binding;
-- step coverage 1..16;
-- the full micro-step schedule: sample, compile seed and batch digest.
+- the statuses, the step ranges and the pinned protocol;
+- the link from part-b back to part-a's final checkpoint, by its full checkpoint
+  record;
+- every identity digest, the codec identity, the binding and every run identity.
+  Each must be present in all three runs, and a field missing from all three
+  fails;
+- step coverage: 1..8 in part-a, 9..16 in part-b and 1..16 in the reference;
+- a complete record of exactly 4 micro-steps per step, numbered in order, each
+  with a finite loss;
+- the full micro-step schedule: sample, compile seed and batch digest;
+- each final checkpoint's bytes, its binding to its run record and a finite FP32
+  projector.
 
 These must agree within tolerances fixed now, because the U2 oracle was not bitwise
 repeatable on XPU in Phase B:
@@ -161,9 +178,20 @@ repeatable on XPU in Phase B:
 | Final projector distance, relative to the reference's movement from its initial weights | ≤ 0.1 |
 
 The movement-relative measure catches a lost optimizer state or a restart from initial
-weights even when the weights barely move. The check also reports bitwise flags for
-the losses, the projector and the optimizer state. On CPU the synthetic tests require
-bitwise equality.
+weights even when the weights barely move. Every distance and ratio must be finite.
+A reference projector with zero norm, or one that never moved from its initial
+weights, fails; there is no floor on either denominator. The check also reports
+bitwise flags for the losses, the projector and the optimizer state. On CPU the
+synthetic tests require bitwise equality.
+
+A pass needs no failure and all four checks to have run on valid evidence: records,
+step logs, checkpoints and projector. The report lists them under `checks`.
+
+The first version of this check (schema `prism_u2_engtest_continuity_v1`) let
+non-finite values, incomplete step records and fields missing from every run pass,
+and it did not compare the codec identity or the run identities. A job that ran it, such as
+the first engineering-test job, is recomputed with the current check on its retained
+outputs. The in-job v1 verdict is not reported.
 
 ## Deviations from the requested design, and why
 

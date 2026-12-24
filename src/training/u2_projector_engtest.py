@@ -62,7 +62,7 @@ PLAN_SCHEMA = "prism_u2_engtest_data_plan_v1"
 STATE_SCHEMA = "prism_u2_engtest_state_v1"
 STEP_SCHEMA = "prism_u2_engtest_step_v1"
 RUN_SCHEMA = "prism_u2_engtest_run_v1"
-CONTINUITY_SCHEMA = "prism_u2_engtest_continuity_v1"
+CONTINUITY_SCHEMA = "prism_u2_engtest_continuity_v2"
 ORDER_VERSION = "prism-u2-engtest-order-v1"
 COMPILE_SEED_VERSION = "prism-u2-engtest-compile-v1"
 CAPTION_ENCODING = "hf-input-ids-add-special-tokens-false-v1"
@@ -1056,25 +1056,350 @@ def train(
 
 # --------------------------------------------------------------------------------------
 # Continuity check
+#
+# The check reads evidence that a job has already written, so it trusts none of it.
+# Every record is parsed strictly (no NaN, Infinity or out-of-range number) and
+# validated for schema, fields, types and bindings before any comparison. A problem is
+# a listed failure, never an exception or a silent skip, and a pass also needs every
+# check to have run on valid evidence.
+
+# The context train() binds into every run record and checkpoint payload.
+CONTEXT_FIELDS = (
+    "train_config_digest",
+    "native_config_digest",
+    "data_plan_digest",
+    "features_manifest_sha256",
+    "projector_manifest_sha256",
+    "codec_identity",
+    "binding",
+)
+# The identities tools/u2_engtest/train_projector.py records; a test pins the two.
+RUN_IDENTITY_FIELDS = (
+    "u2_provenance_sha256",
+    "source_manifest_sha256",
+    "asset_manifest_sha256",
+    "checkpoint_repository",
+    "checkpoint_revision",
+    "checkpoint_variant",
+    "checkpoint_index_sha256",
+    "checkpoint_config_sha256",
+    "checkpoint_shard_sha256s",
+    "tokenizer_digest",
+    "renderer_revision",
+    "tokenizer_artifact_sha256s",
+    "special_token_ids",
+    "runtime",
+)
+_IDENTITY_TEXT = (
+    "checkpoint_repository",
+    "checkpoint_revision",
+    "tokenizer_digest",
+    "renderer_revision",
+)
+# The fields train() writes for every micro-step.
+MICRO_FIELDS = (
+    "micro",
+    "sample_index",
+    "candidate_index",
+    "compile_seed",
+    "batch_digest",
+    "native_rows",
+    "supervised_weight",
+    "supervised_skip",
+    "loss",
+)
+FROZEN_CHECKS = ("full_rehash_passed", "flags_checked_each_step")
+CONTINUITY_CHECKS = ("records", "step_logs", "checkpoints", "projector")
+_MAX_LISTED = 20
 
 
-def _read_steps(path: Path) -> list[dict[str, Any]]:
-    _regular_file(path, "step log")
-    with open(path, encoding="utf-8") as handle:
-        return [json.loads(line) for line in handle if line.strip()]
+class _Invalid(Exception):
+    """Unusable evidence; deliberately not a ValueError, so no caller mistakes it for one."""
 
 
-def _micro_keys(record: Mapping[str, Any]) -> list[tuple[Any, ...]]:
-    return [
-        (item["micro"], item["sample_index"], item["compile_seed"], item["batch_digest"])
-        for item in record["micros"]
+def _no_constant(name: str) -> Any:
+    raise _Invalid(f"holds the non-finite constant {name}")
+
+
+def _finite_float(token: str) -> float:
+    value = float(token)
+    if not math.isfinite(value):
+        raise _Invalid("holds an out-of-range number")
+    return value
+
+
+def _strict_json(text: str) -> Any:
+    """Parse JSON that holds no NaN, Infinity or out-of-range number."""
+    try:
+        return json.loads(text, parse_constant=_no_constant, parse_float=_finite_float)
+    except (ValueError, RecursionError) as exc:  # malformed, too deep or an over-long integer
+        raise _Invalid("is not valid JSON") from exc
+
+
+def _evidence(path: Path, what: str) -> str:
+    """Return the text of one bounded, regular UTF-8 evidence file."""
+    try:
+        if path.is_symlink() or not path.is_file():
+            raise _Invalid(f"{path.name} ({what}) is missing or not a regular file")
+        with open(path, "rb") as handle:
+            data = handle.read(MAX_JSON_BYTES + 1)
+    except OSError as exc:
+        raise _Invalid(f"{path.name} ({what}) is unreadable: {type(exc).__name__}") from exc
+    if len(data) > MAX_JSON_BYTES:
+        raise _Invalid(f"{path.name} ({what}) exceeds {MAX_JSON_BYTES} bytes")
+    try:
+        return data.decode("utf-8")
+    except UnicodeDecodeError as exc:
+        raise _Invalid(f"{path.name} ({what}) is not UTF-8") from exc
+
+
+def _read_record(path: Path) -> Any:
+    text = _evidence(path, "run record")
+    try:
+        return _strict_json(text)
+    except _Invalid as exc:
+        raise _Invalid(f"{path.name} {exc}") from None
+
+
+def _real_value(value: object) -> float | None:
+    """Return a finite int or float as a float; None for anything else, bool included."""
+    if type(value) not in (int, float):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:  # an integer beyond the float range
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _count(value: object, minimum: int = 0) -> bool:
+    return type(value) is int and value >= minimum
+
+
+def _is_digest(value: object) -> bool:
+    return isinstance(value, str) and bool(_HEX.fullmatch(value) or _DIGEST.fullmatch(value))
+
+
+def _checkpoint_info_ok(info: object, step: object) -> bool:
+    """Whether ``info`` is the sidecar record save_state() writes for ``step``."""
+    if not _count(step) or not isinstance(info, dict):
+        return False
+    return (
+        set(info) == {"schema", "step", "file", "sha256", "bytes"}
+        and info["schema"] == STATE_SCHEMA
+        and type(info["step"]) is int
+        and info["step"] == step
+        and info["file"] == f"state-step{step:06d}.pt"
+        and isinstance(info["sha256"], str)
+        and _HEX.fullmatch(info["sha256"]) is not None
+        and _count(info["bytes"], 1)
+    )
+
+
+def _identity_problems(identities: object) -> list[str]:
+    if not isinstance(identities, dict):
+        return ["has no identities"]
+    problems = []
+    missing = [key for key in RUN_IDENTITY_FIELDS if key not in identities]
+    if missing:
+        problems.append("identities lack " + ", ".join(missing))
+    for key in RUN_IDENTITY_FIELDS:
+        if key not in identities:
+            continue
+        value = identities[key]
+        if key.endswith("_sha256"):
+            valid = _is_digest(value)
+        elif key == "checkpoint_variant":
+            valid = value is None or (isinstance(value, str) and value != "")
+        elif key in _IDENTITY_TEXT:
+            valid = isinstance(value, str) and value != ""
+        else:  # the two digest maps, the special token ids and the runtime record
+            valid = isinstance(value, dict) and len(value) > 0
+        if not valid:
+            problems.append(f"identity {key} is empty or malformed")
+    return problems
+
+
+def _run_record_problems(record: object, label: str) -> list[str]:
+    """Return what is wrong with one run record's schema, fields, types and bindings."""
+    if not isinstance(record, dict):
+        return ["is not a JSON object"]
+    problems = []
+    if record.get("schema") != RUN_SCHEMA or record.get("label") != label:
+        problems.append("has the wrong schema or label")
+    for key in ("start_step", "end_step", "target_steps"):
+        if not _count(record.get(key)):
+            problems.append(f"{key} is not a non-negative integer")
+    config = record.get("train_config")
+    if not isinstance(config, dict) or record.get("train_config_digest") != sha256_hex(
+        canonical(config).encode()
+    ):
+        problems.append("train_config does not match train_config_digest")
+    elif not (
+        _count(config.get("steps"), 1)
+        and _count(config.get("grad_accum"), 1)
+        and _count(config.get("seed"))
+    ):
+        problems.append("train_config has no integer steps, grad_accum or seed")
+    elif record.get("target_steps") != config["steps"]:
+        problems.append("target_steps differs from the configured steps")
+    for key in CONTEXT_FIELDS[:5]:
+        if not _is_digest(record.get(key)):
+            problems.append(f"{key} is missing or not a digest")
+    for key in CONTEXT_FIELDS[5:]:
+        value = record.get(key)
+        if not isinstance(value, dict) or not value:
+            problems.append(f"{key} is missing or empty")
+    problems.extend(_identity_problems(record.get("identities")))
+    if not _checkpoint_info_ok(record.get("checkpoint"), record.get("end_step")):
+        problems.append("checkpoint record is malformed or not at end_step")
+    if record.get("frozen_check") not in FROZEN_CHECKS:
+        problems.append("has no frozen-weight check")
+    return problems
+
+
+def _micro_problem(item: object, micro: int) -> str | None:
+    if not isinstance(item, dict) or set(item) != set(MICRO_FIELDS):
+        return "has missing or extra fields"
+    if not _count(item["micro"]) or item["micro"] != micro:
+        return f"is not micro-step {micro}"
+    if not all(_count(item[key]) for key in ("sample_index", "compile_seed", "native_rows")):
+        return "has a malformed sample index, compile seed or row count"
+    if type(item["candidate_index"]) is not int:
+        return "has a malformed candidate index"
+    if not _is_digest(item["batch_digest"]):
+        return "has a malformed batch digest"
+    if type(item["supervised_skip"]) is not bool or _real_value(item["supervised_weight"]) is None:
+        return "has a malformed supervised weight or skip flag"
+    if _real_value(item["loss"]) is None:
+        return "has a loss that is not a finite number"
+    return None
+
+
+def _step_problem(record: object, label: str, grad_accum: int) -> str | None:
+    if not isinstance(record, dict):
+        return "is not a JSON object"
+    if record.get("schema") != STEP_SCHEMA or record.get("label") != label:
+        return "has the wrong schema or label"
+    step = record.get("step")
+    if not _count(step, 1):
+        return "has no positive integer step"
+    if any(_real_value(record.get(key)) is None for key in ("loss_mean", "grad_norm", "lr")):
+        return f"(step {step}) has a malformed loss mean, gradient norm or learning rate"
+    micros = record.get("micros")
+    if not isinstance(micros, list) or len(micros) != grad_accum:
+        return f"(step {step}) does not hold exactly {grad_accum} micro-step records"
+    for offset, item in enumerate(micros):
+        problem = _micro_problem(item, (step - 1) * grad_accum + offset)
+        if problem is not None:
+            return f"(step {step}) micro-step record {offset} {problem}"
+    return None
+
+
+def _read_step_log(
+    path: Path, label: str, steps: range, grad_accum: int, failures: list[str]
+) -> list[dict[str, Any]] | None:
+    """Return one step log's validated records in order, or None after listing its problems."""
+    try:
+        text = _evidence(path, "step log")
+    except _Invalid as exc:
+        failures.append(str(exc))
+        return None
+    lines = text.split("\n")
+    if lines[-1] == "":
+        lines.pop()  # the newline that ends the last record
+    records: list[dict[str, Any]] = []
+    problems: list[str] = []
+    for number, line in enumerate(lines, 1):
+        try:
+            record = _strict_json(line)
+        except _Invalid as exc:
+            problems.append(f"line {number} {exc}")
+            continue
+        problem = _step_problem(record, label, grad_accum)
+        if problem is None:
+            records.append(record)
+        else:
+            problems.append(f"line {number} {problem}")
+    if not problems and [record["step"] for record in records] != list(steps):
+        problems.append(
+            f"does not hold steps {steps.start} to {steps.stop - 1} once each, in order"
+        )
+    if len(problems) > _MAX_LISTED:
+        problems[_MAX_LISTED:] = [f"and {len(problems) - _MAX_LISTED} more problems"]
+    failures.extend(f"{path.name}: {problem}" for problem in problems)
+    return None if problems else records
+
+
+def _micro_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
+    return (item["micro"], item["sample_index"], item["compile_seed"], item["batch_digest"])
+
+
+def _payload_problems(
+    payload: dict[str, Any],
+    info: dict[str, Any],
+    record: dict[str, Any] | None,
+    label: str,
+    grad_accum: int,
+) -> list[str]:
+    """Return what is wrong with one verified checkpoint payload and its bindings."""
+    problems = []
+    cursor = payload.get("cursor")
+    if (
+        payload.get("label") != label
+        or type(cursor) is not int
+        or cursor != info["step"] * grad_accum
+    ):
+        problems.append("has the wrong label or data cursor")
+    if record is not None:  # an invalid record is already a listed failure
+        if info != record["checkpoint"]:
+            problems.append("differs from the checkpoint its run record names")
+        if payload.get("train_config") != record["train_config"] or any(
+            payload.get(key) != record[key] for key in CONTEXT_FIELDS
+        ):
+            problems.append("binds a context that differs from its run record")
+    projector = payload.get("projector")
+    text = projector.get("manifest") if isinstance(projector, dict) else None
+    try:
+        manifest = _strict_json(text) if isinstance(text, str) else None
+    except _Invalid:
+        manifest = None
+    if not isinstance(manifest, dict):
+        problems.append("has no readable projector manifest")
+        return problems
+    if record is not None and (
+        sha256_hex(canonical(manifest).encode()) != record["projector_manifest_sha256"]
+    ):
+        problems.append("holds a projector manifest that differs from its run record")
+    try:
+        load_projector_checkpoint(projector, expected_manifest=manifest)
+    except (ValueError, TypeError, RuntimeError) as exc:
+        problems.append(f"holds an invalid projector: {exc}")
+    return problems
+
+
+def _same_layout(*states: Mapping[str, Any]) -> bool:
+    """Whether every state holds tensors with one set of names and shapes."""
+    layouts = [
+        {key: tuple(value.shape) for key, value in state.items()}
+        if all(isinstance(value, torch.Tensor) for value in state.values())
+        else None
+        for state in states
     ]
+    return layouts[0] is not None and all(layout == layouts[0] for layout in layouts[1:])
+
+
+def _squared_distance(a: Mapping[str, torch.Tensor], b: Mapping[str, torch.Tensor]) -> float:
+    return sum(float((a[key].double() - b[key].double()).square().sum()) for key in sorted(b))
 
 
 def verify_continuity(
     run_dir: Path | str,
     reference_dir: Path | str,
     *,
+    expected_steps: int,
+    expected_stop_step: int,
+    expected_grad_accum: int,
     first_label: str = "part-a",
     resume_label: str = "part-b",
     reference_label: str = "reference",
@@ -1085,143 +1410,252 @@ def verify_continuity(
 ) -> dict[str, Any]:
     """Compare a forced-stop plus resume run with an uninterrupted reference run.
 
+    The protocol is pinned by the caller: ``expected_steps`` optimizer steps of
+    ``expected_grad_accum`` micro-steps, with the first part force-stopped after
+    ``expected_stop_step``. Every run record, step log and final checkpoint must
+    be well formed and finite, and all three runs must bind one configuration,
+    context and identity set. Every step must hold a complete micro-step record.
     The schedule (sample, compile seed and batch digest of every micro-step)
     must match exactly. Losses and the final projector must agree within the
-    given tolerances; zero tolerances demand bitwise equality. ``projector_rtol``
-    bounds the final-weight distance relative to the reference weights and
-    ``update_rtol`` bounds it relative to the reference's movement from its
-    seeded initial projector. Bitwise flags are reported either way.
+    given tolerances; zero tolerances demand bitwise equality.
+    ``projector_rtol`` bounds the final-weight distance relative to the
+    reference weights and ``update_rtol`` bounds it relative to the reference's
+    movement from its seeded initial projector; a zero reference norm or
+    movement fails. Bad evidence is a listed failure, not an exception; bad
+    arguments raise ``EngtestRefused``. ``passed`` needs no failure and every
+    check in ``CONTINUITY_CHECKS`` to have run.
     """
     run_dir, reference_dir = Path(run_dir), Path(reference_dir)
+    for directory in (run_dir, reference_dir):
+        if directory.is_symlink() or not directory.is_dir():
+            raise EngtestRefused(f"{directory.name} is not a run directory")
+    labels = (first_label, resume_label, reference_label)
+    if len(set(labels)) != 3 or not all(
+        isinstance(label, str) and _LABEL.fullmatch(label) for label in labels
+    ):
+        raise EngtestRefused("labels must be three distinct 1-32 character run labels")
+    steps = _integer(expected_steps, "expected_steps", minimum=2)
+    stop = _integer(expected_stop_step, "expected_stop_step", minimum=1)
+    accum = _integer(expected_grad_accum, "expected_grad_accum", minimum=1)
+    if stop >= steps:
+        raise EngtestRefused("expected_stop_step must be below expected_steps")
+    tolerances = {
+        name: _real(value, name, low=0.0)
+        for name, value in (
+            ("loss_rtol", loss_rtol),
+            ("loss_atol", loss_atol),
+            ("projector_rtol", projector_rtol),
+            ("update_rtol", update_rtol),
+        )
+    }
     failures: list[str] = []
-    first, _ = read_json(run_dir / f"run-{first_label}.json", "first run record")
-    second, _ = read_json(run_dir / f"run-{resume_label}.json", "resumed run record")
-    reference, _ = read_json(reference_dir / f"run-{reference_label}.json", "reference record")
-    total = reference.get("end_step")
-    if first.get("status") != "forced_stop":
-        failures.append("first part did not end in a forced stop")
-    if reference.get("status") != "completed" or reference.get("start_step") != 0:
-        failures.append("reference run did not complete from step 0")
-    if second.get("status") != "completed" or second.get("end_step") != total:
-        failures.append("resumed part did not complete at the reference step")
-    resumed = second.get("resumed_from") or {}
-    if (
-        resumed.get("step") != first.get("end_step")
-        or resumed.get("sha256") != (first.get("checkpoint") or {}).get("sha256")
-        or second.get("start_step") != first.get("end_step")
+    checks = dict.fromkeys(CONTINUITY_CHECKS, False)
+
+    # 1. Run records: each well formed on its own, then the three bound to one protocol.
+    paths = {
+        first_label: run_dir / f"run-{first_label}.json",
+        resume_label: run_dir / f"run-{resume_label}.json",
+        reference_label: reference_dir / f"run-{reference_label}.json",
+    }
+    records: dict[str, dict[str, Any] | None] = {}
+    for label, path in paths.items():
+        try:
+            record = _read_record(path)
+        except _Invalid as exc:
+            failures.append(str(exc))
+            records[label] = None
+            continue
+        problems = _run_record_problems(record, label)
+        failures.extend(f"{path.name}: {problem}" for problem in problems)
+        records[label] = None if problems else record
+    first, second, reference = (records[label] for label in labels)
+    if first is not None and second is not None and reference is not None:
+        for key in (*CONTEXT_FIELDS, "identities"):
+            if not first[key] == second[key] == reference[key]:
+                failures.append(f"the parts and the reference differ in {key}")
+        config = reference["train_config"]
+        if (config["steps"], config["grad_accum"]) != (steps, accum):
+            failures.append(
+                f"train_config does not match the pinned protocol (steps {steps}, "
+                f"grad_accum {accum})"
+            )
+        control = first.get("control")
+        stop_after = control.get("stop_after_step") if isinstance(control, dict) else None
+        if (
+            first.get("status") != "forced_stop"
+            or not _count(stop_after)
+            or stop_after != stop
+            or (first["start_step"], first["end_step"]) != (0, stop)
+            or first.get("resumed_from") is not None
+        ):
+            failures.append(f"{first_label} is not a fresh run force-stopped after step {stop}")
+        if second.get("status") != "completed" or (second["start_step"], second["end_step"]) != (
+            stop,
+            steps,
+        ):
+            failures.append(f"{resume_label} did not run from step {stop} to step {steps}")
+        if second.get("resumed_from") != first["checkpoint"]:
+            failures.append(f"{resume_label} did not resume from {first_label}'s final checkpoint")
+        if (
+            reference.get("status") != "completed"
+            or (reference["start_step"], reference["end_step"]) != (0, steps)
+            or reference.get("resumed_from") is not None
+        ):
+            failures.append(f"{reference_label} is not an uninterrupted run of steps 1 to {steps}")
+        checks["records"] = True
+
+    # 2. Step logs: a complete micro-step record for every pinned step, then the comparison.
+    logs = [
+        _read_step_log(
+            run_dir / f"steps-{first_label}.jsonl", first_label, range(1, stop + 1), accum, failures
+        ),
+        _read_step_log(
+            run_dir / f"steps-{resume_label}.jsonl",
+            resume_label,
+            range(stop + 1, steps + 1),
+            accum,
+            failures,
+        ),
+        _read_step_log(
+            reference_dir / f"steps-{reference_label}.jsonl",
+            reference_label,
+            range(1, steps + 1),
+            accum,
+            failures,
+        ),
+    ]
+    schedule_equal = loss_bitwise = False
+    max_loss_relative: float | None = None
+    if logs[0] is not None and logs[1] is not None and logs[2] is not None:
+        schedule_equal = loss_bitwise = True
+        max_loss_relative = 0.0
+        for got, want in zip(logs[0] + logs[1], logs[2], strict=True):
+            for a, b in zip(got["micros"], want["micros"], strict=True):
+                if _micro_key(a) != _micro_key(b):
+                    schedule_equal = False
+                value, target = float(a["loss"]), float(b["loss"])
+                difference = abs(value - target)
+                relative = difference / max(abs(target), 1e-12)
+                where = f"step {got['step']} micro {a['micro']}"
+                if not (math.isfinite(difference) and math.isfinite(relative)):
+                    loss_bitwise = False
+                    failures.append(f"{where} loss difference is not finite")
+                    continue
+                loss_bitwise = loss_bitwise and difference == 0.0
+                max_loss_relative = max(max_loss_relative, relative)
+                if difference > tolerances["loss_atol"] + tolerances["loss_rtol"] * abs(target):
+                    failures.append(f"{where} loss outside tolerance")
+        if not schedule_equal:
+            failures.append("micro-step schedule differs from the reference")
+        checks["step_logs"] = True
+
+    # 3. Checkpoints: verified bytes, bound to their run records, finite FP32 projectors.
+    payloads: dict[str, dict[str, Any] | None] = {}
+    for label, directory, step in (
+        (first_label, run_dir, stop),
+        (resume_label, run_dir, steps),
+        (reference_label, reference_dir, steps),
     ):
-        failures.append("resumed part did not start from the first part's final checkpoint")
-    for key in (
-        "train_config_digest",
-        "native_config_digest",
-        "data_plan_digest",
-        "features_manifest_sha256",
-        "projector_manifest_sha256",
-        "binding",
-    ):
-        if not first.get(key) == second.get(key) == reference.get(key):
-            failures.append(f"{key} differs between the parts and the reference")
-    steps = _read_steps(run_dir / f"steps-{first_label}.jsonl") + _read_steps(
-        run_dir / f"steps-{resume_label}.jsonl"
-    )
-    expected = _read_steps(reference_dir / f"steps-{reference_label}.jsonl")
-    if not isinstance(total, int) or total < 1:
-        failures.append("reference run has no steps")
-        total = 0
-    if [item["step"] for item in steps] != list(range(1, total + 1)):
-        failures.append("the parts do not cover every step exactly once")
-    if [item["step"] for item in expected] != list(range(1, total + 1)):
-        failures.append("the reference does not cover every step exactly once")
-    schedule_equal = len(steps) == len(expected)
-    loss_bitwise = schedule_equal
-    max_loss_relative = 0.0
-    # Length mismatches are reported above and by the schedule check, so the
-    # loss comparison runs over the common prefix.
-    for got, want in zip(steps, expected, strict=False):
-        if _micro_keys(got) != _micro_keys(want):
-            schedule_equal = False
-        for a, b in zip(got["micros"], want["micros"], strict=False):
-            difference = abs(a["loss"] - b["loss"])
-            loss_bitwise = loss_bitwise and difference == 0.0
-            max_loss_relative = max(max_loss_relative, difference / max(abs(b["loss"]), 1e-12))
-            if difference > loss_atol + loss_rtol * abs(b["loss"]):
-                failures.append(f"step {got['step']} micro {a['micro']} loss outside tolerance")
-    if not schedule_equal:
-        failures.append("micro-step schedule differs from the reference")
-    projector = {
+        where = f"{label} checkpoint at step {step}"
+        try:
+            payload, info = read_state(directory, step=step)
+        except Exception as exc:  # any unreadable checkpoint is a listed failure, never a pass
+            # An OSError names the full path; the report keeps to file names.
+            detail = type(exc).__name__ if isinstance(exc, OSError) else str(exc)
+            failures.append(f"{where} is unreadable: {detail}")
+            payloads[label] = None
+            continue
+        problems = _payload_problems(payload, info, records[label], label, accum)
+        failures.extend(f"{where} {problem}" for problem in problems)
+        payloads[label] = None if problems else payload
+    checks["checkpoints"] = all(payload is not None for payload in payloads.values())
+
+    # 4. Final projector distances: finite, and never against a zero denominator.
+    projector: dict[str, Any] = {
         "bitwise": False,
         "relative_l2": None,
         "relative_update_l2": None,
         "optimizer_bitwise": False,
     }
-    seed = (reference.get("train_config") or {}).get("seed")
-    if total:
+    got_payload, want_payload = payloads[resume_label], payloads[reference_label]
+    if got_payload is not None and want_payload is not None and reference is not None:
+        a_state = got_payload["projector"]["state"]
+        b_state = want_payload["projector"]["state"]
         try:
-            got_state, _ = read_state(run_dir, step=total)
-            want_state, _ = read_state(reference_dir, step=total)
-        except (EngtestRefused, OSError) as exc:
-            failures.append(f"final checkpoint unreadable: {exc}")
-        else:
-            a_state = got_state["projector"]["state"]
-            b_state = want_state["projector"]["state"]
-            numerator = sum(
-                float((a_state[k].double() - b_state[k].double()).square().sum()) for k in b_state
+            start = initial_projector(reference["train_config"]["seed"]).state_dict()
+        except (RuntimeError, OverflowError, ValueError):
+            start = None
+            failures.append("the reference seed does not rebuild an initial projector")
+        # Only valid, agreeing records guarantee one layout; never compare without it.
+        if start is not None and not _same_layout(a_state, b_state, start):
+            start = None
+            failures.append("the final projectors and the seeded initial one differ in layout")
+        if start is not None:
+            numerator = _squared_distance(a_state, b_state)
+            denominator = sum(
+                float(b_state[key].double().square().sum()) for key in sorted(b_state)
             )
-            denominator = sum(float(b_state[k].double().square().sum()) for k in b_state)
-            relative = math.sqrt(numerator) / max(math.sqrt(denominator), 1e-30)
-            # The distance between the runs relative to how far the reference moved from
-            # its seeded initial projector: a lost optimizer state or a restart from the
-            # initial weights shows up here even when the weights barely moved.
-            update = None
-            if type(seed) is int and seed >= 0:
-                start = initial_projector(seed).state_dict()
-                movement = math.sqrt(
-                    sum(
-                        float((b_state[k].double() - start[k].double()).square().sum())
-                        for k in b_state
-                    )
-                )
-                update = math.sqrt(numerator) / movement if movement > 0.0 else None
+            movement = _squared_distance(b_state, start)
+            relative = update = None
+            if not all(math.isfinite(value) for value in (numerator, denominator, movement)):
+                failures.append("final projector distances are not finite")
+            else:
+                if denominator > 0.0:
+                    relative = math.sqrt(numerator) / math.sqrt(denominator)
+                else:
+                    failures.append("reference final projector has zero norm")
+                # The distance between the runs relative to how far the reference moved from
+                # its seeded initial projector: a lost optimizer state or a restart from the
+                # initial weights shows up here even when the weights barely moved.
+                if movement > 0.0:
+                    update = math.sqrt(numerator) / math.sqrt(movement)
+                else:
+                    failures.append("reference final projector did not move from its initial one")
+                if relative is not None and not math.isfinite(relative):
+                    relative = None
+                    failures.append("final projector relative distance is not finite")
+                if update is not None and not math.isfinite(update):
+                    update = None
+                    failures.append("final projector update distance is not finite")
+                if relative is not None and relative > tolerances["projector_rtol"]:
+                    failures.append("final projector outside tolerance")
+                if update is not None and update > tolerances["update_rtol"]:
+                    failures.append("final projector update outside tolerance")
             projector = {
-                "bitwise": all(torch.equal(a_state[k], b_state[k]) for k in b_state),
+                "bitwise": all(torch.equal(a_state[key], b_state[key]) for key in b_state),
                 "relative_l2": relative,
                 "relative_update_l2": update,
-                "optimizer_bitwise": _same(got_state["optimizer"], want_state["optimizer"]),
+                "optimizer_bitwise": _same(
+                    got_payload.get("optimizer"), want_payload.get("optimizer")
+                ),
             }
-            if relative > projector_rtol:
-                failures.append("final projector outside tolerance")
-            if update is None or update > update_rtol:
-                failures.append("final projector update outside tolerance")
-    for record in (first, second, reference):
-        if record.get("frozen_check") not in ("full_rehash_passed", "flags_checked_each_step"):
-            failures.append(f"{record.get('label')} has no frozen-weight check")
+            checks["projector"] = relative is not None and update is not None
+
+    passed = not failures and all(checks.values())
+    if not passed and not failures:  # defensive: a skipped check is never a silent pass
+        failures.append("a required check did not run")
+    valid = {label: record for label, record in records.items() if record is not None}
     return {
         "schema": CONTINUITY_SCHEMA,
         "scientific_claim": "none",
-        "passed": not failures,
+        "passed": passed,
         "failures": failures,
-        "steps": total,
-        "forced_stop_step": first.get("end_step"),
+        "checks": checks,
+        "protocol": {"steps": steps, "stop_step": stop, "grad_accum": accum},
+        "steps": steps,
+        "forced_stop_step": first["end_step"] if first is not None else None,
         "schedule_equal": schedule_equal,
         "loss_bitwise": loss_bitwise,
         "max_loss_relative_difference": max_loss_relative,
         "projector": projector,
-        "tolerances": {
-            "loss_rtol": loss_rtol,
-            "loss_atol": loss_atol,
-            "projector_rtol": projector_rtol,
-            "update_rtol": update_rtol,
-        },
-        "frozen_checks": {
-            str(record.get("label")): record.get("frozen_check")
-            for record in (first, second, reference)
-        },
-        "memory": {
-            str(record.get("label")): record.get("memory") for record in (first, second, reference)
-        },
+        "tolerances": tolerances,
+        "frozen_checks": {label: record["frozen_check"] for label, record in valid.items()},
+        "memory": {label: record.get("memory") for label, record in valid.items()},
         "step_time_s": {
-            str(record.get("label")): (record.get("timing") or {}).get("step_time_s")
-            for record in (first, second, reference)
+            label: record["timing"].get("step_time_s")
+            if isinstance(record.get("timing"), dict)
+            else None
+            for label, record in valid.items()
         },
     }
 

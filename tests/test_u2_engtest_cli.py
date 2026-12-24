@@ -18,11 +18,20 @@ import pytest
 import torch
 from src.training import u2_projector_engtest as engtest
 
-from test_u2_engtest_train import fake_codec, fresh_forward, write_features
+from test_u2_engtest_train import (
+    SYNTHETIC_IDENTITIES,
+    fake_codec,
+    fresh_forward,
+    inject_loss,
+    rewrite_json,
+    rewrite_step,
+    write_features,
+)
 from test_u2_native_contract import CONTRACT, SYNTHETIC
 
 TOOLS = Path(__file__).resolve().parents[1] / "tools" / "u2_engtest"
 HEX = "a" * 64
+PINS = ["--expected-steps", "4", "--expected-stop-step", "2", "--expected-grad-accum", "2"]
 
 
 @pytest.fixture(autouse=True)
@@ -53,7 +62,12 @@ def toy_loader(cli, calls):
     def loader(args):
         calls.append(args.label)
         return cli.train_projector.Runtime(
-            fresh_forward(), SYNTHETIC, CONTRACT, fake_codec(), {"toy": "identity"}, {"toy": "x"}
+            fresh_forward(),
+            SYNTHETIC,
+            CONTRACT,
+            fake_codec(),
+            dict(SYNTHETIC_IDENTITIES),
+            {"toy": "x"},
         )
 
     return loader
@@ -126,17 +140,61 @@ def test_split_run_resume_and_reference_pass_the_continuity_cli(cli, tmp_path, c
         assert json.loads(path.read_text()) == {"toy": "x"}
 
     output = tmp_path / "continuity.json"
-    check = ["--run-dir", str(tmp_path / "run"), "--reference-dir", str(reference)]
+    check = ["--run-dir", str(tmp_path / "run"), "--reference-dir", str(reference), *PINS]
     assert cli.verify_continuity.main([*check, "--output", str(output)]) == 0
-    assert status(capsys)["status"] == "passed"
+    passed = status(capsys)
+    assert passed["status"] == "passed" and passed["schema"] == "prism_u2_engtest_continuity_v2"
+    assert passed["checks"] == dict.fromkeys(engtest.CONTINUITY_CHECKS, True)
     report = json.loads(output.read_text())
     assert report["passed"] and report["loss_bitwise"] and report["projector"]["bitwise"]
+    assert report["checks"] == passed["checks"]
     assert report["tolerances"] == cli.verify_continuity.DEFAULT_TOLERANCES
     assert cli.verify_continuity.main([*check, "--output", str(output)]) == 2
     assert status(capsys)["status"] == "refused"
     nan = tmp_path / "nan.json"
     assert cli.verify_continuity.main([*check, "--output", str(nan), "--loss-rtol", "nan"]) == 2
     assert status(capsys)["status"] == "refused" and not nan.exists()
+    unpinned = tmp_path / "unpinned.json"
+    with pytest.raises(SystemExit) as info:
+        cli.verify_continuity.main([*check[:4], "--output", str(unpinned)])
+    assert info.value.code == 2 and not unpinned.exists()
+    capsys.readouterr()
+
+
+def split_and_reference(cli, base, capsys):
+    """Run part-a, then part-b plus the reference, through the training CLI."""
+    features = write_features(base / "features")
+    first = argv(base, features, "part-a", "--force-stop-after-step", "2")
+    assert cli.train_projector.main(first, loader=toy_loader(cli, [])) == 0
+    reference = base / "reference"
+    second = argv(base, features, "part-b", "--resume", "--reference-dir", str(reference))
+    assert cli.train_projector.main(second, loader=toy_loader(cli, [])) == 0
+    capsys.readouterr()
+    return base / "run", reference
+
+
+@pytest.mark.parametrize("case", ["nan_loss", "missing_binding", "missing_micro"])
+def test_bad_evidence_alike_in_both_runs_fails_the_continuity_cli(cli, tmp_path, capsys, case):
+    run, reference = split_and_reference(cli, tmp_path, capsys)
+    logs = (run / "steps-part-b.jsonl", reference / "steps-reference.jsonl")
+    if case == "nan_loss":
+        for path in logs:
+            inject_loss(path, 3, "NaN")
+    elif case == "missing_binding":
+        for path in (run / "run-part-a.json", run / "run-part-b.json"):
+            rewrite_json(path, lambda record: record.pop("binding"))
+        rewrite_json(reference / "run-reference.json", lambda record: record.pop("binding"))
+    else:
+        for path in logs:
+            rewrite_step(path, 3, lambda record: record["micros"].pop())
+    output = tmp_path / "continuity.json"
+    check = ["--run-dir", str(run), "--reference-dir", str(reference), *PINS]
+    assert cli.verify_continuity.main([*check, "--output", str(output)]) == 1
+    failed = status(capsys)
+    assert failed["status"] == "failed" and failed["failures"]
+    assert not all(failed["checks"].values())
+    report = json.loads(output.read_text())
+    assert not report["passed"] and report["failures"] == failed["failures"]
 
 
 @pytest.mark.parametrize(

@@ -6,6 +6,7 @@ and synthetic features; no real model, tokenizer or accelerator is involved.
 
 from __future__ import annotations
 
+import ast
 import hashlib
 import json
 import random
@@ -15,14 +16,13 @@ from types import SimpleNamespace
 import numpy as np
 import pytest
 import torch
-from src.backends import u2_text_renderer
+from src.backends import u2_native, u2_text_renderer
 from src.backends.u2_native import (
     PROVENANCE_FIELDS,
     NativeConfigV1,
     U2NativeForward,
     load_projector_checkpoint,
     projector_manifest,
-    save_projector_checkpoint,
 )
 from src.training import u2_projector_engtest as engtest
 
@@ -37,6 +37,26 @@ CAPTIONS = (
     "Noisy flux with a broad bump.",
     "Flat spectrum, no clear lines.",
 )
+# The identities the training CLI records, with synthetic values.
+SYNTHETIC_IDENTITIES = {
+    "u2_provenance_sha256": "1" * 64,
+    "source_manifest_sha256": "2" * 64,
+    "asset_manifest_sha256": "3" * 64,
+    "checkpoint_repository": "synthetic/u2-toy",
+    "checkpoint_revision": "synthetic-revision-v1",
+    "checkpoint_variant": None,
+    "checkpoint_index_sha256": "4" * 64,
+    "checkpoint_config_sha256": "5" * 64,
+    "checkpoint_shard_sha256s": {"model-00001-of-00001.safetensors": "6" * 64},
+    "tokenizer_digest": "sha256:" + "7" * 64,
+    "renderer_revision": "synthetic-renderer-v1",
+    "tokenizer_artifact_sha256s": {"tokenizer.json": "8" * 64},
+    "special_token_ids": {"mask": 5},
+    "runtime": {"device": "cpu", "pbs_jobid": None},
+}
+# The protocol of the resumed_runs fixture, and the CLI's engineering tolerances.
+PROTOCOL = {"expected_steps": 4, "expected_stop_step": 2, "expected_grad_accum": 2}
+LOOSE = {"loss_rtol": 0.02, "loss_atol": 1e-3, "projector_rtol": 0.01, "update_rtol": 0.1}
 
 
 @pytest.fixture(autouse=True)
@@ -100,6 +120,7 @@ def fresh_forward(dtype=torch.float64, *, seed=0):
 
 
 def run(forward, features, run_dir, label, *, resume=False, config=None, control=None, **extra):
+    extra.setdefault("identities", SYNTHETIC_IDENTITIES)
     return engtest.train(
         forward=forward,
         features=features,
@@ -344,62 +365,37 @@ def test_resume_is_bitwise_equal_to_an_uninterrupted_run(resumed_runs):
     assert resumed_runs.first["end_step"] == 2
     assert resumed_runs.second["resumed_from"]["step"] == 2
     assert resumed_runs.second["status"] == "completed" and resumed_runs.second["end_step"] == 4
-    report = engtest.verify_continuity(resumed_runs.base / "split", resumed_runs.base / "reference")
+    report = engtest.verify_continuity(
+        resumed_runs.base / "split", resumed_runs.base / "reference", **PROTOCOL
+    )
     assert report["passed"], report["failures"]
+    assert report["schema"] == "prism_u2_engtest_continuity_v2"
+    assert report["checks"] == dict.fromkeys(engtest.CONTINUITY_CHECKS, True)
+    assert report["protocol"] == {"steps": 4, "stop_step": 2, "grad_accum": 2}
     assert report["schedule_equal"] and report["loss_bitwise"]
     assert report["projector"]["bitwise"] and report["projector"]["optimizer_bitwise"]
     assert report["projector"]["relative_l2"] == 0.0
     assert report["projector"]["relative_update_l2"] == 0.0
     assert resumed_runs.split_draw == resumed_runs.straight_draw
+    # The check's field lists are the ones train() writes.
+    assert set(engtest.CONTEXT_FIELDS) <= set(resumed_runs.second)
+    assert resumed_runs.second["identities"] == SYNTHETIC_IDENTITIES
+    line = (resumed_runs.base / "split" / "steps-part-b.jsonl").read_text().splitlines()[0]
+    assert set(json.loads(line)["micros"][0]) == set(engtest.MICRO_FIELDS)
 
 
-def test_continuity_fails_on_a_changed_loss(resumed_runs, tmp_path):
-    split = tmp_path / "split"
-    split.mkdir()
-    for path in (resumed_runs.base / "split").iterdir():
-        if path.is_file():
-            (split / path.name).write_bytes(path.read_bytes())
-    (split / "checkpoints").mkdir()
-    for path in (resumed_runs.base / "split" / "checkpoints").iterdir():
-        (split / "checkpoints" / path.name).write_bytes(path.read_bytes())
-    lines = (split / "steps-part-b.jsonl").read_text().splitlines()
-    record = json.loads(lines[0])
-    record["micros"][0]["loss"] *= 1.001
-    lines[0] = json.dumps(record)
-    (split / "steps-part-b.jsonl").write_text("\n".join(lines) + "\n")
-    strict = engtest.verify_continuity(split, resumed_runs.base / "reference")
-    assert not strict["passed"] and any("loss outside" in item for item in strict["failures"])
-    loose = engtest.verify_continuity(split, resumed_runs.base / "reference", loss_rtol=0.01)
-    assert loose["passed"] and not loose["loss_bitwise"]
-
-
-def test_continuity_update_metric_catches_a_projector_that_moved_half_as_far(
-    resumed_runs, tmp_path
-):
-    source = resumed_runs.base / "split"
-    split = tmp_path / "split"
-    split.mkdir()
-    for path in source.iterdir():
-        if path.is_file():
-            (split / path.name).write_bytes(path.read_bytes())
-    (split / "checkpoints").mkdir()
-    for path in (source / "checkpoints").iterdir():
-        if "step000004" not in path.name and path.name != "latest.json":
-            (split / "checkpoints" / path.name).write_bytes(path.read_bytes())
-    payload, _ = engtest.read_state(source, step=4)
-    start = engtest.initial_projector(0).state_dict()
-    final = payload["projector"]["state"]
-    projector = engtest.initial_projector(0)
-    projector.load_state_dict({k: start[k] + 0.5 * (final[k] - start[k]) for k in final})
-    manifest = json.loads(payload["projector"]["manifest"])
-    payload["projector"] = save_projector_checkpoint(projector, manifest)
-    engtest.save_state(split, payload)
-    report = engtest.verify_continuity(
-        split, resumed_runs.base / "reference", projector_rtol=1.0, update_rtol=0.05
-    )
-    assert report["failures"] == ["final projector update outside tolerance"]
-    assert report["projector"]["relative_update_l2"] == pytest.approx(0.5, rel=1e-4)
-    assert report["projector"]["relative_l2"] < report["projector"]["relative_update_l2"]
+def test_run_identity_fields_are_the_ones_the_training_cli_records():
+    tool = Path(__file__).resolve().parents[1] / "tools" / "u2_engtest" / "train_projector.py"
+    found = [
+        node.value
+        for node in ast.walk(ast.parse(tool.read_text()))
+        if isinstance(node, ast.Assign)
+        and [getattr(target, "id", None) for target in node.targets] == ["identities"]
+        and isinstance(node.value, ast.Dict)
+    ]
+    assert len(found) == 1
+    assert tuple(key.value for key in found[0].keys) == engtest.RUN_IDENTITY_FIELDS
+    assert tuple(SYNTHETIC_IDENTITIES) == engtest.RUN_IDENTITY_FIELDS
 
 
 def copy_run(source, target):
@@ -411,6 +407,331 @@ def copy_run(source, target):
     for path in (source / "checkpoints").iterdir():
         (target / "checkpoints" / path.name).write_bytes(path.read_bytes())
     return target
+
+
+def copy_runs(resumed_runs, tmp_path):
+    """Return writable copies of the fixture's split and reference run directories."""
+    split = copy_run(resumed_runs.base / "split", tmp_path / "split")
+    return split, copy_run(resumed_runs.base / "reference", tmp_path / "reference")
+
+
+def all_records(split, reference):
+    return (split / "run-part-a.json", split / "run-part-b.json", reference / "run-reference.json")
+
+
+def rewrite_json(path, change):
+    record = json.loads(path.read_text())
+    change(record)
+    path.write_text(engtest.canonical(record) + "\n")
+
+
+def rewrite_step(path, step, change):
+    """Apply ``change`` to the record of ``step`` in one step log."""
+    lines = path.read_text().splitlines()
+    for number, line in enumerate(lines):
+        record = json.loads(line)
+        if record["step"] == step:
+            change(record)
+            lines[number] = engtest.canonical(record)
+    path.write_text("\n".join(lines) + "\n")
+
+
+def inject_loss(path, step, token):
+    """Write the raw JSON ``token`` as the first loss of ``step``, bypassing any encoder."""
+    lines = path.read_text().splitlines()
+    for number, line in enumerate(lines):
+        record = json.loads(line)
+        if record["step"] == step:
+            record["micros"][0]["loss"] = "__LOSS__"
+            lines[number] = json.dumps(record).replace('"__LOSS__"', token)
+    path.write_text("\n".join(lines) + "\n")
+
+
+def forge_final(run_dir, label, step, state_of, *, rebind=True):
+    """Replace a run's final checkpoint with a projector state that ``state_of`` builds.
+
+    The forged state gets a matching state digest, so only the check's own
+    validation can reject it; ``rebind`` also points the run record at it.
+    """
+    payload, _ = engtest.read_state(run_dir, step=step)
+    text = payload["projector"]["manifest"]
+    state = state_of({key: value.clone() for key, value in payload["projector"]["state"].items()})
+    payload["projector"] = {
+        "schema": payload["projector"]["schema"],
+        "manifest": text,
+        "state": state,
+        "state_digest": u2_native._state_digest(text, state),
+    }
+    for name in (f"state-step{step:06d}.pt", f"state-step{step:06d}.pt.json"):
+        (run_dir / "checkpoints" / name).unlink()
+    info = engtest.save_state(run_dir, payload)
+    if rebind:
+        rewrite_json(run_dir / f"run-{label}.json", lambda record: record.update(checkpoint=info))
+
+
+def test_continuity_fails_on_a_changed_loss(resumed_runs, tmp_path):
+    split, reference = copy_runs(resumed_runs, tmp_path)
+    lines = (split / "steps-part-b.jsonl").read_text().splitlines()
+    record = json.loads(lines[0])
+    record["micros"][0]["loss"] *= 1.001
+    lines[0] = json.dumps(record)
+    (split / "steps-part-b.jsonl").write_text("\n".join(lines) + "\n")
+    strict = engtest.verify_continuity(split, reference, **PROTOCOL)
+    assert not strict["passed"] and any("loss outside" in item for item in strict["failures"])
+    loose = engtest.verify_continuity(split, reference, **PROTOCOL, loss_rtol=0.01)
+    assert loose["passed"] and not loose["loss_bitwise"]
+
+
+def test_continuity_update_metric_catches_a_projector_that_moved_half_as_far(
+    resumed_runs, tmp_path
+):
+    split, reference = copy_runs(resumed_runs, tmp_path)
+    start = engtest.initial_projector(0).state_dict()
+
+    def half_way(final):
+        return {key: start[key] + 0.5 * (final[key] - start[key]) for key in final}
+
+    forge_final(split, "part-b", 4, half_way)
+    report = engtest.verify_continuity(
+        split, reference, **PROTOCOL, projector_rtol=1.0, update_rtol=0.05
+    )
+    assert report["failures"] == ["final projector update outside tolerance"]
+    assert report["projector"]["relative_update_l2"] == pytest.approx(0.5, rel=1e-4)
+    assert report["projector"]["relative_l2"] < report["projector"]["relative_update_l2"]
+
+
+@pytest.mark.parametrize(
+    "token", ["NaN", "Infinity", "-Infinity", "1e999", '"0.5"', "true", "null"]
+)
+def test_continuity_fails_on_the_same_non_finite_loss_in_both_runs(resumed_runs, tmp_path, token):
+    # Found in review (B1): v1 parsed NaN and Infinity and compared them as numbers.
+    split, reference = copy_runs(resumed_runs, tmp_path)
+    inject_loss(split / "steps-part-b.jsonl", 3, token)
+    inject_loss(reference / "steps-reference.jsonl", 3, token)
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    assert not report["passed"] and not report["checks"]["step_logs"]
+    assert any(item.startswith("steps-part-b.jsonl: line 1 ") for item in report["failures"])
+    assert any(item.startswith("steps-reference.jsonl: line 3 ") for item in report["failures"])
+    assert not report["loss_bitwise"] and report["max_loss_relative_difference"] is None
+    json.dumps(report, allow_nan=False)  # the report itself stays finite
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("nan_weight", "holds an invalid projector"),
+        ("zero_norm", "reference final projector has zero norm"),
+        ("unmoved", "reference final projector did not move from its initial one"),
+    ],
+)
+def test_continuity_fails_on_the_same_degenerate_projector_in_both_runs(
+    resumed_runs, tmp_path, case, expected
+):
+    # Found in review (B1): v1 floored a zero norm and compared NaN ratios as passing.
+    split, reference = copy_runs(resumed_runs, tmp_path)
+    start = engtest.initial_projector(0).state_dict()
+
+    def degenerate(state):
+        if case == "nan_weight":
+            state["linear.weight"][0, 0] = float("nan")
+            return state
+        if case == "zero_norm":
+            return {key: torch.zeros_like(value) for key, value in state.items()}
+        return {key: value.clone() for key, value in start.items()}
+
+    forge_final(split, "part-b", 4, degenerate)
+    forge_final(reference, "reference", 4, degenerate)
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    assert not report["passed"] and not report["checks"]["projector"]
+    assert any(expected in item for item in report["failures"]), report["failures"]
+    json.dumps(report, allow_nan=False)
+
+
+def test_continuity_lists_projectors_of_another_layout_instead_of_raising(
+    resumed_runs, monkeypatch
+):
+    class Other(torch.nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.weight = torch.nn.Parameter(torch.zeros(2, 2))
+
+    monkeypatch.setattr(engtest, "initial_projector", lambda seed: Other())
+    report = engtest.verify_continuity(
+        resumed_runs.base / "split", resumed_runs.base / "reference", **PROTOCOL, **LOOSE
+    )
+    assert report["failures"] == [
+        "the final projectors and the seeded initial one differ in layout"
+    ]
+    assert report["checks"] == {
+        "records": True,
+        "step_logs": True,
+        "checkpoints": True,
+        "projector": False,
+    }
+
+
+def test_continuity_fails_on_a_checkpoint_its_run_record_does_not_name(resumed_runs, tmp_path):
+    split, reference = copy_runs(resumed_runs, tmp_path)
+
+    def nudged(state):
+        state["linear.bias"][0] += 1e-6
+        return state
+
+    forge_final(split, "part-b", 4, nudged, rebind=False)
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    expected = "part-b checkpoint at step 4 differs from the checkpoint its run record names"
+    assert expected in report["failures"]
+    assert not report["passed"] and not report["checks"]["checkpoints"]
+
+
+@pytest.mark.parametrize(
+    ("field", "expected"),
+    [
+        ("binding", "binding is missing or empty"),
+        ("codec_identity", "codec_identity is missing or empty"),
+        ("native_config_digest", "native_config_digest is missing or not a digest"),
+        ("identities", "has no identities"),
+        ("identities.runtime", "identities lack runtime"),
+        ("identities.checkpoint_revision", "identities lack checkpoint_revision"),
+    ],
+)
+def test_continuity_fails_on_a_field_missing_from_all_three_records(
+    resumed_runs, tmp_path, field, expected
+):
+    # Found in review (B2): v1 compared fields with .get(), so absent everywhere passed.
+    split, reference = copy_runs(resumed_runs, tmp_path)
+
+    def drop(record):
+        outer, _, inner = field.partition(".")
+        del (record[outer] if inner else record)[inner or outer]
+
+    for path in all_records(split, reference):
+        rewrite_json(path, drop)
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    assert not report["passed"] and not report["checks"]["records"]
+    for path in all_records(split, reference):
+        assert f"{path.name}: {expected}" in report["failures"]
+
+
+def test_continuity_fails_on_identities_that_differ_between_the_runs(resumed_runs, tmp_path):
+    split, reference = copy_runs(resumed_runs, tmp_path)
+
+    def other_job(record):
+        record["identities"]["runtime"]["pbs_jobid"] = "other"
+
+    rewrite_json(split / "run-part-b.json", other_job)
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    assert report["failures"] == ["the parts and the reference differ in identities"]
+    assert not report["passed"]
+
+
+@pytest.mark.parametrize(
+    "case", ["missing_micro", "duplicate_micro", "micro_out_of_range", "extra_field", "blank_line"]
+)
+def test_continuity_fails_on_the_same_incomplete_step_record_in_both_logs(
+    resumed_runs, tmp_path, case
+):
+    # Found in review (B2): v1 zipped micro-steps loosely and skipped blank lines.
+    split, reference = copy_runs(resumed_runs, tmp_path)
+
+    def change(record):
+        micros = record["micros"]
+        if case == "missing_micro":
+            del micros[1]
+        elif case == "duplicate_micro":
+            micros[1] = dict(micros[0])
+        elif case == "micro_out_of_range":
+            micros[1]["micro"] = 999
+        else:
+            micros[1]["unexpected"] = 1
+
+    for path in (split / "steps-part-b.jsonl", reference / "steps-reference.jsonl"):
+        if case == "blank_line":
+            lines = path.read_text().splitlines()
+            path.write_text("\n".join([lines[0], "", *lines[1:]]) + "\n")
+        else:
+            rewrite_step(path, 3, change)
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    assert not report["passed"] and not report["checks"]["step_logs"]
+    assert any(item.startswith("steps-part-b.jsonl: line ") for item in report["failures"])
+    assert any(item.startswith("steps-reference.jsonl: line ") for item in report["failures"])
+
+
+def test_continuity_fails_on_step_logs_truncated_alike(resumed_runs, tmp_path):
+    split, reference = copy_runs(resumed_runs, tmp_path)
+    for path in (split / "steps-part-b.jsonl", reference / "steps-reference.jsonl"):
+        lines = path.read_text().splitlines()
+        path.write_text("\n".join(lines[:-1]) + "\n")
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    assert not report["passed"]
+    assert report["failures"] == [
+        "steps-part-b.jsonl: does not hold steps 3 to 4 once each, in order",
+        "steps-reference.jsonl: does not hold steps 1 to 4 once each, in order",
+    ]
+
+
+@pytest.mark.parametrize(
+    ("pins", "expected"),
+    [
+        ({"expected_steps": 5}, "train_config does not match the pinned protocol"),
+        ({"expected_grad_accum": 1}, "train_config does not match the pinned protocol"),
+        ({"expected_stop_step": 3}, "part-a is not a fresh run force-stopped after step 3"),
+    ],
+)
+def test_continuity_fails_when_the_runs_differ_from_the_pinned_protocol(
+    resumed_runs, pins, expected
+):
+    report = engtest.verify_continuity(
+        resumed_runs.base / "split", resumed_runs.base / "reference", **{**PROTOCOL, **pins}
+    )
+    assert not report["passed"]
+    assert any(item.startswith(expected) for item in report["failures"]), report["failures"]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        {**PROTOCOL, "expected_stop_step": 4},
+        {**PROTOCOL, "expected_stop_step": 0},
+        {**PROTOCOL, "expected_grad_accum": 0},
+        {**PROTOCOL, "expected_steps": 4.0},
+        {**PROTOCOL, "expected_grad_accum": True},
+        {**PROTOCOL, "loss_rtol": float("nan")},
+        {**PROTOCOL, "update_rtol": -1.0},
+        {**PROTOCOL, "reference_label": "part-a"},
+    ],
+)
+def test_continuity_refuses_bad_arguments(resumed_runs, arguments):
+    with pytest.raises(engtest.EngtestRefused):
+        engtest.verify_continuity(
+            resumed_runs.base / "split", resumed_runs.base / "reference", **arguments
+        )
+
+
+def test_continuity_needs_the_pinned_protocol_and_real_directories(resumed_runs, tmp_path):
+    with pytest.raises(TypeError):
+        engtest.verify_continuity(resumed_runs.base / "split", resumed_runs.base / "reference")
+    with pytest.raises(engtest.EngtestRefused):
+        engtest.verify_continuity(tmp_path / "absent", resumed_runs.base / "reference", **PROTOCOL)
+
+
+def test_continuity_lists_a_missing_file_instead_of_raising(resumed_runs, tmp_path):
+    split, reference = copy_runs(resumed_runs, tmp_path)
+    (split / "run-part-a.json").unlink()
+    (reference / "checkpoints" / "state-step000004.pt").unlink()
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    assert not report["passed"]
+    assert report["checks"] == {
+        "records": False,
+        "step_logs": True,
+        "checkpoints": False,
+        "projector": False,
+    }
+    assert report["failures"][0] == "run-part-a.json (run record) is missing or not a regular file"
+    assert any(
+        item.startswith("reference checkpoint at step 4 is unreadable")
+        for item in report["failures"]
+    )
 
 
 @pytest.mark.parametrize(

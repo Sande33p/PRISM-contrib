@@ -164,6 +164,9 @@ run_step check "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
   tools/u2_engtest/verify_continuity.py \
   --run-dir "${out}/run" \
   --reference-dir "${out}/reference" \
+  --expected-steps "${steps}" \
+  --expected-stop-step "${stop_at}" \
+  --expected-grad-accum "${grad_accum}" \
   --output "${out}/continuity.json"
 
 du -sh -- "${out}" > "${out}/inputs/disk-usage.txt" 2>&1 || true
