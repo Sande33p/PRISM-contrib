@@ -232,7 +232,7 @@ The adapter copies and freezes the projector at construction. Its digest is
 part of the runtime identity, so new weights need a new adapter, and old
 request IDs never replay with them.
 
-Before any feature copy, storage charge, binding or canonical work, the
+Before any feature copy, snapshot charge, binding or canonical work, the
 adapter checks the request and prefix metadata, the per-request storage bound,
 the feature identity and the conservative length
 `P + len(prompt_ids) + 1 + max_new_tokens`, with `P` valid prefix rows,
@@ -240,14 +240,34 @@ against the bound context capacity (at most 768). A request over that bound
 leaves no binding, charge or record, so its ID stays free for a corrected
 request. A new request ID then gets an immutable binding, charged its exact
 snapshot size under the adapter's lock. The copy is made outside the lock and
-becomes the binding's owned snapshot; the lock is never held across copies,
-hashing, model work or cancellation. A duplicate caller never copies: it
-waits for a pending snapshot, then compares a digest streamed from its own
-valid rows. A reused ID with different text or conditioning raises
-`RequestConflictError`; an identical one delegates to the canonical adapter's
-replay and in-progress handling. Terminal caching, cancellation and replay
-stay with the one canonical `U2ReferenceAdapter`. Bindings and its records
-share the 128-entry bound and are never evicted.
+becomes the binding's owned snapshot. If the copy fails or is interrupted,
+including a size mismatch after it, the snapshot and the tensors held by
+finished helper frames are dropped before the charge and the ID are released,
+so a kept exception holds no uncharged copy. A duplicate caller makes no full
+copy: it waits for a pending snapshot, then compares a digest streamed from
+its own valid rows one 16-row chunk at a time. A reused ID with different
+text or conditioning raises `RequestConflictError`; an identical one
+delegates to the canonical adapter's replay and in-progress handling.
+Terminal caching, cancellation and replay stay with the one canonical
+`U2ReferenceAdapter`. Bindings and records share the 128-entry bound and are
+never evicted.
+
+One aggregate bound, `max_adapter_prefix_bytes`, covers adapter-created prefix
+storage. Before a call with a prefix allocates its validity copy or
+provenance record, it charges a scratch allowance computed from shape and
+dtype alone: one byte per physical row for the validity copy, 16 for the
+source map and its hashed bytes, two 16-row feature chunks (gather and device
+transfer), one 16-row finiteness chunk, four 64 KiB provenance payloads and
+1 KiB of headers. The allowance covers prechecks, duplicate digests and the
+owner's copy, and is released exactly once when admission ends, on every exit
+and after that scratch is dropped. At every charge, retained and pending
+snapshots plus live allowances fit within the bound, so retained prefixes are
+bounded by it minus live scratch. A charge that does not fit raises
+`LedgerCapacityError` immediately and never waits, so while the bound is full
+even a duplicate or replay of a conditioned request is refused. The lock is
+held only to compare and update bindings and counters, never across copies,
+hashing, model work or cancellation. The bound counts byte payloads, not
+interpreter object headers or process memory.
 
 Once created, a binding follows the six invariants listed in the
 `U2NativeAdapter` docstring:
@@ -278,10 +298,15 @@ record insertion and runtime entry, or a broader fault model, would need this
 classification revisited.
 
 Inference re-hashes every model, projector and prefix byte when it consumes a
-binding, and again before the runtime reports any outcome: completion, or a
-budget, cancellation or error exit. The per-call checks in between compare
-tensor storage, version counters, frozen flags and hooks. A failed check ends
-in an error receipt, never a complete, budget or cancelled one.
+binding. Everything after that check (prefix transfer, projection, casting
+and the sampler) runs under completion cleanup that re-hashes them again on
+every exit: completion, a budget, cancellation or error exit, a projection
+failure, or a `BaseException` such as `KeyboardInterrupt`. The per-call
+checks in between compare tensor storage, version counters, frozen flags and
+hooks. A failed check ends in an error receipt, never a complete, budget or
+cancelled one. An interruption is never replaced or turned into a return: it
+propagates unchanged after the canonical adapter caches its error receipt,
+with a PEP 678 note (`__notes__`) when the completion check failed.
 `UsageReceipt.prompt_tokens` still counts only the submitted text IDs.
 
 ## Versioned schemas
@@ -344,9 +369,12 @@ python -B -m pytest -q -p no:cacheprovider \
   text-only and prefix forward equivalence, router observation, prefix layout,
   masks and length bounds, malformed inputs, non-canonical schedules and turn
   orders, request binding, replay, conflicts, rollback and cancellation,
-  storage charged before copies (with copies held at barriers), the
-  conservative context bound, chunked prefix digests, frozen-byte re-hashes
-  at runtime entry and at every exit, and multi-layer reachability.
+  storage charged before copies (with copies held at barriers), peak live
+  admission scratch under concurrent duplicates at a lowered bound, failed
+  snapshots that free their tensors before their charge, the conservative
+  context bound, chunked prefix digests, frozen-byte re-hashes at runtime
+  entry and at every exit (projection failures and interruptions included),
+  and multi-layer reachability.
 - [`tests/test_u2_native_gradients.py`](../../tests/test_u2_native_gradients.py)
   checks gradients. The functional routed block matches a dense differentiable
   oracle, including the routing-weight derivative. Projector gradients agree

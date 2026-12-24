@@ -47,6 +47,7 @@ import json
 import math
 import sys
 import threading
+import traceback
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -342,6 +343,34 @@ def _prefix_nbytes(rows: int, element_size: int, provenance_bytes: int) -> int:
     return rows * U2_FEATURE_DIM * element_size + rows * 8 + provenance_bytes
 
 
+def _scratch_nbytes(physical_rows: int, element_size: int) -> int:
+    """Bound the transient storage that admitting one prefix creates, from metadata.
+
+    It covers the validity copy (one byte per physical row), the source map
+    and its hashed bytes (8 + 8 per row), two gathered feature chunks (one
+    more for a device transfer), one finiteness chunk, four provenance
+    payloads (validated record, canonical JSON, parsed record and hashed
+    bytes, each at most 64 KiB) and 1 KiB of headers. Retained snapshot bytes
+    are charged separately. Interpreter object headers are not counted.
+    """
+    chunk = _HASH_ROWS * U2_FEATURE_DIM
+    return physical_rows * 17 + 2 * chunk * element_size + chunk + 4 * MAX_PROVENANCE_BYTES + 1024
+
+
+def _clear_frames(exc: BaseException) -> None:
+    """Drop locals of finished frames an escaping exception and its chain keep alive.
+
+    Messages, types and line numbers stay; snapshot tensors and views held
+    by helper frames are released before their storage charge is.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        traceback.clear_frames(current.__traceback__)
+        current = current.__cause__ or current.__context__
+
+
 def _prefix_digest(
     sample_id: int,
     physical_rows: int,
@@ -351,11 +380,14 @@ def _prefix_digest(
     *,
     gather: bool = False,
 ) -> str:
-    """Digest compacted rows; with ``gather``, the rows ``features[source]`` in place.
+    """Digest compacted rows; with ``gather``, the rows ``features[source]``.
 
-    Rows are hashed in chunks of ``_HASH_ROWS``, so hashing never holds a full
-    copy. Both forms hash the bytes of one contiguous ``[rows, 768]`` snapshot,
-    so a caller's prefix can be compared with an owned one without copying it.
+    Rows are hashed in chunks of ``_HASH_ROWS``. The gathered form allocates
+    one chunk of rows at a time (plus a CPU copy of it for device features),
+    never a whole snapshot; the compacted form reads views of a CPU snapshot.
+    Both hash the bytes of one contiguous ``[rows, 768]`` snapshot, so a
+    caller's prefix can be compared with an owned one without a full copy;
+    :func:`_scratch_nbytes` bounds the chunks the adapter charges for.
     """
     rows = int(source.numel()) if gather else int(features.shape[0])
     header = f"{features.dtype}:{(rows, *features.shape[1:])}:".encode()
@@ -403,8 +435,12 @@ def _provenance_json(provenance: object, config: NativeConfigV1) -> str:
     return text
 
 
-def _precheck_prefix(prefix: object, config: NativeConfigV1) -> tuple[int, Tensor, int, str]:
-    """Validate shape, dtype, mask and provenance without copying features."""
+def _prefix_metadata(prefix: object, config: NativeConfigV1) -> tuple[ContinuousPrefixV1, int, int]:
+    """Validate type, layout, shape, dtype and devices; allocate nothing.
+
+    Returns the prefix, its physical row count and the feature element size,
+    which bound admission scratch before any mask or provenance is created.
+    """
     if type(prefix) is not ContinuousPrefixV1 or prefix.schema_version != PREFIX_SCHEMA:
         raise ValueError("prefix must be a ContinuousPrefixV1")
     _check_int(prefix.sample_id, "prefix sample_id")
@@ -428,8 +464,14 @@ def _precheck_prefix(prefix: object, config: NativeConfigV1) -> tuple[int, Tenso
         raise ValueError("prefix validity must be a bool [P] tensor on the feature device")
     if features.requires_grad or features.device.type == "meta":
         raise ValueError("prefix features must be materialized frozen-encoder outputs")
-    provenance = _provenance_json(prefix.provenance, config)
-    mask = valid.detach().to("cpu", copy=True)
+    return prefix, rows, features.element_size()
+
+
+def _precheck_prefix(prefix: object, config: NativeConfigV1) -> tuple[int, Tensor, int, str]:
+    """Validate metadata, then mask and provenance, without copying features."""
+    checked, rows, _ = _prefix_metadata(prefix, config)
+    provenance = _provenance_json(checked.provenance, config)
+    mask = checked.valid.detach().to("cpu", copy=True)
     count = int(mask.sum())
     if count == 0:
         raise ValueError("a supplied prefix with no valid rows is rejected; pass None instead")
@@ -442,8 +484,10 @@ def _snapshot_prefix(
     source = mask.nonzero().flatten().contiguous()
     features = prefix.features.detach()
     owned = features.index_select(0, source.to(features.device)).to("cpu").contiguous()
-    if not bool(torch.isfinite(owned).all()):
-        raise ValueError("valid prefix features must be finite")
+    # Finiteness is checked a chunk at a time, so its scratch stays bounded.
+    for start in range(0, int(owned.shape[0]), _HASH_ROWS):
+        if not bool(torch.isfinite(owned[start : start + _HASH_ROWS]).all()):
+            raise ValueError("valid prefix features must be finite")
     digest = _prefix_digest(prefix.sample_id, rows, owned, source, provenance)
     return AdmittedPrefix(
         prefix.sample_id, owned, source, rows, provenance, digest, _bindings(owned, source)
@@ -1855,7 +1899,11 @@ class _PrefixPlan:
     nbytes: int
 
     def digest(self) -> str:
-        """Stream the digest an owned snapshot of these rows would have, without copying."""
+        """Stream the digest an owned snapshot of these rows would have.
+
+        It gathers one chunk of rows at a time and builds the source map, all
+        inside the caller's charged scratch allowance; it makes no full copy.
+        """
         source = self.mask.nonzero().flatten().contiguous()
         features = self.prefix.features
         return _prefix_digest(
@@ -1901,6 +1949,26 @@ class _NativeRuntime:
         return self._run(request, control)
 
 
+def _complete(check: Callable[..., None], exc: BaseException) -> None:
+    """Run the full completion check while ``exc`` propagates from the runtime.
+
+    A failed check replaces an ordinary exception, so the canonical adapter
+    records a runtime error. A non-``Exception`` interruption is never
+    replaced or swallowed: the caller re-raises it unchanged, with a note
+    naming the failed check, and the canonical adapter caches its receipt.
+    """
+    try:
+        check(full=True)
+    except Exception as failure:
+        if isinstance(exc, Exception):
+            raise failure from exc
+        note = f"native completion check failed: {failure}"
+        if hasattr(exc, "add_note"):  # Python 3.11+
+            exc.add_note(note)
+        else:  # Python 3.10: the same PEP 678 attribute, without display
+            exc.__notes__ = [*getattr(exc, "__notes__", ()), note]
+
+
 def _project(projector: U2ContinuousProjector, features: Tensor) -> Tensor:
     # U2ContinuousProjector.forward without module dispatch, so no hook can run.
     linear = projector.linear
@@ -1910,18 +1978,31 @@ def _project(projector: U2ContinuousProjector, features: Tensor) -> Tensor:
 class U2NativeAdapter:
     """Native binding guard around one canonical :class:`U2ReferenceAdapter`.
 
-    Admission checks, before any feature copy, reservation or canonical work:
-    the request and prefix metadata, the per-request storage bound, the
-    projector feature identity and the conservative native length
+    Admission checks, before any feature copy, snapshot charge, binding or
+    canonical work: the request and prefix metadata, the per-request storage
+    bound, the projector feature identity and the conservative native length
     ``P + len(prompt_ids) + 1 + max_new_tokens`` (``P`` valid prefix rows)
     against the bound context capacity. A new binding then charges its exact
-    snapshot size to ``config.max_adapter_prefix_bytes`` under the guard's
-    lock; the snapshot is copied outside the lock and either becomes the
-    binding's owned prefix or releases that charge exactly once. A duplicate
-    caller never copies: it waits for a pending snapshot, then compares a
-    streamed digest of its own valid rows. The lock is never held across
-    copies, hashing, model work or cancellation. Bindings and records share
-    ``config.max_entries`` and are never evicted.
+    snapshot size under the guard's lock; the snapshot is copied outside the
+    lock and either becomes the binding's owned prefix or releases that charge
+    exactly once, after the failed copy's tensors are dropped. A duplicate
+    caller makes no full copy: it waits for a pending snapshot, then compares
+    a digest streamed from its own valid rows one chunk at a time.
+
+    One aggregate bound covers adapter-created prefix storage. Before a
+    prefix-carrying call allocates its validity copy or provenance record, it
+    charges a scratch allowance (:func:`_scratch_nbytes`, from shape and dtype
+    alone) for its mask, source map, provenance, digest and conversion
+    chunks, released exactly once when admission ends, on every exit and
+    after its scratch is dropped. At every charge, retained and pending
+    snapshots plus live scratch allowances stay within
+    ``config.max_adapter_prefix_bytes``, so retained prefixes are bounded by
+    it minus live scratch. A charge that does not fit raises
+    ``LedgerCapacityError`` at once and never waits, so duplicates and
+    replays of conditioned requests are refused while the bound is full. The
+    lock is held only to compare and update bindings and counters, never
+    across copies, hashing, model work or cancellation. Bindings and records
+    share ``config.max_entries`` and are never evicted.
 
     Binding lifetime around the canonical adapter:
 
@@ -1954,12 +2035,17 @@ class U2NativeAdapter:
     fault model, would need invariant 6 revisited.
 
     Inference re-hashes the full model, projector and prefix bytes when it
-    consumes a binding and again before it returns or propagates an ordinary
-    exception (budget, cancellation and error exits included); a failed check
-    becomes a cached error receipt. The projector is copied and frozen at
-    construction and its digest is part of the runtime identity: a new
-    projector needs a new adapter, and old request IDs never replay with new
-    weights.
+    consumes a binding, and everything after that check (prefix transfer,
+    projection, casting and the sampler) runs under completion cleanup that
+    re-hashes them again on every exit: a return, a budget, cancellation or
+    error exit, or a ``BaseException``. A failed completion check replaces an
+    ordinary exception or terminal and becomes a cached error receipt; an
+    interruption propagates unchanged, with a note naming the failed check,
+    and the canonical adapter caches its error receipt.
+
+    The projector is copied and frozen at construction and its digest is part
+    of the runtime identity: a new projector needs a new adapter, and old
+    request IDs never replay with new weights.
     """
 
     def __init__(
@@ -2004,7 +2090,8 @@ class U2NativeAdapter:
         )
         self._lock = threading.Lock()
         self._bindings: dict[str, _Binding] = {}
-        self._reserved_bytes = 0
+        self._reserved_bytes = 0  # retained and pending snapshots
+        self._scratch_bytes = 0  # live admission scratch allowances
         self._reference = U2ReferenceAdapter(
             _NativeRuntime(self.identity, self._run_admitted), max_entries=config.max_entries
         )
@@ -2013,6 +2100,27 @@ class U2NativeAdapter:
     def binding_digest(self) -> str:
         """Return the digest of native, model, feature and projector identity."""
         return self._binding_digest
+
+    def _fits(self, nbytes: int) -> bool:
+        # Called under the lock: snapshots and live scratch share one bound.
+        total = self._reserved_bytes + self._scratch_bytes + nbytes
+        return total <= self._config.max_adapter_prefix_bytes
+
+    def _charge_scratch(self, prefix: ContinuousPrefixV1 | None) -> int:
+        """Charge one call's admission scratch before it allocates anything."""
+        if prefix is None:
+            return 0
+        _, rows, element_size = _prefix_metadata(prefix, self._config)
+        nbytes = _scratch_nbytes(rows, element_size)
+        with self._lock:
+            if not self._fits(nbytes):
+                raise LedgerCapacityError("native prefix storage is full")
+            self._scratch_bytes += nbytes
+        return nbytes
+
+    def _release_scratch(self, nbytes: int) -> None:
+        with self._lock:
+            self._scratch_bytes -= nbytes
 
     def _verify_projector(self, *, full: bool = False) -> None:
         owned = self._projector
@@ -2030,16 +2138,8 @@ class U2NativeAdapter:
             if digest != self._projector_digest:
                 raise ValueError("adapter projector bytes changed")
 
-    def _admit(self, native_request: object) -> tuple[TextRequest, _PrefixPlan | None]:
-        """Check everything that needs no feature copy; nothing is copied or reserved."""
-        if (
-            type(native_request) is not NativeRequestV1
-            or native_request.schema_version != NATIVE_REQUEST_SCHEMA
-        ):
-            raise ValueError("request must be a NativeRequestV1")
-        request, prefix = native_request.request, native_request.prefix
-        if type(request) is not TextRequest:
-            raise ValueError("a native request carries one canonical TextRequest")
+    def _admit(self, request: TextRequest, prefix: ContinuousPrefixV1 | None) -> _PrefixPlan | None:
+        """Check everything that needs no feature copy, inside the charged scratch."""
         plan = None
         if prefix is not None:
             physical, mask, rows, provenance = _precheck_prefix(prefix, self._config)
@@ -2057,15 +2157,16 @@ class U2NativeAdapter:
                 f"requested sequence of {total} positions exceeds the admitted context "
                 f"capacity of {self._forward.capacity}"
             )
-        return request, plan
+        return plan
 
     def _reserve(self, request: TextRequest, plan: _PrefixPlan | None) -> tuple[_Binding, bool]:
         """Create or join the request's binding; True means this caller fills it.
 
         A new conditioned binding is charged its exact snapshot size before
         any feature byte is copied, so pending snapshots count against the
-        aggregate bound. A duplicate waits for a pending binding outside the
-        lock, then joins only if the digest streamed from its own rows matches.
+        aggregate bound together with live scratch. A duplicate waits for a
+        pending binding outside the lock, then joins only if the digest
+        streamed from its own rows, inside its charged scratch, matches.
         """
         candidate: str | None = None
         while True:
@@ -2075,7 +2176,7 @@ class U2NativeAdapter:
                     nbytes = 0 if plan is None else plan.nbytes
                     if len(self._bindings) >= self._config.max_entries:
                         raise LedgerCapacityError("native binding ledger is full")
-                    if self._reserved_bytes + nbytes > self._config.max_adapter_prefix_bytes:
+                    if not self._fits(nbytes):
                         raise LedgerCapacityError("native prefix storage is full")
                     binding = _Binding(request, plan is not None, nbytes)
                     if plan is None:
@@ -2102,28 +2203,54 @@ class U2NativeAdapter:
                 candidate = plan.digest()
 
     def _fill(self, binding: _Binding, plan: _PrefixPlan) -> None:
-        """Copy a reserved prefix outside the lock; a failure releases the charge once."""
-        admitted = None
+        """Copy a reserved prefix outside the lock; a failure releases the charge once.
+
+        On any failure or interruption, including a size mismatch after the
+        copy, the snapshot and every finished helper frame's tensors and views
+        are dropped before the charge and request ID are released, so a kept
+        exception (for example in a failed Future) holds no uncharged copy.
+        """
+        snapshot: AdmittedPrefix | None = None
         try:
             snapshot = _snapshot_prefix(plan.prefix, plan.physical_rows, plan.mask, plan.provenance)
             if snapshot.nbytes != binding.nbytes:
                 raise ValueError("prefix storage changed during admission")
-            admitted = snapshot
-        finally:
+        except BaseException as exc:
+            snapshot = None
+            _clear_frames(exc)
             with self._lock:
-                if admitted is None:
-                    del self._bindings[binding.request.request_id]
-                    self._reserved_bytes -= binding.nbytes
-                else:
-                    binding.prefix = admitted
+                del self._bindings[binding.request.request_id]
+                self._reserved_bytes -= binding.nbytes
                 binding.ready.set()
+            raise
+        with self._lock:
+            binding.prefix = snapshot
+            binding.ready.set()
 
     def generate(self, native_request: NativeRequestV1) -> TextResult:
         """Admit, reserve and delegate one native request; replay identical ones."""
-        request, plan = self._admit(native_request)
-        binding, owner = self._reserve(request, plan)
-        if owner and plan is not None:
-            self._fill(binding, plan)
+        if (
+            type(native_request) is not NativeRequestV1
+            or native_request.schema_version != NATIVE_REQUEST_SCHEMA
+        ):
+            raise ValueError("request must be a NativeRequestV1")
+        request, prefix = native_request.request, native_request.prefix
+        if type(request) is not TextRequest:
+            raise ValueError("a native request carries one canonical TextRequest")
+        scratch = self._charge_scratch(prefix)
+        plan: _PrefixPlan | None = None
+        try:
+            plan = self._admit(request, prefix)
+            binding, owner = self._reserve(request, plan)
+            if owner and plan is not None:
+                self._fill(binding, plan)
+        except BaseException as exc:
+            _clear_frames(exc)
+            raise
+        finally:
+            # Admission scratch (mask, provenance, digest chunks) ends here.
+            plan = None
+            self._release_scratch(scratch)
         outcome = "ambiguous"
         try:
             result = self._reference.generate(request)
@@ -2168,23 +2295,23 @@ class U2NativeAdapter:
         # Acceptance boundary: every model, projector and prefix byte is
         # re-hashed before inference consumes the binding.
         check(full=True)
-        with torch.inference_mode():
-            if prefix is None:
-                projected = torch.zeros(
-                    (0, U2_HIDDEN_SIZE), dtype=forward.dtype, device=forward.device
-                )
-            else:
-                projected = _project(self._projector, prefix.features.to(forward.device))
-                projected = projected.to(forward.dtype)
-        rows = 0 if prefix is None else prefix.rows
-
-        def step(inputs: StepInputs) -> Tensor:
-            check()
-            logits = forward._step(projected, inputs)
-            check()
-            return logits
-
         try:
+            with torch.inference_mode():
+                if prefix is None:
+                    projected = torch.zeros(
+                        (0, U2_HIDDEN_SIZE), dtype=forward.dtype, device=forward.device
+                    )
+                else:
+                    projected = _project(self._projector, prefix.features.to(forward.device))
+                    projected = projected.to(forward.dtype)
+            rows = 0 if prefix is None else prefix.rows
+
+            def step(inputs: StepInputs) -> Tensor:
+                check()
+                logits = forward._step(projected, inputs)
+                check()
+                return logits
+
             terminal = generate_blocks(
                 request,
                 control,
@@ -2195,10 +2322,11 @@ class U2NativeAdapter:
                 dtype=forward.dtype,
                 device=forward.device,
             )
-        except Exception:
-            # Completion boundary for budget, cancellation and error exits: a
-            # changed byte replaces the stop with a runtime error.
-            check(full=True)
+        except BaseException as exc:
+            # Completion boundary for every entered exit after the entry
+            # check: projection or casting failures, budget, cancellation and
+            # error stops, and interruptions.
+            _complete(check, exc)
             raise
         check(full=True)
         return terminal

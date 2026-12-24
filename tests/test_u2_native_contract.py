@@ -31,6 +31,8 @@ import hashlib
 import math
 import random
 import threading
+import traceback
+import weakref
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from types import SimpleNamespace
 
@@ -945,11 +947,13 @@ def test_prefix_byte_ledger_rejects_without_eviction(monkeypatch):
     admitted = admit_prefix(prefix(0, 2), SYNTHETIC)
     nbytes = admitted.nbytes
     assert nbytes == 2 * 768 * 4 + 2 * 8 + len(admitted.provenance_json)
-    config = NativeConfigV1(profile="synthetic", max_adapter_prefix_bytes=nbytes + 64)
+    # Room for the retained snapshot plus one call's admission scratch.
+    scratch = u2_native._scratch_nbytes(2, 4)
+    config = NativeConfigV1(profile="synthetic", max_adapter_prefix_bytes=nbytes + scratch + 64)
     adapter, _, _ = adapter_and_oracle(config=config)
     first = adapter.generate(NativeRequestV1(text_request("a"), prefix(0, 2)))
     # A full ledger rejects before any feature byte is copied; a duplicate of an
-    # admitted request compares a streamed digest and never copies either.
+    # admitted request streams a digest inside its scratch and never copies.
     monkeypatch.setattr(u2_native, "_snapshot_prefix", no_copy)
     with pytest.raises(LedgerCapacityError, match="native prefix storage is full"):
         adapter.generate(NativeRequestV1(text_request("b"), prefix(0, 2, seed=1)))
@@ -1179,7 +1183,7 @@ class Interrupted(BaseException):
 
 def test_pending_snapshots_count_against_the_aggregate_bound(monkeypatch):
     nbytes = admit_prefix(prefix(0, 2), SYNTHETIC).nbytes
-    cap = 2 * nbytes + 64
+    cap = 2 * (nbytes + u2_native._scratch_nbytes(2, 4)) + 64  # two snapshots and scratch
     adapter, _, _ = adapter_and_oracle(
         config=NativeConfigV1(profile="synthetic", max_adapter_prefix_bytes=cap)
     )
@@ -1329,6 +1333,233 @@ def test_a_failed_duplicate_digest_leaves_the_binding_and_its_charge(error, monk
     assert adapter.generate(NativeRequestV1(text_request(), prefix(0, 2))) is first
 
 
+class LiveStorage:
+    """Live and peak bytes of new tensor storage that torch calls inside ``run`` create.
+
+    A storage stays live until every tracked tensor or view of it is collected
+    (weak finalizers), so tensors that a kept exception or Future still reaches
+    keep counting. Torch function modes are per thread: each caller enters its own.
+    """
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._storages = {}
+        self.live = self.peak = 0
+
+    def run(self, function, *args):
+        with _Tracking(self):
+            return function(*args)
+
+    def add(self, tensor, inputs):
+        storage = tensor.untyped_storage()
+        pointer, nbytes = storage.data_ptr(), storage.nbytes()
+        with self._lock:
+            if nbytes == 0 or (pointer in inputs and pointer not in self._storages):
+                return
+            entry = self._storages.setdefault(pointer, [nbytes, 0])
+            if entry[1] == 0:
+                self.live += nbytes
+                self.peak = max(self.peak, self.live)
+            entry[1] += 1
+        weakref.finalize(tensor, self._drop, pointer)
+
+    def _drop(self, pointer):
+        with self._lock:
+            entry = self._storages[pointer]
+            entry[1] -= 1
+            if entry[1] == 0:
+                del self._storages[pointer]
+                self.live -= entry[0]
+
+
+class _Tracking(torch.overrides.TorchFunctionMode):
+    def __init__(self, ledger):
+        super().__init__()
+        self._ledger = ledger
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        result = func(*args, **kwargs)
+        inputs = {tensor.untyped_storage().data_ptr() for tensor in tensors_in((args, kwargs))}
+        for tensor in tensors_in(result):
+            self._ledger.add(tensor, inputs)
+        return result
+
+
+class GatedHashing:
+    """``hashlib`` stand-in: the first feature chunk of each digest calls ``on_chunk``."""
+
+    def __init__(self, on_chunk):
+        self._on_chunk = on_chunk
+
+    def sha256(self):
+        return _GatedDigest(hashlib.sha256(), self._on_chunk)
+
+
+class _GatedDigest:
+    def __init__(self, digest, on_chunk):
+        self._digest, self._on_chunk, self._first = digest, on_chunk, True
+
+    def update(self, data):
+        if self._first and not isinstance(data, bytes):  # a gathered or viewed row chunk
+            self._first = False
+            self._on_chunk()
+        self._digest.update(data)
+
+    def hexdigest(self):
+        return self._digest.hexdigest()
+
+
+def counted_releases(monkeypatch, adapter):
+    released, release = [], adapter._release_scratch
+
+    def counted(nbytes):
+        released.append(nbytes)
+        release(nbytes)
+
+    monkeypatch.setattr(adapter, "_release_scratch", counted)
+    return released
+
+
+DUPLICATE_ENDINGS = {
+    "conflict": (5, RequestConflictError),
+    "error": (4, RuntimeError),
+    "interrupt": (4, Interrupted),
+}
+
+
+@pytest.mark.parametrize("ending", tuple(DUPLICATE_ENDINGS))
+def test_concurrent_duplicate_digests_stay_inside_the_aggregate_bound(ending, monkeypatch):
+    seed, error = DUPLICATE_ENDINGS[ending]
+    nbytes = admit_prefix(prefix(0, 2, seed=4), SYNTHETIC).nbytes
+    scratch = u2_native._scratch_nbytes(2, 4)
+    cap = nbytes + 2 * scratch + 64  # one retained snapshot and two live allowances
+    config = NativeConfigV1(profile="synthetic", max_adapter_prefix_bytes=cap)
+    adapter, _, _ = adapter_and_oracle(config=config)
+    first = adapter.generate(NativeRequestV1(text_request(), prefix(0, 2, seed=4)))
+    binding, steps = adapter._bindings["native-1"], Steps(monkeypatch, adapter)
+    released, live = counted_releases(monkeypatch, adapter), LiveStorage()
+    barrier, stopping = threading.Barrier(3, timeout=WAIT), threading.local()
+
+    def parked():
+        barrier.wait()
+        barrier.wait()
+        if stopping.error is not None:  # the second caller stops mid-digest
+            raise stopping.error(f"synthetic {ending} while digesting")
+
+    def call(request, stop=None):
+        stopping.error = stop
+        return adapter.generate(request)
+
+    same, second = (NativeRequestV1(text_request(), prefix(0, 2, seed=s)) for s in (4, seed))
+    stop = None if ending == "conflict" else error
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=2) as pool:
+        patch.setattr(u2_native, "hashlib", GatedHashing(parked))
+        futures = [pool.submit(live.run, call, same), pool.submit(live.run, call, second, stop)]
+        try:
+            barrier.wait()  # both duplicates hold a gathered chunk, outside the lock
+            assert adapter._scratch_bytes == 2 * scratch and adapter._reserved_bytes == nbytes
+            assert 2 * 2 * 768 * 4 <= live.live <= adapter._scratch_bytes
+            assert adapter._reserved_bytes + adapter._scratch_bytes <= cap
+            peak = live.peak
+            # A third caller is refused at once, before it allocates or waits.
+            with pytest.raises(LedgerCapacityError, match="native prefix storage is full"):
+                live.run(call, same)
+            assert live.peak == peak and adapter._scratch_bytes == 2 * scratch
+        finally:
+            barrier.wait()
+        assert futures[0].result(timeout=WAIT) is first
+        assert type(futures[1].exception(timeout=WAIT)) is error
+        # The failed Future still holds its exception; no digest chunk outlives it,
+        # and retained storage plus peak live scratch stayed inside the lowered cap.
+        assert live.live == 0 and 0 < live.peak <= 2 * scratch and nbytes + live.peak <= cap
+    assert released == [scratch, scratch] and adapter._scratch_bytes == 0
+    assert adapter._reserved_bytes == nbytes and steps.calls == 0
+    assert adapter._bindings == {"native-1": binding} and binding.in_flight == 0
+    assert adapter.generate(same) is first
+
+
+@pytest.mark.parametrize("error", (RuntimeError, Interrupted), ids=("error", "interrupt"))
+def test_an_interrupted_duplicate_digest_frees_its_chunks_and_scratch_once(error, monkeypatch):
+    adapter, _, _ = adapter_and_oracle()
+    first = adapter.generate(NativeRequestV1(text_request(), prefix(0, 2)))
+    binding, reserved = adapter._bindings["native-1"], adapter._reserved_bytes
+    steps, live = Steps(monkeypatch, adapter), LiveStorage()
+    released = counted_releases(monkeypatch, adapter)
+
+    def stop():
+        raise error("synthetic digest interruption")
+
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        patch.setattr(u2_native, "hashlib", GatedHashing(stop))
+        request = NativeRequestV1(text_request(), prefix(0, 2))
+        caught = pool.submit(live.run, adapter.generate, request).exception(timeout=WAIT)
+    # The gathered chunk existed when the digest stopped; the kept exception holds none.
+    assert type(caught) is error and caught.__traceback__ is not None
+    assert live.peak >= 2 * 768 * 4 and live.live == 0
+    assert released == [u2_native._scratch_nbytes(2, 4)] and adapter._scratch_bytes == 0
+    assert adapter._bindings == {"native-1": binding} and binding.in_flight == 0
+    assert adapter._reserved_bytes == reserved and steps.calls == 0
+    assert adapter.generate(NativeRequestV1(text_request(), prefix(0, 2))) is first
+
+
+SNAPSHOT_FAILURES = {
+    "nonfinite": (ValueError, "valid prefix features must be finite"),
+    "digest-error": (RuntimeError, "synthetic snapshot interruption"),
+    "digest-interrupt": (Interrupted, "synthetic snapshot interruption"),
+    "size-mismatch": (ValueError, "prefix storage changed during admission"),
+}
+
+
+@pytest.mark.parametrize("failure", tuple(SNAPSHOT_FAILURES))
+def test_failed_snapshots_free_their_tensors_before_their_charge(failure, monkeypatch):
+    error, message = SNAPSHOT_FAILURES[failure]
+    adapter, _, _ = adapter_and_oracle()
+    kept = adapter.generate(NativeRequestV1(text_request("kept"), prefix(1, 2)))
+    held, reserved = adapter._bindings["kept"], adapter._reserved_bytes
+    steps, live, freed = Steps(monkeypatch, adapter), LiveStorage(), []
+
+    class Bindings(dict):
+        def __delitem__(self, key):
+            freed.append((key, live.live))  # tracked bytes still live as the ID is freed
+            super().__delitem__(key)
+
+    def stop():
+        raise error(message)
+
+    snapshot = u2_native._snapshot_prefix
+
+    def resized(*args):
+        real = snapshot(*args)
+        return dataclasses.replace(real, provenance_json=real.provenance_json + " ")
+
+    adapter._bindings = Bindings(adapter._bindings)
+    features = nan_row(1) if failure == "nonfinite" else prefix(0, 3).features
+    futures = []
+    with monkeypatch.context() as patch, ThreadPoolExecutor(max_workers=1) as pool:
+        if failure.startswith("digest"):
+            patch.setattr(u2_native, "hashlib", GatedHashing(stop))
+        elif failure == "size-mismatch":
+            patch.setattr(u2_native, "_snapshot_prefix", resized)
+        for _ in range(3):  # every failed Future, with its exception, stays alive
+            request = NativeRequestV1(text_request(), changed_prefix(features=features))
+            futures.append(pool.submit(live.run, adapter.generate, request))
+            assert type(futures[-1].exception(timeout=WAIT)) is error
+            assert live.live == 0 and adapter._scratch_bytes == 0
+            assert adapter._reserved_bytes == reserved and set(adapter._bindings) == {"kept"}
+    for future in futures:  # diagnostics survive the cleared frames
+        caught = future.exception()
+        assert str(caught) == message and caught.__traceback__ is not None
+        assert "_fill" in {frame.name for frame in traceback.extract_tb(caught.__traceback__)}
+    # Each failed copy was real (3 rows of 768 FP32 values). When its ID and charge
+    # were freed, only the 3-byte validity copy (admission scratch) was still live.
+    assert live.peak >= 3 * 768 * 4 and freed == [("native-1", 3)] * 3
+    assert steps.calls == 0 and adapter.native_provenance("native-1") is None
+    retried = adapter.generate(NativeRequestV1(text_request(), prefix(0, 3)))
+    assert retried.error_code is None and adapter._bindings["kept"] is held
+    assert adapter.generate(NativeRequestV1(text_request("kept"), prefix(1, 2))) is kept
+
+
 @pytest.mark.parametrize("rows", (273, 0), ids=("prefix", "text-only"))
 def test_the_conservative_length_is_checked_before_any_copy_charge_or_record(rows, monkeypatch):
     adapter, _, _ = adapter_and_oracle()
@@ -1474,6 +1705,117 @@ def test_every_exit_rehashes_frozen_bytes_before_its_receipt(stop, target, monke
     else:
         assert result.finish_reason == "error" and not result.usage.complete
         assert result.error_code == (code or "runtime_error")
+
+
+def full_checks(monkeypatch, adapter):
+    """Record every full model, projector and prefix re-hash as (name, passed)."""
+    records = []
+
+    def spy(name, check):
+        def checked(*args, full=False):
+            if full:
+                try:
+                    check(*args, full=True)
+                except Exception:
+                    records.append((name, False))
+                    raise
+                records.append((name, True))
+            else:
+                check(*args)
+
+        return checked
+
+    forward = adapter._forward
+    monkeypatch.setattr(forward, "verify_frozen", spy("model", forward.verify_frozen))
+    monkeypatch.setattr(adapter, "_verify_projector", spy("projector", adapter._verify_projector))
+    verify = spy("prefix", u2_native.AdmittedPrefix.verify)
+    monkeypatch.setattr(u2_native.AdmittedPrefix, "verify", verify)
+    return records
+
+
+def expected_full_checks(target):
+    """The entry check, then the completion check up to its first failing re-hash."""
+    entry = [(name, True) for name in FROZEN]
+    if target is None:
+        return entry * 2
+    return entry + entry[: FROZEN.index(target)] + [(target, False)]
+
+
+@pytest.mark.parametrize("target", (None, *FROZEN), ids=("unchanged", *FROZEN))
+@pytest.mark.parametrize("error", (RuntimeError, Interrupted), ids=("error", "interrupt"))
+@pytest.mark.parametrize("stage", ("projection", "conversion"))
+def test_projection_failures_end_with_the_completion_check(stage, error, target, monkeypatch):
+    adapter, _, _ = adapter_and_oracle()
+    steps, records = Steps(monkeypatch, adapter), full_checks(monkeypatch, adapter)
+    raised, project = error(f"synthetic {stage} failure"), u2_native._project
+
+    class Unconvertible:
+        def to(self, *_args, **_kwargs):
+            raise raised
+
+    def failing(*args):
+        if target is not None:
+            alias(adapter, target)[0, 0] += 1.0  # after the entry check
+        if stage == "projection":
+            raise raised
+        project(*args)  # the real projection runs; casting its output fails
+        return Unconvertible()
+
+    monkeypatch.setattr(u2_native, "_project", failing)
+    request = NativeRequestV1(text_request(), prefix(0, 2))
+    if error is Interrupted:
+        with pytest.raises(Interrupted) as caught:
+            adapter.generate(request)
+        # Unchanged object; a failed completion check only adds a note.
+        assert caught.value is raised
+        notes = [note.split(":")[0] for note in getattr(raised, "__notes__", ())]
+        assert notes == ([] if target is None else ["native completion check failed"])
+        result = adapter.generate(request)  # the canonical receipt was cached
+        assert result.error_code == "runtime_interrupted"
+    else:
+        result = adapter.generate(request)
+        assert result.error_code == "runtime_error"
+    assert records == expected_full_checks(target)
+    assert result.finish_reason == "error" and result.output_ids == ()
+    assert steps.calls == result.usage.observed_model_calls == 0
+    assert "native-1" in adapter._bindings and adapter.native_provenance("native-1")["accepted"]
+    assert adapter.generate(request) is result and steps.calls == 0
+
+
+class Interrupting(Steps):
+    """A native step that edits one frozen tensor, then is interrupted."""
+
+    def __init__(self, monkeypatch, adapter, target, raised):
+        super().__init__(monkeypatch, adapter)
+        self._adapter, self._target, self._raised = adapter, target, raised
+
+    def __call__(self, projected, inputs):
+        self.calls += 1
+        if self._target is not None:
+            alias(self._adapter, self._target)[0, 0] += 1.0
+        raise self._raised
+
+
+@pytest.mark.parametrize("target", (None, *FROZEN), ids=("unchanged", *FROZEN))
+def test_an_interrupted_model_step_ends_with_the_completion_check(target, monkeypatch):
+    adapter, _, _ = adapter_and_oracle()
+    raised = Interrupted("synthetic interruption inside a model step")
+    steps = Interrupting(monkeypatch, adapter, target, raised)
+    records = full_checks(monkeypatch, adapter)
+    request = NativeRequestV1(text_request(), prefix(0, 2))
+    with pytest.raises(Interrupted) as caught:
+        adapter.generate(request)
+    assert caught.value is raised and steps.calls == 1
+    notes = [note.split(":")[0] for note in getattr(raised, "__notes__", ())]
+    assert notes == ([] if target is None else ["native completion check failed"])
+    assert records == expected_full_checks(target)
+    # The sticky first error, the usage lower bound and the binding all survive.
+    result = adapter.generate(request)
+    assert (result.finish_reason, result.error_code) == ("error", "model_call_failed")
+    assert result.usage.observed_model_calls == 1 == steps.calls and not result.usage.complete
+    assert adapter.generate(request) is result and steps.calls == 1
+    assert "native-1" in adapter._bindings and adapter.native_provenance("native-1")["accepted"]
+    assert records == expected_full_checks(target)
 
 
 # Prefix rows, layout, the 768 boundary and malformed inputs.

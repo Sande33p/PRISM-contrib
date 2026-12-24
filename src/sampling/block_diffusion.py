@@ -116,7 +116,7 @@ def generate_blocks(
 ) -> str:
     """Run every scheduled forward through ``control``; commit only whole blocks.
 
-    Admission reserves prefix + prompt + BOA + all requested positions against
+    It checks prefix + prompt + BOA + all requested positions against
     ``capacity`` before any call. Each call's processed positions include the
     prefix rows. Invalid logits fail after their call has been counted.
     """
