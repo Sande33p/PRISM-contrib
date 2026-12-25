@@ -1,7 +1,11 @@
 # U2 engineering test v1: projector-only training on one Aurora XPU tile
 
 **Status:** the first job, 9258197, was refused at admission before any training (see
-**U2** below); the cause is fixed and the test has not run yet. **Claim:** none. This is engineering evidence only.
+**U2** below); the cause is fixed. The second job, 9258684, trained part-a and the
+resumed part-b (16 steps), but its reference run reached the deadline before its first
+step: each training process spent 20–25 minutes starting. The test is therefore now two
+jobs (see **What runs**) and has not run in that layout yet. **Claim:** none. This is
+engineering evidence only.
 
 ## Purpose
 
@@ -19,15 +23,23 @@ value from it supports a scientific claim, and it does not change the hold.
 
 ## What runs
 
-`tools/u2_engtest/pbs/engtest_debug.pbs` runs four steps on one debug node, each as
-one rank on tile 0 (`ZE_FLAT_DEVICE_HIERARCHY=FLAT`, `ZE_AFFINITY_MASK=0`):
+`tools/u2_engtest/pbs/engtest_debug.pbs` runs the test as two debug jobs, chosen by
+`ENGTEST_PART` (two-job layout). Each step is one rank on tile 0
+(`ZE_FLAT_DEVICE_HIERARCHY=FLAT`, `ZE_AFFINITY_MASK=0`):
 
-| Step | Environment | Tool | What it does |
-|---|---|---|---|
-| `extract` | AION (polymathic-aion 0.0.2) | `extract_aion_spectrum_features.py` | Frozen AION-1 Base spectrum features `[416, 273, 768]` FP32, the captions, and a manifest |
-| `part-a` | U2 parity | `train_projector.py` | Fresh run, forced stop after step 8 |
-| `part-b` | U2 parity | `train_projector.py --resume --reference-dir` | Resumes to step 16, then trains an uninterrupted 0→16 reference in the same process |
-| `check` | U2 parity | `verify_continuity.py` | Compares part-a plus part-b with the reference |
+| Job | Step | Environment | Tool | What it does |
+|---|---|---|---|---|
+| 1 | `extract` | AION (polymathic-aion 0.0.2) | `extract_aion_spectrum_features.py` | Frozen AION-1 Base spectrum features `[416, 273, 768]` FP32, the captions, and a manifest |
+| 1 | `part-a` | U2 parity | `train_projector.py --force-stop-after-step 8 --reference-dir` | Fresh run, forced stop after step 8, then an uninterrupted 0→16 reference in the same process |
+| 2 | `part-b` | U2 parity | `train_projector.py --resume` | Copies job 1's run directory and resumes the copy to step 16 in a new process |
+| 2 | `check` | U2 parity | `verify_continuity.py` | Compares part-a plus part-b with the reference |
+
+Job 2 names job 1 by `ENGTEST_RESUME_JOB` and refuses (status 2) before anything runs
+unless job 1 was a part-1 job that ended with status 0, at the same commit and with a
+byte-identical env file, and left a checkpoint, a reference record and a feature
+manifest. Job 2 only reads job 1's directory: the resume runs on a copy that is
+compared with the original before training. The resumed process therefore runs in a
+different PBS job, perhaps on another node.
 
 Each training process verifies the source and asset manifests and strict-loads U2
 once, in BF16 on `xpu:0`, through the existing loader, exactly as the parity runner
@@ -144,17 +156,27 @@ context, step or cursor, then restores the projector, the optimizer and every RN
 state. Run directories, step logs and run records are exclusive, so a label cannot be
 reused.
 
-Each process stops cleanly when the next step would cross the deadline (job start plus
-58 minutes, less a 300 s margin). The margin is for the final checkpoint and the full
-frozen-weight rehash. A deadline stop exits with 3 and leaves a resumable checkpoint.
-Exit codes are 0 for done, 2 for refused and 1 for failed.
+Each process stops cleanly when the next step would cross the deadline (its job's start
+plus 58 minutes, less a 300 s margin). The margin is for the final checkpoint and the
+full frozen-weight rehash. A deadline stop exits with 3 and leaves a resumable
+checkpoint. Exit codes are 0 for done, 2 for refused and 1 for failed. The reference
+starts only after the main run finished as requested (completed, or the requested
+forced stop).
+
+Each training process prints the wall seconds of every start-up and training phase to
+stderr as an `engtest-phase` line when the phase ends, and in `phase_s` on its status
+line. The phases are the imports, admission checks, features, the model load and its
+parts (source manifest, device, asset manifest, preflight, checkpoint,
+`U2NativeForward`, codec), and each training run. They change nothing that runs.
 
 ## Continuity check
 
 The check compares part-a plus part-b with the uninterrupted reference. It writes
-schema `prism_u2_engtest_continuity_v2`. The protocol (16 steps of 4 micro-steps,
+schema `prism_u2_engtest_continuity_v3`. The protocol (16 steps of 4 micro-steps,
 forced stop after step 8) is pinned on its command line and never read from the
-evidence.
+evidence. The report also gives each run's PBS job number (never the server name)
+under `jobs`, and `layout`: `two-job` when part-b ran in another job than part-a,
+`one-job` when it did not.
 
 The check trusts nothing it reads:
 
@@ -170,7 +192,11 @@ These must match exactly:
   record;
 - every identity digest, the codec identity, the binding and every run identity.
   Each must be present in all three runs, and a field missing from all three
-  fails;
+  fails. Part-a and the reference share one process, so all their run identities
+  must match. Part-b may differ from part-a only in the two runtime fields that
+  name one job or one physical device: the PBS job id, and the `uuid=` inside the
+  device properties. Its device model, driver, package versions, Python, platform
+  and every other identity must match;
 - step coverage: 1..8 in part-a, 9..16 in part-b and 1..16 in the reference;
 - a complete record of exactly 4 micro-steps per step, numbered in order, each
   with a finite loss;
@@ -201,51 +227,64 @@ The first version of this check (schema `prism_u2_engtest_continuity_v1`) let
 non-finite values, incomplete step records and fields missing from every run pass,
 and it did not compare the codec identity or the run identities. A job that ran it, such as
 the first engineering-test job, is recomputed with the current check on its retained
-outputs. The in-job v1 verdict is not reported.
+outputs. The in-job v1 verdict is not reported. Schema v2 required all three runs to
+share every run identity, including the PBS job id, which the two-job layout cannot
+meet; v3 is v2 with the part-b exception above and the `jobs` and `layout` fields.
 
 ## Deviations from the requested design, and why
 
 1. **The extractor is standalone.** It mirrors the 935d2ba spectrum path, because that code is not on the PR4 branch and this change adds files only.
 2. **AION is checked by file bytes, not by the snapshot name.** The board recorded the Aurora copy's revision as unverified. The snapshot directory name is an explicit `--aion-revision` argument, and symlinks may not leave the repository directory.
 3. **Each micro-step holds one sample.** 273 feature rows plus the prompt and caption must fit the 768-position native limit. Captions that do not fit are excluded and recorded, never cut.
-4. **The reference run shares part-b's process.** This avoids a third U2 load of several minutes. The resume itself still happens in a new process.
+4. **The reference run shares part-a's process.** This avoids a third U2 load of 20–25 minutes. The resume itself still happens in a new process, in the second job. Training draws no global RNG state (above), so the reference computes the same numbers after part-a as it would in a fresh process.
 5. **On XPU, losses and weights are checked within tolerances.** On CPU the tests prove exact resume.
 6. **Global RNG states are saved and restored although training draws none of them.** A resumed process therefore leaves the RNG exactly where an uninterrupted one would.
 
 ## Job plan, outputs and storage
 
-**Resources.** One debug node for at most 1:00:00 walltime, on `ModCon`, with
-`filesystems=flare`. Add `home` if any input lives in home. Expected use is 0.5 to
-0.75 node-hours, with a hard cap of 1.0.
+**Resources.** Two debug jobs, each one node for at most 1:00:00 walltime, on
+`ModCon`, with `filesystems=flare`. Add `home` if any input lives in home. Job 2 is
+submitted after job 1 ends with status 0. Expected use is about 0.55 node-hours per
+job, with a hard cap of 1.0 each (2.0 for the test).
 
-**Time estimates.** These are unmeasured:
+**Time estimates**, from job 9258684:
 
-- extraction: 3–5 min;
-- each U2 load with manifest checks: 3–6 min, twice;
-- 32 optimizer steps: 8 + 8 + 16 reference, 128 micro-steps at 2–6 s each;
-- three full frozen rehashes: 1–2 min each.
+- extraction: 25 s;
+- start-up of each training process before its first step: 20 min (part-a) and
+  25 min (part-b);
+- one optimizer step of 4 micro-steps: median 15.5 s;
+- each training run's fixed cost beyond its steps (data plan, final checkpoint, full
+  frozen rehash): about 50 s.
 
-The deadline guard bounds the total.
+Job 1 is therefore about 33 minutes: extraction, one start-up, 8 part-a steps and 16
+reference steps. Job 2 is about the same: one start-up, 8 part-b steps and the check,
+whose start-up has not been measured (job 9258684 stopped before it). The deadline
+guard bounds each job's training; the check is bounded only by the walltime, and a
+check cut short can be rerun on the retained outputs.
 
-**Exit status.** The job stops at the first failing step and exits with its
-status: 2 refused (an input, manifest or runtime check failed closed), 1 failed, 3 deadline stop (a resumable
-checkpoint remains), 4 module or directory setup failed. `steps.tsv` records each
-step's status and times.
+**Exit status.** A job stops at its first failing step and exits with its
+status: 2 refused (an input, manifest or runtime check failed closed, or job 2 found
+job 1 unusable), 1 failed, 3 deadline stop (a resumable checkpoint remains), 4 module
+or directory setup failed. `steps.tsv` records each step's status and times.
 
-**Outputs.** Everything goes in one new directory, `<output-root>/u2-engtest-<jobid>/`, on flare:
+**Outputs.** Each job writes one new directory, `<output-root>/u2-engtest-<jobid>/`, on
+flare. Job 2 reads job 1's directory and never writes to it:
 
-| Output | Size |
-|---|---|
-| `features/`: `features.npy` (416 × 273 × 768 FP32), codec tokens, `samples.jsonl`, `manifest.json` | about 350 MB |
-| `run/`, `reference/`: data plan, step logs (loss, gradient norm, step time and peak memory per step), run records, U2 provenance | a few MB |
-| Three checkpoints | about 19 MB each |
-| `continuity.json`, `steps.tsv`, and a copy of the env file, repository HEAD and module lists under `inputs/` and `logs/` | small |
+| Job | Output | Size |
+|---|---|---|
+| 1 | `features/`: `features.npy` (416 × 273 × 768 FP32), codec tokens, `samples.jsonl`, `manifest.json` | about 350 MB |
+| 1 | `run/` (part-a) and `reference/`: data plan, step logs (loss, gradient norm, step time and peak memory per step), run records, U2 provenance, one checkpoint each | about 40 MB |
+| 2 | `run/`: a copy of job 1's `run/`, then part-b's step log, record and checkpoint | about 40 MB |
+| 2 | `continuity.json` | small |
+| both | `steps.tsv`, and a copy of the env file, the part, repository HEAD and module lists under `inputs/` and `logs/` | small |
 
 Total: about 0.45 GB. Nothing is published.
 
 ## Site facts needed before submission
 
-Put these in an env file on flare and pass it with `qsub -v ENGTEST_ENV=<env file>`.
+Put these in an env file on flare and pass it with
+`qsub -v ENGTEST_ENV=<env file>,ENGTEST_PART=1`, then
+`qsub -v ENGTEST_ENV=<env file>,ENGTEST_PART=2,ENGTEST_RESUME_JOB=<job 1 number>`.
 It must hold paths only, never tokens or secrets.
 
 | Variable | Meaning |

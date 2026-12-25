@@ -62,7 +62,7 @@ PLAN_SCHEMA = "prism_u2_engtest_data_plan_v1"
 STATE_SCHEMA = "prism_u2_engtest_state_v1"
 STEP_SCHEMA = "prism_u2_engtest_step_v1"
 RUN_SCHEMA = "prism_u2_engtest_run_v1"
-CONTINUITY_SCHEMA = "prism_u2_engtest_continuity_v2"
+CONTINUITY_SCHEMA = "prism_u2_engtest_continuity_v3"
 ORDER_VERSION = "prism-u2-engtest-order-v1"
 COMPILE_SEED_VERSION = "prism-u2-engtest-compile-v1"
 CAPTION_ENCODING = "hf-input-ids-add-special-tokens-false-v1"
@@ -1112,6 +1112,13 @@ MICRO_FIELDS = (
 FROZEN_CHECKS = ("full_rehash_passed", "flags_checked_each_step")
 CONTINUITY_CHECKS = ("records", "step_logs", "checkpoints", "projector")
 _MAX_LISTED = 20
+# Runtime identity that names one PBS job or one physical device. In the two-job layout
+# (docs/experiments/u2_engtest_v1.md) the resumed part runs in a later job, perhaps on
+# another node, so only it may differ from the first part in these; the first part and
+# the reference share one process and must agree on every identity.
+PER_JOB_RUNTIME_FIELDS = ("pbs_jobid",)
+_DEVICE_UUID = re.compile(r"uuid=[^,)]*")
+_JOB_NUMBER = re.compile(r"[0-9]{1,20}")
 
 
 class _Invalid(Exception):
@@ -1219,6 +1226,34 @@ def _identity_problems(identities: object) -> list[str]:
         if not valid:
             problems.append(f"identity {key} is empty or malformed")
     return problems
+
+
+def _cross_job_identities(identities: Mapping[str, Any]) -> dict[str, Any]:
+    """Return ``identities`` without the runtime fields that name one job or one device.
+
+    Drops ``PER_JOB_RUNTIME_FIELDS`` and masks the ``uuid=`` of ``device_identity``;
+    the device model, driver, packages, platform and every other identity stay.
+    """
+    result = dict(identities)
+    runtime = result.get("runtime")
+    if isinstance(runtime, dict):
+        kept = {key: value for key, value in runtime.items() if key not in PER_JOB_RUNTIME_FIELDS}
+        if isinstance(kept.get("device_identity"), str):
+            kept["device_identity"] = _DEVICE_UUID.sub("uuid=*", kept["device_identity"])
+        result["runtime"] = kept
+    return result
+
+
+def _job_number(record: Mapping[str, Any] | None) -> str | None:
+    """Return the numeric part of a record's PBS job id; the server name is never reported."""
+    if record is None:
+        return None
+    runtime = record["identities"].get("runtime")
+    job = runtime.get("pbs_jobid") if isinstance(runtime, dict) else None
+    if not isinstance(job, str):
+        return None
+    number = job.split(".", 1)[0]
+    return number if _JOB_NUMBER.fullmatch(number) else None
 
 
 def _run_record_problems(record: object, label: str) -> list[str]:
@@ -1471,9 +1506,21 @@ def verify_continuity(
         records[label] = None if problems else record
     first, second, reference = (records[label] for label in labels)
     if first is not None and second is not None and reference is not None:
-        for key in (*CONTEXT_FIELDS, "identities"):
+        for key in CONTEXT_FIELDS:
             if not first[key] == second[key] == reference[key]:
                 failures.append(f"the parts and the reference differ in {key}")
+        # The first part and the reference share one process (two-job layout) or one job
+        # (one-job layout): every identity must agree. The resumed part may run in a later
+        # job on another node, so it may differ only in its PBS job id and device uuid.
+        if first["identities"] != reference["identities"]:
+            failures.append(f"{first_label} and {reference_label} differ in identities")
+        if _cross_job_identities(second["identities"]) != _cross_job_identities(
+            first["identities"]
+        ):
+            failures.append(
+                f"{resume_label} differs from {first_label} in identities other than its "
+                "PBS job id and device uuid"
+            )
         config = reference["train_config"]
         if (config["steps"], config["grad_accum"]) != (steps, accum):
             failures.append(
@@ -1636,6 +1683,11 @@ def verify_continuity(
     if not passed and not failures:  # defensive: a skipped check is never a silent pass
         failures.append("a required check did not run")
     valid = {label: record for label, record in records.items() if record is not None}
+    jobs = {label: _job_number(record) for label, record in records.items()}
+    if first is None or second is None or None in (jobs[first_label], jobs[resume_label]):
+        layout = None
+    else:
+        layout = "one-job" if jobs[first_label] == jobs[resume_label] else "two-job"
     return {
         "schema": CONTINUITY_SCHEMA,
         "scientific_claim": "none",
@@ -1643,6 +1695,8 @@ def verify_continuity(
         "failures": failures,
         "checks": checks,
         "protocol": {"steps": steps, "stop_step": stop, "grad_accum": accum},
+        "jobs": jobs,
+        "layout": layout,
         "steps": steps,
         "forced_stop_step": first["end_step"] if first is not None else None,
         "schedule_equal": schedule_equal,

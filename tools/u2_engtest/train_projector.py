@@ -4,17 +4,21 @@
 Run in the U2 parity environment; nothing is installed or downloaded. The
 process checks its paths, its two source manifests and the feature set first,
 then verifies the source and asset manifests, strict-loads U2 once through the
-existing loader (the
-pinned imports allow one load per process), builds ``U2NativeForward`` and
-calls ``src.training.u2_projector_engtest.train``. ``--resume`` continues a run
-from its latest checkpoint. ``--reference-dir`` then trains an uninterrupted
-reference run in the same process, so continuity is checked without a third
-model load. The targets are stand-in captions: this is an engineering test
-with no scientific claim.
+existing loader (the pinned imports allow one load per process), builds
+``U2NativeForward`` and calls ``src.training.u2_projector_engtest.train``.
+``--resume`` continues a run from its latest checkpoint. ``--reference-dir``
+then trains an uninterrupted reference run in the same process once the main
+run has finished as requested (completed, or the requested forced stop), so
+continuity is checked without a third model load. In the two-job layout of
+docs/experiments/u2_engtest_v1.md the first job runs the forced-stop part and
+the reference in one process and a second job resumes the part. The targets
+are stand-in captions: this is an engineering test with no scientific claim.
 
-Prints one JSON status line. Exit codes: 0 finished as requested (completed, or
-the requested forced stop), 3 stopped at the deadline (resumable), 2 refused,
-1 failed.
+Prints one JSON status line, with the wall seconds of each start-up and
+training phase in ``phase_s``; each phase is also printed to stderr as an
+``engtest-phase`` line when it ends. Exit codes: 0 finished as requested
+(completed, or the requested forced stop), 3 stopped at the deadline
+(resumable), 2 refused, 1 failed.
 """
 
 from __future__ import annotations
@@ -28,10 +32,14 @@ import sys
 import time
 import traceback
 from collections.abc import Callable, Mapping, Sequence
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib import metadata
 from pathlib import Path
 from typing import Any
+
+# The heavy imports below (torch, and the accelerator extension through the backends)
+# are the first start-up phase that ``phase_s`` reports.
+_IMPORTS_T0 = time.monotonic()
 
 if __package__ in (None, ""):
     sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
@@ -52,6 +60,8 @@ from src.data.diffusion_batch import TextTokenContract
 from src.objectives.masked_categorical import GLOBAL_POLICY, REFERENCE_POLICY
 from src.training import u2_projector_engtest as engtest
 
+_IMPORTS_S = round(time.monotonic() - _IMPORTS_T0, 3)
+
 REFERENCE_LABEL = "reference"
 _LABEL = re.compile(r"[a-z0-9][a-z0-9-]{0,31}")
 _HEX = re.compile(r"[0-9a-f]{64}")
@@ -68,6 +78,30 @@ class Runtime:
     codec: engtest.CaptionCodec
     identities: Mapping[str, Any]
     provenance: Mapping[str, Any]
+    startup_s: Mapping[str, float] = field(default_factory=dict)
+
+
+class _Phases:
+    """Wall seconds of consecutive phases; each is printed to stderr when it ends.
+
+    The processes of job 9258684 spent 20-25 minutes before their first training
+    step. These timings say where; they change nothing that runs.
+    """
+
+    def __init__(self, prefix: str = "") -> None:
+        self._prefix = prefix
+        self._last = time.monotonic()
+        self.seconds: dict[str, float] = {}
+
+    def record(self, name: str, seconds: float) -> None:
+        key = self._prefix + name
+        self.seconds[key] = round(seconds, 3)
+        print(f"engtest-phase {key} {seconds:.1f}s", file=sys.stderr, flush=True)
+
+    def mark(self, name: str) -> None:
+        now = time.monotonic()
+        self.record(name, now - self._last)
+        self._last = now
 
 
 def _hex(value: str) -> str:
@@ -149,8 +183,8 @@ def build_controls(
     control = engtest.RunControl(stop_after_step=args.force_stop_after_step, **common)
     if args.reference_dir is None:
         return config, control, None
-    if args.force_stop_after_step is not None:
-        raise engtest.EngtestRefused("--reference-dir needs a main run that is not force-stopped")
+    # The reference is never force-stopped: it is the uninterrupted run. It may follow
+    # a forced-stop main run (two-job layout) or a resumed one (one-job layout).
     return config, control, engtest.RunControl(**common)
 
 
@@ -280,6 +314,7 @@ def runtime_record(device: torch.device, device_identity: str) -> dict[str, Any]
 
 def load_u2_runtime(args: argparse.Namespace) -> Runtime:
     """Verify manifests and strict-load U2 exactly as the parity runner does."""
+    phases = _Phases("load.")
     device = torch.device(args.device)
     # The trust manifest, not the preflight list; preflight_u2 below reads the list.
     source = verify_manifest(
@@ -288,6 +323,7 @@ def load_u2_runtime(args: argparse.Namespace) -> Runtime:
         expected_sha256=args.imported_source_manifest_sha256,
         kind="source",
     )
+    phases.mark("source_manifest")
     require_import_runtime(device)
     if device.type == "cpu":
         device_identity = "cpu"
@@ -296,6 +332,7 @@ def load_u2_runtime(args: argparse.Namespace) -> Runtime:
         if not backend.is_available() or device.index >= backend.device_count():
             raise UnsupportedRuntimeError("selected indexed device unavailable; no fallback")
         device_identity = str(backend.get_device_properties(device))
+    phases.mark("device")
     files = verify_manifest(
         args.checkpoint_root,
         args.asset_manifest,
@@ -304,6 +341,7 @@ def load_u2_runtime(args: argparse.Namespace) -> Runtime:
         variant_prefix="nvidia/",
     )
     artifacts = {k: files.read(k) for k in TOKENIZER_ARTIFACT_NAMES if k in files.files}
+    phases.mark("asset_manifest")
     report = preflight_u2(
         args.source_root,
         args.checkpoint_root,
@@ -315,11 +353,14 @@ def load_u2_runtime(args: argparse.Namespace) -> Runtime:
         ),
         source_manifest=args.source_manifest,
     )
+    phases.mark("preflight")
     bound, _generator = load_checkpoint(
         files, source, device=device, dtype=torch.bfloat16, preflight=report
     )
+    phases.mark("checkpoint")
     native_config = NativeConfigV1()
     forward = U2NativeForward(bound, native_config)
+    phases.mark("native_forward")
     contract = TextTokenContract(tokenizer_digest=forward.identity.tokenizer_digest)
     tokenizer = bound.tokenizer
     codec = engtest.u2_caption_codec(
@@ -327,6 +368,7 @@ def load_u2_runtime(args: argparse.Namespace) -> Runtime:
         prompt_vocab_size=forward.tokens.prompt_vocab_size,
         special_ids=(*contract.tokenizer_special_ids, *tokenizer.special_token_ids.values()),
     )
+    phases.mark("codec")
     provenance = _jsonable(bound.provenance)
     identities = {
         "u2_provenance_sha256": engtest.sha256_hex(engtest.canonical(provenance).encode()),
@@ -347,7 +389,9 @@ def load_u2_runtime(args: argparse.Namespace) -> Runtime:
         "special_token_ids": dict(tokenizer.special_token_ids),
         "runtime": runtime_record(device, device_identity),
     }
-    return Runtime(forward, native_config, contract, codec, identities, provenance)
+    return Runtime(
+        forward, native_config, contract, codec, identities, provenance, dict(phases.seconds)
+    )
 
 
 def _brief(record: Mapping[str, Any]) -> dict[str, Any]:
@@ -385,14 +429,24 @@ def main(
     args = parse_args(argv)
     phase = "admission"
     runtime: Runtime | None = None
+    phases = _Phases()
+    phases.record("imports", _IMPORTS_S)
+
+    def phase_s() -> dict[str, float]:
+        startup = runtime.startup_s if runtime is not None else {}
+        return {**phases.seconds, **startup}
+
     try:
         config, control, reference_control = build_controls(args)
         check_paths(args)
         check_source_manifests(args)
+        phases.mark("admission")
         features = engtest.load_feature_set(
             args.features_dir, expected_manifest_sha256=args.features_manifest_sha256
         )
+        phases.mark("features")
         runtime = loader(args)
+        phases.mark("load")
         phase = "training"
         common = {
             "forward": runtime.forward,
@@ -413,8 +467,10 @@ def main(
                 resume=args.resume,
             )
         ]
+        phases.mark(f"train.{args.label}")
         _write_provenance(args.run_dir, args.label, runtime.provenance)
-        if reference_control is not None and records[0]["status"] == "completed":
+        # Only after the main run finished as requested: a deadline stop leaves no time.
+        if reference_control is not None and records[0]["status"] in ("completed", "forced_stop"):
             records.append(
                 engtest.train(
                     **common,
@@ -424,6 +480,7 @@ def main(
                     resume=False,
                 )
             )
+            phases.mark(f"train.{REFERENCE_LABEL}")
             _write_provenance(args.reference_dir, REFERENCE_LABEL, runtime.provenance)
     except (engtest.EngtestRefused, CheckpointError, UnsupportedRuntimeError) as exc:
         _emit(
@@ -432,6 +489,7 @@ def main(
                 "phase": phase,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
+                "phase_s": phase_s(),
             }
         )
         return 2
@@ -446,6 +504,7 @@ def main(
                 "phase": phase,
                 "error_type": type(exc).__name__,
                 "error": str(exc),
+                "phase_s": phase_s(),
             }
         )
         return 2 if refused else 1
@@ -456,7 +515,11 @@ def main(
     )
     code = 0 if finished else 3
     _emit(
-        {"status": "written" if finished else "deadline_stop", "runs": [_brief(r) for r in records]}
+        {
+            "status": "written" if finished else "deadline_stop",
+            "runs": [_brief(r) for r in records],
+            "phase_s": phase_s(),
+        }
     )
     return code
 

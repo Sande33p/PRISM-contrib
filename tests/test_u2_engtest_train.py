@@ -370,9 +370,12 @@ def test_resume_is_bitwise_equal_to_an_uninterrupted_run(resumed_runs):
         resumed_runs.base / "split", resumed_runs.base / "reference", **PROTOCOL
     )
     assert report["passed"], report["failures"]
-    assert report["schema"] == "prism_u2_engtest_continuity_v2"
+    assert report["schema"] == "prism_u2_engtest_continuity_v3"
     assert report["checks"] == dict.fromkeys(engtest.CONTINUITY_CHECKS, True)
     assert report["protocol"] == {"steps": 4, "stop_step": 2, "grad_accum": 2}
+    # Outside PBS no run names a job, so no layout is claimed.
+    assert report["jobs"] == dict.fromkeys(("part-a", "part-b", "reference"))
+    assert report["layout"] is None
     assert report["schedule_equal"] and report["loss_bitwise"]
     assert report["projector"]["bitwise"] and report["projector"]["optimizer_bitwise"]
     assert report["projector"]["relative_l2"] == 0.0
@@ -614,15 +617,100 @@ def test_continuity_fails_on_a_field_missing_from_all_three_records(
         assert f"{path.name}: {expected}" in report["failures"]
 
 
-def test_continuity_fails_on_identities_that_differ_between_the_runs(resumed_runs, tmp_path):
+def on_job(number, uuid, *, driver="1.6.0", **runtime):
+    """Return a record change: the run ran in PBS job ``number`` on the device ``uuid``.
+
+    The device string has the layout of torch.xpu's device properties; the
+    server name is synthetic.
+    """
+
+    def change(record):
+        record["identities"]["runtime"].update(
+            pbs_jobid=f"{number}.pbs-server.example",
+            device_identity=(
+                f"_XpuDeviceProperties(name='toy', device_id=0xBD6, uuid={uuid}, "
+                f"driver_version='{driver}', total_memory=65536MB)"
+            ),
+            **runtime,
+        )
+
+    return change
+
+
+def test_cross_job_identities_drop_only_the_job_id_and_the_device_uuid():
+    identities = dict(SYNTHETIC_IDENTITIES, runtime=dict(SYNTHETIC_IDENTITIES["runtime"]))
+    record = {"identities": identities}
+    on_job(101, "00000000-0000-0000-0aa1-0000000000b2", python_version="3.12.12")(record)
+    kept = engtest._cross_job_identities(identities)
+    assert kept["runtime"] == {
+        "device": "cpu",
+        "device_identity": (
+            "_XpuDeviceProperties(name='toy', device_id=0xBD6, uuid=*, "
+            "driver_version='1.6.0', total_memory=65536MB)"
+        ),
+        "python_version": "3.12.12",
+    }
+    assert {k: v for k, v in kept.items() if k != "runtime"} == {
+        k: v for k, v in identities.items() if k != "runtime"
+    }
+    assert identities["runtime"]["pbs_jobid"] == "101.pbs-server.example"  # input unchanged
+    assert engtest._job_number(record) == "101"
+    for job in ("x101.pbs-server.example", "\u00b9\u00b2.pbs-server.example", "", None, 101):
+        identities["runtime"]["pbs_jobid"] = job
+        assert engtest._job_number(record) is None
+
+
+def test_continuity_lets_only_the_resumed_part_run_in_another_job(resumed_runs, tmp_path):
+    """The two-job layout: part-b runs in a later job, perhaps on another device."""
     split, reference = copy_runs(resumed_runs, tmp_path)
-
-    def other_job(record):
-        record["identities"]["runtime"]["pbs_jobid"] = "other"
-
-    rewrite_json(split / "run-part-b.json", other_job)
+    for path in (split / "run-part-a.json", reference / "run-reference.json"):
+        rewrite_json(path, on_job(101, "aaaa-1"))
+    rewrite_json(split / "run-part-b.json", on_job(202, "bbbb-2"))
     report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
-    assert report["failures"] == ["the parts and the reference differ in identities"]
+    assert report["passed"], report["failures"]
+    assert report["jobs"] == {"part-a": "101", "part-b": "202", "reference": "101"}
+    assert report["layout"] == "two-job"
+    assert "pbs-server" not in json.dumps(report)  # job numbers only, never the server
+
+
+def test_continuity_reports_the_one_job_layout(resumed_runs, tmp_path):
+    split, reference = copy_runs(resumed_runs, tmp_path)
+    for path in all_records(split, reference):
+        rewrite_json(path, on_job(101, "aaaa-1"))
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    assert report["passed"], report["failures"]
+    assert report["jobs"] == dict.fromkeys(("part-a", "part-b", "reference"), "101")
+    assert report["layout"] == "one-job"
+
+
+SHARED = "part-a and reference differ in identities"
+RESUMED = "part-b differs from part-a in identities other than its PBS job id and device uuid"
+
+
+@pytest.mark.parametrize(
+    ("target", "change", "expected"),
+    [
+        # part-a and the reference share one process, so every identity must agree.
+        ("reference", on_job(202, "aaaa-1"), SHARED),
+        ("reference", on_job(101, "bbbb-2"), SHARED),
+        # part-b may differ only in its job id and device uuid.
+        ("part-b", on_job(202, "bbbb-2", python_version="3.12.13"), RESUMED),
+        ("part-b", on_job(202, "bbbb-2", driver="1.6.1"), RESUMED),
+        ("part-b", on_job(202, "bbbb-2", package_versions={"torch": "other"}), RESUMED),
+        ("part-b", on_job(202, "bbbb-2", device="xpu:1"), RESUMED),
+        ("part-b", lambda record: record["identities"].update(checkpoint_revision="x"), RESUMED),
+    ],
+)
+def test_continuity_fails_on_identities_that_differ_between_the_runs(
+    resumed_runs, tmp_path, target, change, expected
+):
+    split, reference = copy_runs(resumed_runs, tmp_path)
+    for path in all_records(split, reference):
+        rewrite_json(path, on_job(101, "aaaa-1"))
+    path = reference / "run-reference.json" if target == "reference" else split / "run-part-b.json"
+    rewrite_json(path, change)
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    assert report["failures"] == [expected]
     assert not report["passed"]
 
 

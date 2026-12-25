@@ -7,23 +7,30 @@
 #PBS -l filesystems=flare
 #PBS -j oe
 #
-# U2 projector-only engineering test: one debug node, one rank on one XPU tile.
+# U2 projector-only engineering test in two debug jobs (two-job layout): one node
+# and one rank on one XPU tile each. A training process spends 20-25 minutes
+# starting before its first step, so three of them do not fit one hour.
 #
-#   1. extract  frozen AION-1 Base spectrum features for the 416 PRI-36 fit objects
-#   2. part-a   train U2ContinuousProjector, forced stop at ENGTEST_STOP_AT
-#   3. part-b   resume in a new process to ENGTEST_STEPS, then an uninterrupted
-#               reference run in the same process (no third model load)
-#   4. check    verify schedule, identities, losses and the final projector
+#   part 1  extract  frozen AION-1 Base spectrum features for the 416 PRI-36 fit objects
+#           part-a   train U2ContinuousProjector, forced stop at ENGTEST_STOP_AT, then an
+#                    uninterrupted reference run to ENGTEST_STEPS in the same process
+#   part 2  part-b   copy part 1's run directory and resume the copy to ENGTEST_STEPS in a
+#                    new process
+#           check    verify schedule, identities, losses and the final projector
 #
+# Part 1's outputs are only read by part 2, which writes into its own directory.
 # Engineering evidence only: captions are stand-in targets, U2 and AION stay
 # frozen, and nothing here supports a scientific claim. Nothing is installed or
 # downloaded and no token file is read. Site facts come from an env file that
 # defines the ENGTEST_* names below (see docs/experiments/u2_engtest_v1.md):
 #
-#   qsub -v ENGTEST_ENV=<env file on flare> tools/u2_engtest/pbs/engtest_debug.pbs
+#   qsub -v ENGTEST_ENV=<env file on flare>,ENGTEST_PART=1 tools/u2_engtest/pbs/engtest_debug.pbs
+#   qsub -v ENGTEST_ENV=<env file on flare>,ENGTEST_PART=2,ENGTEST_RESUME_JOB=<part-1 job number> \
+#     tools/u2_engtest/pbs/engtest_debug.pbs
 #
-# Exit status: 0 all steps passed; otherwise the status of the first failing
-# step (2 refused, 1 failed, 3 deadline stop, 4 module or directory setup
+# Part 2 refuses unless part 1 ended with status 0 at the same commit with the same
+# env file. Exit status: 0 all steps passed; otherwise the status of the first
+# failing step (2 refused, 1 failed, 3 deadline stop, 4 module or directory setup
 # failed). steps.tsv records every step.
 
 set -euo pipefail
@@ -36,6 +43,19 @@ fi
 if [[ -z "${ENGTEST_ENV:-}" || ! -f "${ENGTEST_ENV}" ]]; then
   echo "ENGTEST_ENV must name the site env file" >&2
   exit 2
+fi
+part="${ENGTEST_PART:-}"
+if [[ "${part}" != 1 && "${part}" != 2 ]]; then
+  echo "ENGTEST_PART must be 1 (extract, part-a and the reference) or 2 (part-b and the check)" >&2
+  exit 2
+fi
+job="${PBS_JOBID%%.*}"
+if [[ "${part}" == 2 ]]; then
+  resume_job="${ENGTEST_RESUME_JOB:-}"
+  if [[ ! "${resume_job}" =~ ^[0-9]+$ || "${resume_job}" == "${job}" ]]; then
+    echo "part 2 needs ENGTEST_RESUME_JOB, the number of an earlier part-1 job" >&2
+    exit 2
+  fi
 fi
 # shellcheck source=/dev/null
 source "${ENGTEST_ENV}"
@@ -69,10 +89,11 @@ launcher="/opt/cray/pals/1.8/bin/mpiexec"
 read -r -a launch_flags <<< "${ENGTEST_LAUNCH_FLAGS:--n 1 -ppn 1 --cpu-bind depth --depth 8}"
 
 started="$(date +%s)"
-# Leave two minutes of the hour for the continuity check and the job epilogue.
+# Leave two minutes of the hour for the job epilogue and, in part 2, the
+# continuity check (which also has the deadline margin of the last step).
 deadline="$((started + 3600 - 120))"
 
-out="${ENGTEST_OUTPUT_ROOT}/u2-engtest-${PBS_JOBID%%.*}"
+out="${ENGTEST_OUTPUT_ROOT}/u2-engtest-${job}"
 mkdir -- "${out}"
 mkdir -- "${out}/logs" "${out}/inputs"
 printf 'step\texit\tstart_unix\tend_unix\n' > "${out}/steps.tsv"
@@ -80,6 +101,7 @@ trap 'printf "job\t%s\t%s\t%s\n" "$?" "${started}" "$(date +%s)" >> "${out}/step
 trap 'echo "signal received; stopping" >&2; exit 143' INT TERM
 
 cp -- "${ENGTEST_ENV}" "${out}/inputs/engtest.env"
+printf '%s\n' "${part}" > "${out}/inputs/part.txt"
 head="$(git -C "${ENGTEST_REPO}" rev-parse HEAD 2> /dev/null || echo unknown)"
 printf '%s\n' "${head}" > "${out}/inputs/repo-head.txt"
 git -C "${ENGTEST_REPO}" status --porcelain --untracked-files=no \
@@ -123,20 +145,60 @@ run_step() {
   return "${code}"
 }
 
-run_step extract "${ENGTEST_AION_MODULES}" "${ENGTEST_AION_PYTHON}" \
-  tools/u2_engtest/extract_aion_spectrum_features.py \
-  --dataset-root "${ENGTEST_DATASET_ROOT}" \
-  --aion-cache-dir "${ENGTEST_AION_CACHE_DIR}" \
-  --aion-revision "${ENGTEST_AION_REVISION}" \
-  --output-dir "${out}/features" \
-  --device "${aion_device}" \
-  --batch-size "${aion_batch}" \
-  --purpose engineering-test
+# refuse_part2 MESSAGE: part 1's outputs cannot be resumed; nothing has run.
+refuse_part2() {
+  echo "part 2 refused: $1" >&2
+  exit 2
+}
 
-features_sha="$(sha256sum "${out}/features/manifest.json" | cut -d ' ' -f 1)"
+if [[ "${part}" == 1 ]]; then
+  features_dir="${out}/features"
+  run_step extract "${ENGTEST_AION_MODULES}" "${ENGTEST_AION_PYTHON}" \
+    tools/u2_engtest/extract_aion_spectrum_features.py \
+    --dataset-root "${ENGTEST_DATASET_ROOT}" \
+    --aion-cache-dir "${ENGTEST_AION_CACHE_DIR}" \
+    --aion-revision "${ENGTEST_AION_REVISION}" \
+    --output-dir "${features_dir}" \
+    --device "${aion_device}" \
+    --batch-size "${aion_batch}" \
+    --purpose engineering-test
+else
+  first="${ENGTEST_OUTPUT_ROOT}/u2-engtest-${resume_job}"
+  printf '%s\n' "${resume_job}" > "${out}/inputs/resume-job.txt"
+  for path in "${first}" "${first}/run" "${first}/reference" "${first}/features"; do
+    if [[ -L "${path}" || ! -d "${path}" ]]; then
+      refuse_part2 "${path#"${ENGTEST_OUTPUT_ROOT}/"} is not a directory"
+    fi
+  done
+  for path in run/checkpoints/latest.json reference/run-reference.json \
+    features/manifest.json inputs/part.txt inputs/repo-head.txt inputs/engtest.env steps.tsv; do
+    if [[ -L "${first}/${path}" || ! -f "${first}/${path}" ]]; then
+      refuse_part2 "the part-1 job has no ${path}"
+    fi
+  done
+  if [[ "$(cat -- "${first}/inputs/part.txt")" != 1 ]]; then
+    refuse_part2 "job ${resume_job} is not a part-1 job"
+  fi
+  if ! awk -F '\t' '$1 == "job" { n++; code = $2 } END { exit !(n == 1 && code == "0") }' \
+    "${first}/steps.tsv"; then
+    refuse_part2 "job ${resume_job} has not ended with status 0"
+  fi
+  if [[ "${head}" == unknown || "$(cat -- "${first}/inputs/repo-head.txt")" != "${head}" ]]; then
+    refuse_part2 "job ${resume_job} ran another commit"
+  fi
+  if ! cmp -s -- "${first}/inputs/engtest.env" "${ENGTEST_ENV}"; then
+    refuse_part2 "job ${resume_job} used another env file"
+  fi
+  features_dir="${first}/features"
+  # Resume a copy, so part 1's outputs stay exactly as part 1 wrote them.
+  cp -R -p -- "${first}/run" "${out}/run" || exit 4
+  diff -r -q -- "${first}/run" "${out}/run" > /dev/null || exit 4
+fi
+
+features_sha="$(sha256sum "${features_dir}/manifest.json" | cut -d ' ' -f 1)"
 train=(
   tools/u2_engtest/train_projector.py
-  --features-dir "${out}/features"
+  --features-dir "${features_dir}"
   --features-manifest-sha256 "${features_sha}"
   --source-root "${ENGTEST_U2_SOURCE_ROOT}"
   --source-manifest "${ENGTEST_U2_SOURCE_MANIFEST}"
@@ -157,20 +219,23 @@ train=(
   --deadline-margin-s "${margin_s}"
 )
 
-run_step part-a "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
-  "${train[@]}" --label part-a --force-stop-after-step "${stop_at}"
+if [[ "${part}" == 1 ]]; then
+  run_step part-a "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
+    "${train[@]}" --label part-a --force-stop-after-step "${stop_at}" \
+    --reference-dir "${out}/reference"
+else
+  run_step part-b "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
+    "${train[@]}" --label part-b --resume
 
-run_step part-b "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
-  "${train[@]}" --label part-b --resume --reference-dir "${out}/reference"
-
-run_step check "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
-  tools/u2_engtest/verify_continuity.py \
-  --run-dir "${out}/run" \
-  --reference-dir "${out}/reference" \
-  --expected-steps "${steps}" \
-  --expected-stop-step "${stop_at}" \
-  --expected-grad-accum "${grad_accum}" \
-  --output "${out}/continuity.json"
+  run_step check "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
+    tools/u2_engtest/verify_continuity.py \
+    --run-dir "${out}/run" \
+    --reference-dir "${first}/reference" \
+    --expected-steps "${steps}" \
+    --expected-stop-step "${stop_at}" \
+    --expected-grad-accum "${grad_accum}" \
+    --output "${out}/continuity.json"
+fi
 
 du -sh -- "${out}" > "${out}/inputs/disk-usage.txt" 2>&1 || true
-echo "u2-engtest finished; outputs in ${out}"
+echo "u2-engtest part ${part} finished; outputs in ${out}"

@@ -13,6 +13,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import shutil
 import sys
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,16 +64,26 @@ def cli():
         sys.modules.pop(module.__name__, None)
 
 
-def toy_loader(cli, calls):
+def toy_loader(cli, calls, *, job=None, uuid=None):
+    """Return a loader of the PR4 toy forward; ``job`` and ``uuid`` stand in for PBS and XPU."""
+
     def loader(args):
         calls.append(args.label)
+        identities = dict(SYNTHETIC_IDENTITIES)
+        if job is not None:
+            identities["runtime"] = {
+                **identities["runtime"],
+                "pbs_jobid": f"{job}.pbs-server.example",
+                "device_identity": f"_XpuDeviceProperties(name='toy', uuid={uuid}, total_memory=1)",
+            }
         return cli.train_projector.Runtime(
             fresh_forward(),
             SYNTHETIC,
             CONTRACT,
             fake_codec(),
-            dict(SYNTHETIC_IDENTITIES),
+            identities,
             {"toy": "x"},
+            {"load.toy": 0.25},
         )
 
     return loader
@@ -171,11 +182,12 @@ def test_split_run_resume_and_reference_pass_the_continuity_cli(cli, tmp_path, c
     check = ["--run-dir", str(tmp_path / "run"), "--reference-dir", str(reference), *PINS]
     assert cli.verify_continuity.main([*check, "--output", str(output)]) == 0
     passed = status(capsys)
-    assert passed["status"] == "passed" and passed["schema"] == "prism_u2_engtest_continuity_v2"
+    assert passed["status"] == "passed" and passed["schema"] == "prism_u2_engtest_continuity_v3"
     assert passed["checks"] == dict.fromkeys(engtest.CONTINUITY_CHECKS, True)
     report = json.loads(output.read_text())
     assert report["passed"] and report["loss_bitwise"] and report["projector"]["bitwise"]
     assert report["checks"] == passed["checks"]
+    assert report["layout"] is None  # no PBS job ids outside PBS
     assert report["tolerances"] == cli.verify_continuity.DEFAULT_TOLERANCES
     assert cli.verify_continuity.main([*check, "--output", str(output)]) == 2
     assert status(capsys)["status"] == "refused"
@@ -187,6 +199,103 @@ def test_split_run_resume_and_reference_pass_the_continuity_cli(cli, tmp_path, c
         cli.verify_continuity.main([*check[:4], "--output", str(unpinned)])
     assert info.value.code == 2 and not unpinned.exists()
     capsys.readouterr()
+
+
+def at(args, flag, value):
+    """Return ``args`` with the value after ``flag`` replaced."""
+    changed = list(args)
+    changed[changed.index(flag) + 1] = str(value)
+    return changed
+
+
+def test_the_two_job_layout_passes_the_continuity_cli(cli, tmp_path, capsys):
+    """Job 1: part-a and the reference in one process. Job 2: part-b resumes a copy."""
+    features = write_features(tmp_path / "features")
+    job1, job2 = tmp_path / "u2-engtest-101", tmp_path / "u2-engtest-202"
+    job1.mkdir()
+    job2.mkdir()
+    calls = []
+    first = argv(
+        tmp_path,
+        features,
+        "part-a",
+        "--force-stop-after-step",
+        "2",
+        "--reference-dir",
+        str(job1 / "reference"),
+    )
+    loader = toy_loader(cli, calls, job=101, uuid="aaaa-1")
+    assert cli.train_projector.main(at(first, "--run-dir", job1 / "run"), loader=loader) == 0
+    captured = capsys.readouterr()
+    part_1 = json.loads(captured.out)
+    assert part_1["status"] == "written"
+    assert [(r["label"], r["status"], r["start_step"], r["end_step"]) for r in part_1["runs"]] == [
+        ("part-a", "forced_stop", 0, 2),
+        ("reference", "completed", 0, 4),
+    ]
+    assert calls == ["part-a"]  # one load; the reference reuses it
+    phases = ["imports", "admission", "features", "load", "train.part-a", "train.reference"]
+    printed = [line.split()[1] for line in captured.err.splitlines() if "engtest-phase" in line]
+    assert printed == phases
+    assert set(part_1["phase_s"]) == {*phases, "load.toy"}
+    assert all(value >= 0 for value in part_1["phase_s"].values())
+    assert json.loads((job1 / "reference" / "u2-provenance-reference.json").read_text()) == {
+        "toy": "x"
+    }
+
+    shutil.copytree(job1 / "run", job2 / "run")  # what part 2 of the PBS script does
+    second = argv(tmp_path, features, "part-b", "--resume")
+    loader = toy_loader(cli, calls, job=202, uuid="bbbb-2")
+    assert cli.train_projector.main(at(second, "--run-dir", job2 / "run"), loader=loader) == 0
+    runs = status(capsys)["runs"]
+    assert [(r["label"], r["status"], r["start_step"], r["end_step"]) for r in runs] == [
+        ("part-b", "completed", 2, 4)
+    ]
+    assert calls == ["part-a", "part-b"]
+    assert not (job1 / "run" / "run-part-b.json").exists()  # job 1's outputs stay as written
+
+    output = job2 / "continuity.json"
+    check = ["--run-dir", str(job2 / "run"), "--reference-dir", str(job1 / "reference"), *PINS]
+    assert cli.verify_continuity.main([*check, "--output", str(output)]) == 0
+    assert status(capsys)["status"] == "passed"
+    report = json.loads(output.read_text())
+    assert report["passed"] and report["loss_bitwise"] and report["projector"]["bitwise"]
+    assert report["jobs"] == {"part-a": "101", "part-b": "202", "reference": "101"}
+    assert report["layout"] == "two-job"
+    assert "pbs-server" not in output.read_text()  # job numbers only, never the server
+
+
+def test_no_reference_runs_after_a_deadline_stop(cli, tmp_path, capsys):
+    features = write_features(tmp_path / "features")
+    now = [1000.0]
+
+    def clock():
+        now[0] += 40.0
+        return now[0]
+
+    reference = tmp_path / "reference"
+    args = argv(
+        tmp_path,
+        features,
+        "part-a",
+        "--force-stop-after-step",
+        "3",
+        "--reference-dir",
+        str(reference),
+        "--deadline-unix",
+        "1300",
+        "--deadline-margin-s",
+        "60",
+        "--first-step-estimate-s",
+        "60",
+    )
+    assert cli.train_projector.main(args, loader=toy_loader(cli, []), clock=clock) == 3
+    stopped = status(capsys)
+    assert stopped["status"] == "deadline_stop"
+    assert [(r["label"], r["status"], r["end_step"]) for r in stopped["runs"]] == [
+        ("part-a", "deadline_stop", 2)
+    ]
+    assert "train.reference" not in stopped["phase_s"] and not reference.exists()
 
 
 def split_and_reference(cli, base, capsys):
@@ -231,7 +340,7 @@ def test_bad_evidence_alike_in_both_runs_fails_the_continuity_cli(cli, tmp_path,
         "existing_run_dir",
         "reference_label",
         "bad_label",
-        "forced_stop_with_reference",
+        "reference_is_the_run_dir",
         "resume_without_checkpoint",
         "features_manifest_sha256",
         "steps",
@@ -247,8 +356,8 @@ def test_refusals_come_before_the_model_load(cli, tmp_path, capsys, case):
         label = "reference"
     elif case == "bad_label":
         label = "Part_A"
-    elif case == "forced_stop_with_reference":
-        extra = ["--force-stop-after-step", "1", "--reference-dir", str(tmp_path / "ref")]
+    elif case == "reference_is_the_run_dir":
+        extra = ["--force-stop-after-step", "1", "--reference-dir", str(tmp_path / "run")]
     args = argv(tmp_path, features, label, *extra)
     if case == "features_manifest_sha256":
         args[args.index("--features-manifest-sha256") + 1] = HEX
@@ -363,7 +472,7 @@ class _ReachedLoad(Exception):
 
 
 def test_the_real_loader_gives_each_source_check_its_own_manifest(
-    cli, pinned_like_source, monkeypatch
+    cli, pinned_like_source, monkeypatch, capsys
 ):
     base = pinned_like_source
     listing, trust = source_manifests(base)
@@ -404,6 +513,14 @@ def test_the_real_loader_gives_each_source_check_its_own_manifest(
     assert seen["preflight_manifest"] == listing
     assert seen["report"].source_verified
     assert not [item for item in seen["report"].incompatible if item.startswith("source")]
+    # Each load phase is printed as it ends; the stubbed checkpoint load ended this one.
+    printed = [line.split()[1] for line in capsys.readouterr().err.splitlines()]
+    assert printed == [
+        "load.source_manifest",
+        "load.device",
+        "load.asset_manifest",
+        "load.preflight",
+    ]
 
 
 def test_deadline_stop_exits_3_and_the_run_resumes(cli, tmp_path, capsys):
@@ -435,3 +552,4 @@ def test_a_loader_runtime_error_is_reported_as_failed(cli, tmp_path, capsys):
     failed = status(capsys)
     assert failed["status"] == "failed" and failed["error"] == "device lost"
     assert not (tmp_path / "run").exists()
+    assert set(failed["phase_s"]) == {"imports", "admission", "features"}  # up to the failure
