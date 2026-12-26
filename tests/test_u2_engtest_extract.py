@@ -190,6 +190,7 @@ def build(tool, base: Path, *, mutate=None):
         mapping_sha256=sha(mapping.encode()),
         roster_size=ROSTER,
         fit_count=SPLITS.count("fit"),
+        development_count=SPLITS.count("development"),
         aion_files=aion_files,
         raw_length=LENGTH,
         tokens=TOKENS,
@@ -220,6 +221,122 @@ def test_committed_split_csv_matches_the_pri36_pins(tool):
     assert summary["groups"] == 340
     assert summary["admission"] == {"hold": 646}
     assert {row["original_split_reconstructed"] for row in fit} == {"train"}
+
+
+def test_committed_split_csv_has_a_disjoint_development_split(tool):
+    csv_path = TOOL.with_name(tool.SPLIT_CSV_NAME)
+    fit, _ = tool.read_split(csv_path, tool.Pins())
+    development, summary = tool.read_split(csv_path, tool.Pins(), tool.HELDOUT_SPLIT)
+    assert len(development) == 100 and summary["selected"] == "development"
+    assert summary["count"] == 100 and summary["groups"] == 85
+    assert {row["original_split_reconstructed"] for row in development} == {"train"}
+    for column in ("candidate_index", "group_id"):
+        assert not {row[column] for row in fit} & {row[column] for row in development}
+
+
+@pytest.mark.parametrize("split", ["test", "validation", "hold", ""])
+def test_only_fit_and_development_are_selectable(tool, tmp_path, split):
+    paths, pins = build(tool, tmp_path)
+    with pytest.raises(tool.ExtractRefused, match="split must be one of"):
+        tool.read_split(paths["split_csv"], pins, split)
+    with pytest.raises(tool.ExtractRefused, match="split must be one of"):
+        tool.check_inputs(
+            dataset_root=paths["dataset"],
+            split_csv=paths["split_csv"],
+            split=split,
+            purpose="engineering-test",
+            pins=pins,
+        )
+    out = tmp_path / "features"
+    with pytest.raises(tool.ExtractRefused, match="split must be one of"):
+        run_extract(tool, paths, pins, out, split=split)
+    assert not out.exists()
+
+
+def test_development_features_are_disjoint_from_fit(tool, tmp_path):
+    paths, pins = build(tool, tmp_path)
+    fit = run_extract(tool, paths, pins, tmp_path / "fit")
+    held = run_extract(tool, paths, pins, tmp_path / "held", split="development")
+    assert held["split"]["selected"] == "development" and fit["split"]["selected"] == "fit"
+    assert held["counts"]["samples"] == 2 and held["feature_identity"] == fit["feature_identity"]
+    digest = engtest.sha256_file(tmp_path / "held" / "manifest.json")
+    features = engtest.load_feature_set(tmp_path / "held", expected_manifest_sha256=digest)
+    assert [item["candidate_index"] for item in features.samples] == [2, 7]
+    assert features.samples[1]["caption"] == "Synthetic caption number 7."
+
+
+def listing(base: Path) -> list[str]:
+    return sorted(str(path.relative_to(base)) for path in base.rglob("*"))
+
+
+def test_check_inputs_counts_and_writes_nothing(tool, tmp_path):
+    paths, pins = build(tool, tmp_path)
+    before = listing(tmp_path)
+    common = {
+        "dataset_root": paths["dataset"],
+        "split_csv": paths["split_csv"],
+        "purpose": "engineering-test",
+        "pins": pins,
+    }
+    assert tool.check_inputs(**common) == {"split": "fit", "count": 4, "groups": 3, "captions": 4}
+    assert tool.check_inputs(**common, split="development") == {
+        "split": "development",
+        "count": 2,
+        "groups": 2,
+        "captions": 2,
+    }
+    assert listing(tmp_path) == before
+    with pytest.raises(tool.ExtractRefused, match="purpose"):
+        tool.check_inputs(**{**common, "purpose": "science"})
+
+
+def poison_development_flux(state):
+    state["arrays"]["flux"][7, 2] = np.inf
+
+
+def poison_development_caption(state):
+    state["captions"] = [item for item in state["captions"] if item["candidate_index"] != 2]
+
+
+@pytest.mark.parametrize("mutate", [poison_development_flux, poison_development_caption])
+def test_check_inputs_checks_only_the_chosen_split(tool, tmp_path, mutate):
+    paths, pins = build(tool, tmp_path, mutate=mutate)
+    common = {
+        "dataset_root": paths["dataset"],
+        "split_csv": paths["split_csv"],
+        "purpose": "engineering-test",
+        "pins": pins,
+    }
+    assert tool.check_inputs(**common)["count"] == 4
+    with pytest.raises(tool.ExtractRefused):
+        tool.check_inputs(**common, split="development")
+
+
+def test_cli_check_inputs_prints_counts_only(tool, tmp_path, capsys):
+    paths, pins = build(tool, tmp_path)
+    before = listing(tmp_path)
+    common = ["--dataset-root", str(paths["dataset"]), "--split-csv", str(paths["split_csv"])]
+    status = tool.main(
+        [*common, "--split", "development", "--check-inputs", "--purpose", "engineering-test"],
+        pins=pins,
+    )
+    lines = capsys.readouterr().out.splitlines()
+    assert status == 0 and len(lines) == 1
+    assert json.loads(lines[0]) == {
+        "status": "checked",
+        "split": "development",
+        "count": 2,
+        "groups": 2,
+        "captions": 2,
+    }
+    assert "caption number" not in lines[0] and "dr10-" not in lines[0]
+    assert listing(tmp_path) == before
+    with pytest.raises(SystemExit) as raised:
+        tool.main([*common, "--purpose", "engineering-test"], pins=pins)
+    assert raised.value.code == 2
+    with pytest.raises(SystemExit) as raised:
+        tool.main([*common, "--split", "test", "--check-inputs", "--purpose", "x"], pins=pins)
+    assert raised.value.code == 2
 
 
 def test_extracted_features_load_in_the_trainer(tool, tmp_path):

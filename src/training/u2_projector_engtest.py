@@ -15,10 +15,18 @@ run therefore recomputes exactly what an uninterrupted run would. A checkpoint
 holds the projector, the optimizer state, the step, the data cursor and every
 RNG state. Resume restores all of them and refuses any change of identity,
 configuration, data plan or feature set.
+
+Two diagnostics change no trained number. :func:`deterministic_mode` switches
+torch to its deterministic kernels (warn-only) and counts the operations that
+have none, because job 9262160 showed that two uninterrupted bf16 runs on one
+XPU already differ. :func:`evaluate_projector` scores a held-out feature set,
+disjoint from the training set, with one fixed mask per sample, so checkpoints
+and runs can be compared on the same masked tokens.
 """
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
 import hashlib
 import json
@@ -28,7 +36,8 @@ import random
 import re
 import statistics
 import time
-from collections.abc import Callable, Mapping, Sequence
+import warnings
+from collections.abc import Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -63,8 +72,12 @@ STATE_SCHEMA = "prism_u2_engtest_state_v1"
 STEP_SCHEMA = "prism_u2_engtest_step_v1"
 RUN_SCHEMA = "prism_u2_engtest_run_v1"
 CONTINUITY_SCHEMA = "prism_u2_engtest_continuity_v3"
+HELDOUT_SCHEMA = "prism_u2_engtest_heldout_v1"
 ORDER_VERSION = "prism-u2-engtest-order-v1"
 COMPILE_SEED_VERSION = "prism-u2-engtest-compile-v1"
+HELDOUT_SEED_VERSION = "prism-u2-engtest-heldout-v1"
+# The text torch's warn-only alerts carry (aten alertNotDeterministic).
+ALERT_MARK = "does not have a deterministic implementation"
 CAPTION_ENCODING = "hf-input-ids-add-special-tokens-false-v1"
 FEATURE_FILES = ("codec_tokens.npy", "features.npy", "samples.jsonl")
 MAX_JSON_BYTES = 16 * 1024 * 1024
@@ -320,15 +333,26 @@ def u2_caption_codec(
     The prompt uses the bound renderer. A caption is encoded as plain text with
     no special tokens; reserved markers, special IDs and IDs outside the prompt
     vocabulary are refused, and the data plan records such captions as excluded.
+
+    Accepted encodings are kept per caption, so a second data plan in the same
+    process (the reference run) skips the tokenizer and its binding check. In
+    job 9260742 each training run spent about 343 s before its first step, most
+    likely here: 416 captions, each with a ``verify_binding`` that fingerprints
+    the tokenizer and rehashes its files. A cached result is one that passed
+    that check; refusals are not cached.
     """
     rendered = bound_tokenizer.render(system_prompt=system_prompt, user_text=user_prompt)
     forbidden = frozenset(EXPECTED_SPECIAL_TOKEN_IDS.values()) | frozenset(
         int(value) for value in special_ids
     )
+    accepted: dict[str, tuple[int, ...]] = {}
 
     def encode(caption: str) -> tuple[int, ...]:
         if type(caption) is not str or not caption.strip():
             raise EngtestRefused("caption must be a nonempty string")
+        cached = accepted.get(caption)
+        if cached is not None:
+            return cached
         if any(marker in caption for marker in INPUT_MARKERS):
             raise EngtestRefused("caption contains a reserved U2 marker")
         encoded = bound_tokenizer.tokenizer(
@@ -345,6 +369,7 @@ def u2_caption_codec(
             for value in ids
         ):
             raise EngtestRefused("caption tokens fall outside the plain-text prompt domain")
+        accepted[caption] = ids
         return ids
 
     identity = {
@@ -1052,6 +1077,273 @@ def train(
     }
     write_json(run_dir / f"run-{label}.json", result_record)
     return result_record
+
+
+# --------------------------------------------------------------------------------------
+# Held-out scoring
+#
+# A diagnostic only: it trains nothing and changes no checkpoint, so the frozen
+# continuity check is unaffected. Every held-out sample is scored with one fixed
+# corruption seed derived from its candidate index alone, so any two projectors (two
+# checkpoints, two runs, two jobs) are scored on exactly the same masked tokens.
+
+
+def heldout_seed(candidate_index: int) -> int:
+    """Return the fixed corruption seed of one held-out sample."""
+    digest = hashlib.sha256(f"{HELDOUT_SEED_VERSION}:{candidate_index}".encode()).digest()
+    return int.from_bytes(digest[:4], "big") & 0x7FFFFFFF
+
+
+def _selected_split(features: FeatureSet) -> str | None:
+    split = features.manifest.get("split")
+    selected = split.get("selected") if isinstance(split, Mapping) else None
+    return selected if _short_string(selected) else None
+
+
+def check_heldout_features(fit: FeatureSet, heldout: FeatureSet) -> dict[str, Any]:
+    """Refuse a held-out set that overlaps the training set or comes from other inputs.
+
+    The two sets must share the feature identity, the dataset revision and the
+    prefix length, name different splits, and share no candidate, source digest
+    or group. Returns a summary without any caption or object identifier.
+    """
+    if heldout.manifest_sha256 == fit.manifest_sha256:
+        raise EngtestRefused("held-out features are the training features")
+    if dict(heldout.feature_identity) != dict(fit.feature_identity):
+        raise EngtestRefused("held-out features come from another encoder or codec")
+    if heldout.source_revision != fit.source_revision:
+        raise EngtestRefused("held-out features come from another dataset revision")
+    if heldout.rows != fit.rows:
+        raise EngtestRefused("held-out features have another prefix length")
+    fit_split, heldout_split = _selected_split(fit), _selected_split(heldout)
+    if heldout_split is None or heldout_split == fit_split:
+        raise EngtestRefused("held-out features must name a split other than the training split")
+    for key in ("candidate_index", "source_digest", "group_id"):
+        seen = {sample.get(key) for sample in fit.samples} - {None}
+        if any(sample.get(key) in seen for sample in heldout.samples):
+            raise EngtestRefused(f"held-out features share a {key} with the training features")
+    return {
+        "training_split": fit_split,
+        "heldout_split": heldout_split,
+        "samples": len(heldout),
+        "features_manifest_sha256": heldout.manifest_sha256,
+    }
+
+
+def load_eval_projector(
+    run_dir: Path | str | None,
+    step: int,
+    *,
+    forward: U2NativeForward,
+    features: FeatureSet,
+    config: TrainConfig,
+) -> tuple[U2ContinuousProjector, dict[str, Any]]:
+    """Return one projector of a run on the forward's device, and where it came from.
+
+    Step 0 is the seeded initial projector, which every run of ``config`` starts
+    from. Any other step is that step's verified checkpoint in ``run_dir``, which
+    must bind this configuration, training feature set, projector manifest and
+    model binding.
+    """
+    _integer(step, "step", minimum=0)
+    manifest = projector_manifest(
+        forward,
+        feature_identity=features.feature_identity,
+        objective_policy=config.objective_policy,
+    )
+    if step == 0:
+        projector = initial_projector(config.seed)
+        source: dict[str, Any] = {"step": 0, "source": "initial_projector", "seed": config.seed}
+    else:
+        if run_dir is None:
+            raise EngtestRefused("a checkpoint step needs a run directory")
+        payload, info = read_state(Path(run_dir), step=step)
+        expected = {
+            "train_config_digest": config.digest(),
+            "features_manifest_sha256": features.manifest_sha256,
+            "projector_manifest_sha256": sha256_hex(canonical(manifest).encode()),
+            "binding": dict(forward.binding),
+        }
+        for key, value in expected.items():
+            if payload.get(key) != value:
+                raise EngtestRefused(f"checkpoint {key} differs from this run")
+        try:
+            projector = load_projector_checkpoint(payload["projector"], expected_manifest=manifest)
+        except ValueError as exc:
+            raise EngtestRefused(f"checkpoint projector refused: {exc}") from exc
+        source = {"step": step, "source": "checkpoint", "checkpoint": info}
+    check_u2_projector(projector, trainable=True)
+    return projector.to(forward.device), source
+
+
+def evaluate_projector(
+    *,
+    forward: U2NativeForward,
+    heldout: FeatureSet,
+    plan: DataPlan,
+    projector: U2ContinuousProjector,
+    contract: TextTokenContract,
+    native_config: NativeConfigV1,
+    config: TrainConfig,
+) -> dict[str, Any]:
+    """Score every admitted held-out sample once; no backward pass, no optimizer.
+
+    ``U2NativeForward`` refuses no-grad mode, so each sample runs with autograd
+    on and its graph is dropped before the next one. Every RNG state is restored
+    afterwards and the projector must be left without gradients. The loss is the
+    PR4 objective of ``config.objective_policy``; ``weighted_loss_mean`` weights
+    each sample by its supervised (masked answer) token count.
+    """
+    if type(forward) is not U2NativeForward:
+        raise EngtestRefused("forward must be a U2NativeForward")
+    _check_contract(forward, contract)
+    if plan.record.get("features_manifest_sha256") != heldout.manifest_sha256:
+        raise EngtestRefused("the held-out plan was built for other features")
+    device = forward.device
+    saved = capture_rng(device)
+    records: list[dict[str, Any]] = []
+    try:
+        for index in plan.admitted:
+            sample = heldout.samples[index]
+            seed = heldout_seed(sample["candidate_index"])
+            text = compile_text_batch(
+                [denoise_sample(index, plan.prompt_ids, plan.answers[index])],
+                contract=contract,
+                seed=seed,
+                block_size=config.block_size,
+                max_positions=native_config.max_positions,
+            )
+            batch = prepare_native_batch(text, {index: heldout.prefix(index)}, native_config)
+            output = forward.forward(batch, projector)
+            result = native_objective(output, policy=config.objective_policy)
+            loss = float(result.loss.detach())
+            weight = float(result.global_weight)
+            skip = bool(result.supervised_skip)
+            del output, result
+            if not math.isfinite(loss):
+                raise EngtestFailed(f"non-finite held-out loss for sample {index}")
+            records.append(
+                {
+                    "sample_index": index,
+                    "candidate_index": sample["candidate_index"],
+                    "compile_seed": seed,
+                    "batch_digest": batch.digest,
+                    "native_rows": batch.length,
+                    "supervised_weight": weight,
+                    "supervised_skip": skip,
+                    "loss": loss,
+                }
+            )
+    finally:
+        restore_rng(saved, device)
+    if any(parameter.grad is not None for parameter in projector.parameters()):
+        raise EngtestFailed("held-out scoring left a projector gradient")
+    forward.verify_frozen()
+    scored = [record for record in records if not record["supervised_skip"]]
+    weight = sum(record["supervised_weight"] for record in scored)
+    return {
+        "schema": HELDOUT_SCHEMA,
+        "plan_digest": plan.digest,
+        "count": len(records),
+        "scored": len(scored),
+        "supervised_weight": weight,
+        "loss_mean": statistics.fmean(r["loss"] for r in scored) if scored else None,
+        "weighted_loss_mean": (
+            sum(r["loss"] * r["supervised_weight"] for r in scored) / weight if weight else None
+        ),
+        "batch_digests_sha256": sha256_hex(
+            canonical([record["batch_digest"] for record in records]).encode()
+        ),
+        "samples": records,
+    }
+
+
+# --------------------------------------------------------------------------------------
+# Deterministic mode
+#
+# torch.use_deterministic_algorithms(True) selects deterministic kernels where torch has
+# them; on XPU it also turns on oneDNN's deterministic matmul, as does
+# torch.backends.mkldnn.deterministic. warn_only=True keeps an operation without a
+# deterministic kernel running and only alerts; the alerts are counted per operation so
+# a run reports exactly which operations could still differ. It changes kernels, not
+# the trained configuration.
+
+
+def determinism_state() -> dict[str, bool]:
+    """Return torch's global determinism switches."""
+    import torch.utils.deterministic
+
+    return {
+        "deterministic_algorithms": bool(torch.are_deterministic_algorithms_enabled()),
+        "deterministic_warn_only": bool(torch.is_deterministic_algorithms_warn_only_enabled()),
+        "mkldnn_deterministic": bool(torch.backends.mkldnn.deterministic),
+        "fill_uninitialized_memory": bool(torch.utils.deterministic.fill_uninitialized_memory),
+    }
+
+
+class DeterminismAlerts:
+    """Counts of torch's nondeterminism alerts by operation, bounded in size."""
+
+    LIMIT = 64
+
+    def __init__(self) -> None:
+        self.counts: dict[str, int] = {}
+        self.dropped = 0
+
+    def note(self, message: str) -> None:
+        """Count one alert under the operation name that starts its message."""
+        operation = message.split(ALERT_MARK, 1)[0].strip()[:160] or "unknown"
+        if operation in self.counts:
+            self.counts[operation] += 1
+        elif len(self.counts) < self.LIMIT:
+            self.counts[operation] = 1
+        else:
+            self.dropped += 1
+
+    def record(self) -> dict[str, Any]:
+        """Return the JSON record: counts by operation, the overflow and the total."""
+        return {
+            "operations": dict(sorted(self.counts.items())),
+            "dropped": self.dropped,
+            "total": sum(self.counts.values()) + self.dropped,
+        }
+
+
+@contextlib.contextmanager
+def deterministic_mode(enabled: bool) -> Iterator[DeterminismAlerts]:
+    """Optionally select deterministic kernels (warn-only) and count alerts inside.
+
+    Alerts are taken out of the warning stream and counted, each one, whatever
+    the warning filters; other warnings pass through unchanged. Every switch is
+    restored on exit.
+    """
+    if type(enabled) is not bool:
+        raise EngtestRefused("deterministic mode must be a bool")
+    alerts = DeterminismAlerts()
+    previous = (
+        torch.are_deterministic_algorithms_enabled(),
+        torch.is_deterministic_algorithms_warn_only_enabled(),
+        torch.backends.mkldnn.deterministic,
+    )
+    with warnings.catch_warnings():
+        warnings.filterwarnings("always", message=f".*{re.escape(ALERT_MARK)}")
+        shown = warnings.showwarning
+
+        def show(message, category, filename, lineno, file=None, line=None):  # noqa: ANN001
+            if ALERT_MARK in str(message):
+                alerts.note(str(message))
+            else:
+                shown(message, category, filename, lineno, file, line)
+
+        warnings.showwarning = show
+        try:
+            if enabled:
+                torch.use_deterministic_algorithms(True, warn_only=True)
+                torch.backends.mkldnn.deterministic = True
+            yield alerts
+        finally:
+            torch.use_deterministic_algorithms(previous[0], warn_only=previous[1])
+            torch.backends.mkldnn.deterministic = previous[2]
 
 
 # --------------------------------------------------------------------------------------

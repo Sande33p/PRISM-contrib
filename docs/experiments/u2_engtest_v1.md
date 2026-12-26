@@ -1,11 +1,17 @@
 # U2 engineering test v1: projector-only training on one Aurora XPU tile
 
-**Status:** the first job, 9258197, was refused at admission before any training (see
-**U2** below); the cause is fixed. The second job, 9258684, trained part-a and the
-resumed part-b (16 steps), but its reference run reached the deadline before its first
-step: each training process spent 20–25 minutes starting. The test is therefore now two
-jobs (see **What runs**) and has not run in that layout yet. **Claim:** none. This is
-engineering evidence only.
+**Status:** the two-job layout ran as jobs 9260742 (part 1, exit 0) and 9262160
+(part 2, exit 1). Training, the forced stop, the resume in a new job and the
+frozen-weight checks all worked. The continuity check failed its tolerances, but two
+runs that were never interrupted differ from each other by as much (see **Results of
+the two-job run**). The failure therefore measures XPU run-to-run noise, not a resume
+fault. Version 4 adds deterministic mode and held-out scores to measure that noise (see
+**Diagnostics (v4)**); it has not run yet.
+
+Earlier jobs: 9258197 was refused at admission before any training (see **U2** below),
+and 9258684 trained part-a and the resumed part-b, but its reference reached the
+deadline before its first step, which is why the test is two jobs. **Claim:** none.
+This is engineering evidence only.
 
 ## Purpose
 
@@ -30,9 +36,13 @@ value from it supports a scientific claim, and it does not change the hold.
 | Job | Step | Environment | Tool | What it does |
 |---|---|---|---|---|
 | 1 | `extract` | AION (polymathic-aion 0.0.2) | `extract_aion_spectrum_features.py` | Frozen AION-1 Base spectrum features `[416, 273, 768]` FP32, the captions, and a manifest |
+| 1 | `extract-heldout` | AION | `extract_aion_spectrum_features.py --split development` | The same for the 100 held-out `development` objects; if it fails, only the held-out scores are lost |
 | 1 | `part-a` | U2 parity | `train_projector.py --force-stop-after-step 8 --reference-dir` | Fresh run, forced stop after step 8, then an uninterrupted 0→16 reference in the same process |
 | 2 | `part-b` | U2 parity | `train_projector.py --resume` | Copies job 1's run directory and resumes the copy to step 16 in a new process |
 | 2 | `check` | U2 parity | `verify_continuity.py` | Compares part-a plus part-b with the reference |
+
+When the held-out features exist, each training process ends by scoring projectors on
+them (see **Diagnostics (v4)**).
 
 Job 2 names job 1 by `ENGTEST_RESUME_JOB` and refuses (status 2) before anything runs
 unless job 1 was a part-1 job that ended with status 0, at the same commit and with a
@@ -150,6 +160,7 @@ Checkpoint files:
 - `checkpoints/state-stepNNNNNN.pt` holds PR4's `save_projector_checkpoint` payload, the AdamW state, the step, the data cursor, every RNG state and the identity context. The context covers the train, native-config, data-plan, feature-manifest and projector-manifest digests, the caption codec identity and the full `U2NativeForward.binding`.
 - A sidecar `.pt.json` records the file's SHA256 and size. `latest.json` points to the newest checkpoint.
 - Every file is written to a temporary name, fsynced and renamed. Checkpoints are never overwritten.
+- Every training process also saves a checkpoint at the forced-stop step (`--checkpoint-every 8`), so the reference keeps its step-8 state beside part-a's. The continuity check does not read the setting.
 
 Resume reads the checkpoint with `weights_only=True`. It refuses any difference in the
 context, step or cursor, then restores the projector, the optimizer and every RNG
@@ -167,7 +178,9 @@ Each training process prints the wall seconds of every start-up and training pha
 stderr as an `engtest-phase` line when the phase ends, and in `phase_s` on its status
 line. The phases are the imports, admission checks, features, the model load and its
 parts (source manifest, device, asset manifest, preflight, checkpoint,
-`U2NativeForward`, codec), and each training run. They change nothing that runs.
+`U2NativeForward`, codec), and each training run. With held-out scores they also
+include `heldout.features`, `heldout.plan` and one `heldout.<run|reference>-<step>` per
+score. They change nothing that runs.
 
 ## Continuity check
 
@@ -231,6 +244,100 @@ outputs. The in-job v1 verdict is not reported. Schema v2 required all three run
 share every run identity, including the PBS job id, which the two-job layout cannot
 meet; v3 is v2 with the part-b exception above and the `jobs` and `layout` fields.
 
+## Results of the two-job run
+
+Jobs 9260742 and 9262160 ran at commit 732c8d4, in BF16 on one tile, with torch's
+deterministic mode off (its default). They used 0.57 and 0.39 node-hours. The check
+failed only its tolerances:
+
+| Quantity | Result | Tolerance |
+|---|---|---|
+| Micro-step losses outside tolerance | 16 of 64 (6 before the resume, 10 after) | none |
+| Final projector distance, relative to the reference weights | 1.264% | ≤ 1% |
+| Final projector distance, relative to the reference's movement | 46.8% | ≤ 10% |
+
+Runs that were never interrupted disagree by as much:
+
+- Part-a and the reference shared one process, the same features and the same
+  schedule (samples, compile seeds and batch digests). Their losses already differ at
+  step 1, before any update, by 0.70%, 4.66%, 0.87% and 1.81% for the four
+  micro-steps. Over steps 1–8 the median difference is 1.07%; 6 of 32 are outside the
+  loss tolerance and none is bitwise equal. The forward pass itself does not repeat.
+- Part-a of job 9258684 (an earlier commit with the same training code and schedule,
+  and its own feature extraction) and part-a of job 9260742 differ at step 8 by 0.90%
+  of the weights and 47.5% of the movement. That is the size of the resumed run's
+  1.264% and 46.8% at step 16. Every run moved the same distance from the initial
+  projector: 0.50 at step 8 and 0.70–0.71 at step 16.
+
+The tolerances therefore sit below the platform's own run-to-run spread, and no resume
+can meet them. Probable causes, not yet tested: the U2 forward sends each token to its
+top-k experts, so small BF16 differences can change which experts run; the backward of
+the expert dispatch adds gradients through an indexed scatter whose order is not fixed;
+and AdamW's first updates have nearly the same size whatever the gradient's size, so a
+weight whose gradient is near zero still moves a full step, in a direction that noise
+can reverse. That inflates the movement-relative distance most.
+
+## Diagnostics (v4): deterministic mode and held-out scores
+
+Version 4 changes nothing in training or in the check. It adds two diagnostics. Each
+process records them in `diagnostics/diagnostics-<label>.json`, and neither changes an
+exit status.
+
+**Deterministic mode.** `--deterministic` (`ENGTEST_DETERMINISTIC=1` in the job) runs
+the training process under `torch.use_deterministic_algorithms(True, warn_only=True)`
+and `torch.backends.mkldnn.deterministic = True`:
+
+- In torch 2.10's source, either switch asks oneDNN's XPU matrix multiply for its
+  deterministic mode when the oneDNN build supports it.
+- The first switch also selects deterministic versions of operations, such as indexed
+  accumulation, where torch has them.
+- An operation with no deterministic version warns instead of stopping the run. The
+  process counts these warnings by operation and records the list.
+
+The four switches (`deterministic_algorithms`, `deterministic_warn_only`,
+`mkldnn_deterministic`, `fill_uninitialized_memory`) are part of every run's runtime
+identity, so part-b must use part-a's setting. Job 2 also refuses an
+`ENGTEST_DETERMINISTIC` other than job 1's.
+
+Whether training then repeats on this platform is what the run measures. The check's
+bitwise flags and the distances answer it, and the alert list names what is left. FP32
+is not an option: an FP32 copy of U2 needs about twice the BF16 run's 36.4 GB peak,
+more than one tile's 64 GB.
+
+**Held-out scores.** Job 1 also extracts the 100 PRI-36 `development` objects into
+`features-heldout/`. They come from 85 groups, all from the original train split, and
+share no candidate or group with the 416 `fit` objects; `check_heldout_features`
+refuses any overlap. The `test` split is not used. After training, each process scores
+these projectors:
+
+| Job | Process | Scores |
+|---|---|---|
+| 1 | part-a | `reference:16`, `reference:0` (the initial projector), `run:8`, `reference:8` |
+| 2 | part-b | `run:16`, `run:8` (part-a's checkpoint, scored again in the new job) |
+
+A score runs every admitted held-out sample once, with the training forward and
+objective and no backward pass or optimizer step:
+
+- Its masks are fixed. Each sample's compile seed is a SHA256 function of its
+  candidate index, so every score sees the same batches, and the RNG state is restored
+  afterwards.
+- It records each sample's loss and supervised (masked answer) token count, their
+  mean, the token-weighted mean and a digest of the batches.
+- A score that would cross the deadline is skipped. A refused or failed score is
+  recorded with its reason, and the run's outcome stands.
+
+The pairs measure, on one fixed set:
+
+- `run:8` against `reference:8`: two un-resumed projectors from one process, with the
+  same features and schedule. This is the noise floor within one job.
+- `run:8` in job 2 against job 1: one checkpoint scored in two jobs.
+- `run:16` against `reference:16`: the resumed projector against the uninterrupted
+  one.
+- `reference:0` against `reference:16`: what 16 steps changed.
+
+A held-out loss is an engineering diagnostic like the training loss. It supports no
+claim and does not change the PRI-36 hold.
+
 ## Deviations from the requested design, and why
 
 1. **The extractor is standalone.** It mirrors the 935d2ba spectrum path, because that code is not on the PR4 branch and this change adds files only.
@@ -239,13 +346,25 @@ meet; v3 is v2 with the part-b exception above and the `jobs` and `layout` field
 4. **The reference run shares part-a's process.** This avoids a third U2 load of 20–25 minutes. The resume itself still happens in a new process, in the second job. Training draws no global RNG state (above), so the reference computes the same numbers after part-a as it would in a fresh process.
 5. **On XPU, losses and weights are checked within tolerances.** On CPU the tests prove exact resume.
 6. **Global RNG states are saved and restored although training draws none of them.** A resumed process therefore leaves the RNG exactly where an uninterrupted one would.
+7. **The fixed held-out set is the `development` split, not `test`.** It is scored repeatedly while the protocol is still changing, so the `test` split stays unseen. Using `test` instead would be a small change to the extractor's split list and the job's `--split` argument.
 
 ## Job plan, outputs and storage
 
 **Resources.** Two debug jobs, each one node for at most 1:00:00 walltime, on
 `ModCon`, with `filesystems=flare`. Add `home` if any input lives in home. Job 2 is
-submitted after job 1 ends with status 0. Expected use is about 0.55 node-hours per
-job, with a hard cap of 1.0 each (2.0 for the test).
+submitted after job 1 ends with status 0. Jobs 9260742 and 9262160 used 0.57 and 0.39
+node-hours; the hard cap is 1.0 each (2.0 for the test).
+
+**Version 4 adds**, in BF16 at the measured speed: about a minute for the held-out
+extraction, about 80 s for the held-out data plan (100 new captions), and 2–3 minutes
+per held-out score, four in job 1 and two in job 2. Job 1 then needs about 40 minutes
+and job 2 about 30. The reference's data plan should take seconds instead of about
+343 s, because the codec keeps the encodings part-a's plan accepted.
+
+Deterministic mode slows each step by a factor not yet measured. As the slowdown
+grows, the deadline first costs held-out scores, which are skipped without failing the
+job. If a step became more than about 4 times slower, the reference itself could not
+finish in job 1: a deadline stop, exit 3, which job 2 refuses.
 
 **Time estimates**, from job 9258684:
 
@@ -273,12 +392,14 @@ flare. Job 2 reads job 1's directory and never writes to it:
 | Job | Output | Size |
 |---|---|---|
 | 1 | `features/`: `features.npy` (416 × 273 × 768 FP32), codec tokens, `samples.jsonl`, `manifest.json` | about 350 MB |
-| 1 | `run/` (part-a) and `reference/`: data plan, step logs (loss, gradient norm, step time and peak memory per step), run records, U2 provenance, one checkpoint each | about 40 MB |
+| 1 | `features-heldout/`: the same files for the 100 `development` objects | about 85 MB |
+| 1 | `run/` (part-a) and `reference/`: data plan, step logs (loss, gradient norm, step time and peak memory per step), run records, U2 provenance; one checkpoint for part-a, two (steps 8 and 16) for the reference | about 60 MB |
 | 2 | `run/`: a copy of job 1's `run/`, then part-b's step log, record and checkpoint | about 40 MB |
 | 2 | `continuity.json` | small |
-| both | `steps.tsv`, and a copy of the env file, the part, repository HEAD and module lists under `inputs/` and `logs/` | small |
+| both | `diagnostics/diagnostics-<label>.json`: the deterministic switches, alert counts and held-out scores | small |
+| both | `steps.tsv`, and a copy of the env file, the part, the determinism setting, the held-out extraction status, repository HEAD and module lists under `inputs/` and `logs/` | small |
 
-Total: about 0.45 GB. Nothing is published.
+Total: about 0.55 GB. Nothing is published.
 
 ## Site facts needed before submission
 
@@ -299,12 +420,17 @@ It must hold paths only, never tokens or secrets.
 | `ENGTEST_U2_IMPORTED_SOURCE_MANIFEST`, `ENGTEST_U2_IMPORTED_SOURCE_MANIFEST_SHA256` | The imported-source trust manifest (Phase B's `imported_source_manifest`) |
 | `ENGTEST_U2_CHECKPOINT_ROOT`, `ENGTEST_U2_ASSET_MANIFEST`, `ENGTEST_U2_ASSET_MANIFEST_SHA256` | U2 weights (`nvidia`) and the asset manifest |
 | Optional: `ENGTEST_MODULE_USE`, `ENGTEST_AION_DEVICE`, `ENGTEST_LAUNCH_FLAGS` | Default device `xpu:0`; default flags `-n 1 -ppn 1 --cpu-bind depth --depth 8` |
+| Optional: `ENGTEST_DETERMINISTIC` | `1` runs both training processes in deterministic mode; default `0`. Job 2 must use job 1's value |
 
 Read-only checks that confirm them:
 
 ```bash
 git -C <repo> rev-parse HEAD; git -C <repo> status --porcelain
 cd <dataset-root> && sha256sum SHA256SUMS && sha256sum -c --quiet SHA256SUMS
+cd <repo> && for split in fit development; do
+  <aion-python> tools/u2_engtest/extract_aion_spectrum_features.py --check-inputs \
+    --split "${split}" --dataset-root <dataset-root> --purpose engineering-test
+done  # counts only: loads no model and writes nothing
 ls <aion-cache>/models--polymathic-ai--aion-base/snapshots/
 sha256sum <aion-cache>/models--polymathic-ai--aion-base/snapshots/<rev>/model.safetensors \
           <aion-cache>/models--polymathic-ai--aion-base/snapshots/<rev>/codecs/spectrum/model.safetensors

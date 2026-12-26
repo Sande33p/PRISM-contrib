@@ -1,21 +1,29 @@
 #!/usr/bin/env python3
-"""Step 1 of the U2 engineering test: frozen AION-1 spectrum features for the fit objects.
+"""Step 1 of the U2 engineering test: frozen AION-1 spectrum features for one split.
 
 Runs in the AstroPRISM environment (polymathic-aion installed); it imports no
-PRISM ``src`` code. It selects the 416 ``fit`` objects of the PRI-36 split from
-the AstroPRISM release, verifies every input byte against pinned SHA256 values,
+PRISM ``src`` code. It selects the objects of one PRI-36 split from the
+AstroPRISM release: the 416 ``fit`` objects that training uses (the default),
+or with ``--split development`` the 100 ``development`` objects that score a
+held-out loss. The 65 ``test`` and 65 ``validation`` objects cannot be chosen,
+so they stay unseen. It verifies every input byte against pinned SHA256 values,
 encodes each spectrum with the frozen AION-1 Base SpectrumCodec and encoder
 (the AstroPRISM ``AIONSpectrumEncoder`` path: FP32 codec, ``AION.encode`` with
 273 tokens), and writes FP32 ``[N, 273, 768]`` features, codec token IDs,
 per-sample caption records and a manifest. The manifest is written last, so a
 directory without one is incomplete.
 
+``--check-inputs`` runs every dataset, split, roster and caption check for the
+chosen split and prints only counts. It loads no AION file and writes nothing,
+so it can run before a job is submitted.
+
 Engineering test only: PRI-36 marks every split row ``hold`` (no training
 authorisation for experiments). The user chose this projector-only run to prove
 the training machinery; the captions are stand-in targets and nothing here
 supports a scientific claim.
 
-Exit status: 0 written, 2 refused (an input or identity check failed), 1 other error.
+Exit status: 0 written (or checked), 2 refused (an input or identity check
+failed), 1 other error.
 """
 
 from __future__ import annotations
@@ -104,6 +112,11 @@ SPLIT_COLUMNS = (
 ROSTER_SIZE = 646
 FIT_SPLIT = "fit"
 FIT_COUNT = 416
+# The held-out split: development rows come from the original train split, so their
+# captions are in the same release table. Test and validation are never selectable.
+HELDOUT_SPLIT = "development"
+HELDOUT_COUNT = 100
+SPLITS = (FIT_SPLIT, HELDOUT_SPLIT)
 
 AION_REPO_ID = "polymathic-ai/aion-base"
 AION_REVISION = "40541618104bab0fa85c8af68daeb867a720bb8c"
@@ -184,10 +197,19 @@ class Pins:
     mapping_sha256: str = MAPPING_SHA256
     roster_size: int = ROSTER_SIZE
     fit_count: int = FIT_COUNT
+    development_count: int = HELDOUT_COUNT
     aion_files: Mapping[str, tuple[str, str, int]] = field(default_factory=lambda: dict(AION_FILES))
     raw_length: int = AION_RAW_SPECTRUM_LENGTH
     tokens: int = AION_SPECTRUM_TOKENS
     width: int = AION_SPECTRUM_WIDTH
+
+    def count(self, split: str) -> int:
+        """Return the pinned row count of a selectable split."""
+        if split == FIT_SPLIT:
+            return self.fit_count
+        if split == HELDOUT_SPLIT:
+            return self.development_count
+        raise ExtractRefused(f"split must be one of {', '.join(SPLITS)}")
 
 
 def canonical(value: Any) -> str:
@@ -248,8 +270,11 @@ def verified_dataset_file(root: Path, relative: str, sums: Mapping[str, str], pi
     return path
 
 
-def read_split(path: Path, pins: Pins) -> tuple[list[dict[str, str]], dict[str, Any]]:
-    """Return the fit rows of the PRI-36 split CSV after hash, mapping and count checks."""
+def read_split(
+    path: Path, pins: Pins, split: str = FIT_SPLIT
+) -> tuple[list[dict[str, str]], dict[str, Any]]:
+    """Return one split's rows of the PRI-36 split CSV after hash, mapping and count checks."""
+    expected = pins.count(split)
     raw = _regular(path, "split CSV").read_bytes()
     if hashlib.sha256(raw).hexdigest() != pins.split_csv_sha256:
         raise ExtractRefused("split CSV SHA256 differs from the PRI-36 split manifest")
@@ -266,21 +291,21 @@ def read_split(path: Path, pins: Pins) -> tuple[list[dict[str, str]], dict[str, 
     )
     if hashlib.sha256(mapping.encode()).hexdigest() != pins.mapping_sha256:
         raise ExtractRefused("split CSV group mapping differs from the pinned mapping")
-    fit = [row for row in rows if row["p3_split_proposed"] == FIT_SPLIT]
-    if len(fit) != pins.fit_count:
-        raise ExtractRefused(f"split CSV has {len(fit)} fit rows, expected {pins.fit_count}")
-    if any(row["original_split_reconstructed"] != "train" for row in fit):
-        raise ExtractRefused("a fit row is not from the original train split")
+    selected = [row for row in rows if row["p3_split_proposed"] == split]
+    if len(selected) != expected:
+        raise ExtractRefused(f"split CSV has {len(selected)} {split} rows, expected {expected}")
+    if any(row["original_split_reconstructed"] != "train" for row in selected):
+        raise ExtractRefused(f"a {split} row is not from the original train split")
     admissions: dict[str, int] = {}
     for row in rows:
         admissions[row["admission"]] = admissions.get(row["admission"], 0) + 1
     summary = {
-        "selected": FIT_SPLIT,
-        "count": len(fit),
-        "groups": len({row["group_id"] for row in fit}),
+        "selected": split,
+        "count": len(selected),
+        "groups": len({row["group_id"] for row in selected}),
         "admission": dict(sorted(admissions.items())),
     }
-    return fit, summary
+    return selected, summary
 
 
 def _same_id(left: object, right: object) -> bool:
@@ -288,7 +313,7 @@ def _same_id(left: object, right: object) -> bool:
 
 
 def check_candidates(path: Path, fit: list[dict[str, str]]) -> None:
-    """Cross-check fit identities against the release roster without echoing any text."""
+    """Cross-check the selected identities against the release roster without echoing text."""
     wanted = {int(row["candidate_index"]): row for row in fit}
     seen: set[int] = set()
     with open(path, encoding="utf-8") as handle:
@@ -308,11 +333,11 @@ def check_candidates(path: Path, fit: list[dict[str, str]]) -> None:
                 raise ExtractRefused(f"candidate {index} differs between the split and roster")
             seen.add(index)
     if seen != set(wanted):
-        raise ExtractRefused("the release roster lacks some fit candidates")
+        raise ExtractRefused("the release roster lacks some selected candidates")
 
 
 def read_captions(path: Path, fit: list[dict[str, str]]) -> dict[int, str]:
-    """Return stripped captions of the fit objects after the release status checks."""
+    """Return stripped captions of the selected objects after the release status checks."""
     import pyarrow.parquet as pq
 
     table = pq.read_table(path, columns=list(CAPTION_COLUMNS)).to_pylist()
@@ -327,7 +352,7 @@ def read_captions(path: Path, fit: list[dict[str, str]]) -> dict[int, str]:
         index = int(row["candidate_index"])
         record = by_index.get(index)
         if record is None:
-            raise ExtractRefused(f"caption table lacks fit candidate {index}")
+            raise ExtractRefused(f"caption table lacks selected candidate {index}")
         if any(record[key] != value for key, value in CAPTION_CONSTANTS.items()) or (
             record["raw_array_index"] != index
             or not _same_id(record["paired_targetid"], row["provabgs_object_id"])
@@ -486,6 +511,58 @@ def _digest_of(value: Any) -> str:
     return "sha256:" + hashlib.sha256(canonical(value).encode()).hexdigest()
 
 
+def verify_inputs(
+    dataset_root: Path, split_csv: Path, split: str, pins: Pins
+) -> tuple[list[dict[str, str]], dict[str, Any], dict[int, str], dict[str, Any]]:
+    """Verify the release, one split, its roster entries, its captions and the raw arrays.
+
+    Returns the selected split rows, the split summary, the captions by candidate
+    and the memory-mapped raw spectrum arrays.
+    """
+    dataset_root = Path(dataset_root)
+    sums_path = _regular(dataset_root / "SHA256SUMS", "SHA256SUMS")
+    if sha256_file(sums_path) != pins.sums_sha256:
+        raise ExtractRefused("SHA256SUMS differs from the pinned release")
+    sums = parse_sums(sums_path)
+    selected, summary = read_split(Path(split_csv), pins, split)
+    check_candidates(verified_dataset_file(dataset_root, CANDIDATES_FILE, sums, pins), selected)
+    captions = read_captions(
+        verified_dataset_file(dataset_root, CAPTIONS_FILE, sums, pins), selected
+    )
+    arrays = load_spectra(dataset_root, sums, pins)
+    return selected, summary, captions, arrays
+
+
+def check_inputs(
+    *,
+    dataset_root: Path,
+    split_csv: Path,
+    split: str = FIT_SPLIT,
+    purpose: str,
+    pins: Pins | None = None,
+) -> dict[str, Any]:
+    """Run every input check of :func:`extract` for one split; load no AION, write nothing.
+
+    Returns counts only, never a caption or an object identifier.
+    """
+    import numpy as np
+
+    pins = pins or Pins()
+    if purpose != PURPOSE:
+        raise ExtractRefused(f"purpose must be {PURPOSE!r}")
+    selected, summary, captions, arrays = verify_inputs(dataset_root, split_csv, split, pins)
+    indices = [int(row["candidate_index"]) for row in selected]
+    for start in range(0, len(indices), 64):
+        chosen = indices[start : start + 64]
+        check_spectrum_rows({name: np.asarray(array[chosen]) for name, array in arrays.items()})
+    return {
+        "split": summary["selected"],
+        "count": summary["count"],
+        "groups": summary["groups"],
+        "captions": len(captions),
+    }
+
+
 def extract(
     *,
     dataset_root: Path,
@@ -496,10 +573,11 @@ def extract(
     device: str,
     batch_size: int,
     purpose: str,
+    split: str = FIT_SPLIT,
     loader: Callable[[Path, str, Any], AionRuntime] = load_aion,
     pins: Pins | None = None,
 ) -> dict[str, Any]:
-    """Verify every input, encode the fit spectra and write the feature directory."""
+    """Verify every input, encode one split's spectra and write the feature directory."""
     import numpy as np
     import torch
 
@@ -507,6 +585,7 @@ def extract(
     started = time.time()
     if purpose != PURPOSE:
         raise ExtractRefused(f"purpose must be {PURPOSE!r}")
+    pins.count(split)  # refuses an unselectable split before anything is read
     if type(batch_size) is not int or batch_size < 1:
         raise ExtractRefused("batch size must be a positive integer")
     if output_dir.exists() or output_dir.is_symlink():
@@ -517,15 +596,7 @@ def extract(
         if target.index is None or backend is None or not backend.is_available():
             raise ExtractRefused(f"device {device} is unavailable or has no index")
 
-    dataset_root = Path(dataset_root)
-    sums_path = _regular(dataset_root / "SHA256SUMS", "SHA256SUMS")
-    if sha256_file(sums_path) != pins.sums_sha256:
-        raise ExtractRefused("SHA256SUMS differs from the pinned release")
-    sums = parse_sums(sums_path)
-    fit, split_summary = read_split(Path(split_csv), pins)
-    check_candidates(verified_dataset_file(dataset_root, CANDIDATES_FILE, sums, pins), fit)
-    captions = read_captions(verified_dataset_file(dataset_root, CAPTIONS_FILE, sums, pins), fit)
-    arrays = load_spectra(dataset_root, sums, pins)
+    selected, split_summary, captions, arrays = verify_inputs(dataset_root, split_csv, split, pins)
     aion_files = verify_aion_snapshot(Path(aion_cache_dir), aion_revision, pins)
 
     loaded = time.time()
@@ -534,7 +605,7 @@ def extract(
     ready = time.time()
 
     output_dir.mkdir()
-    indices = [int(row["candidate_index"]) for row in fit]
+    indices = [int(row["candidate_index"]) for row in selected]
     count = len(indices)
     features = np.lib.format.open_memmap(
         output_dir / "features.npy",
@@ -559,7 +630,7 @@ def extract(
 
     stored = np.load(output_dir / "features.npy", mmap_mode="r", allow_pickle=False)
     with open(output_dir / "samples.jsonl", "x", encoding="utf-8") as handle:
-        for position, (row, digest) in enumerate(zip(fit, digests, strict=True)):
+        for position, (row, digest) in enumerate(zip(selected, digests, strict=True)):
             index = int(row["candidate_index"])
             caption = captions[index]
             record = {
@@ -658,33 +729,59 @@ def extract(
     return manifest
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Command-line entry point; prints a one-line JSON status."""
+def main(argv: list[str] | None = None, *, pins: Pins | None = None) -> int:
+    """Command-line entry point; prints a one-line JSON status.
+
+    ``pins`` exists for tests with synthetic data; the command line always uses
+    the pinned release.
+    """
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--dataset-root", type=Path, required=True)
     parser.add_argument(
         "--split-csv", type=Path, default=Path(__file__).resolve().with_name(SPLIT_CSV_NAME)
     )
-    parser.add_argument("--aion-cache-dir", type=Path, required=True)
+    parser.add_argument("--split", choices=SPLITS, default=FIT_SPLIT)
+    parser.add_argument(
+        "--check-inputs",
+        action="store_true",
+        help="check the inputs of the chosen split and print counts; load and write nothing",
+    )
+    parser.add_argument("--aion-cache-dir", type=Path)
     parser.add_argument("--aion-revision", default=AION_REVISION)
-    parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--device", default="cpu")
     parser.add_argument("--batch-size", type=int, default=16)
     parser.add_argument("--purpose", required=True)
     args = parser.parse_args(argv)
+    if not args.check_inputs and (args.aion_cache_dir is None or args.output_dir is None):
+        parser.error("--aion-cache-dir and --output-dir are required unless --check-inputs")
     try:
-        manifest = extract(**{key: value for key, value in vars(args).items()})
+        if args.check_inputs:
+            checked = check_inputs(
+                dataset_root=args.dataset_root,
+                split_csv=args.split_csv,
+                split=args.split,
+                purpose=args.purpose,
+                pins=pins,
+            )
+        else:
+            options = {key: value for key, value in vars(args).items() if key != "check_inputs"}
+            manifest = extract(**options, pins=pins)
     except ExtractRefused as exc:
         print(json.dumps({"status": "refused", "error": str(exc)}))
         return 2
     except Exception as exc:  # noqa: BLE001 - report any failure as one status line
         print(json.dumps({"status": "failed", "error": f"{type(exc).__name__}: {exc}"}))
         return 1
+    if args.check_inputs:
+        print(json.dumps({"status": "checked", **checked}, sort_keys=True))
+        return 0
     manifest_sha = sha256_file(args.output_dir / "manifest.json")
     print(
         json.dumps(
             {
                 "status": "written",
+                "split": manifest["split"]["selected"],
                 "samples": manifest["counts"]["samples"],
                 "manifest_sha256": manifest_sha,
                 "timing_s": manifest["timing_s"],

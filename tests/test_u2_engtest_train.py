@@ -72,7 +72,14 @@ def sha(text: str) -> str:
     return hashlib.sha256(text.encode()).hexdigest()
 
 
-def write_features(root, captions=CAPTIONS, *, rows=ROWS, seed=0, identity=None):
+def write_features(
+    root, captions=CAPTIONS, *, rows=ROWS, seed=0, identity=None, split=None, offset=0
+):
+    """Write a synthetic step-1 feature directory; ``offset`` shifts its objects.
+
+    ``split`` names the selected split in the manifest, as the extractor does;
+    two sets with different offsets share no candidate or source digest.
+    """
     root = Path(root)
     root.mkdir()
     generator = np.random.default_rng(seed)
@@ -84,10 +91,10 @@ def write_features(root, captions=CAPTIONS, *, rows=ROWS, seed=0, identity=None)
         for index, caption in enumerate(captions):
             record = {
                 "sample_index": index,
-                "candidate_index": 100 + index,
+                "candidate_index": 100 + offset + index,
                 "caption": caption,
                 "caption_sha256": sha(caption),
-                "source_digest": "sha256:" + sha(f"source-{index}"),
+                "source_digest": "sha256:" + sha(f"source-{offset + index}"),
             }
             handle.write(json.dumps(record) + "\n")
     files = {
@@ -102,6 +109,8 @@ def write_features(root, captions=CAPTIONS, *, rows=ROWS, seed=0, identity=None)
         "feature_rows": rows,
         "files": files,
     }
+    if split is not None:
+        manifest["split"] = {"selected": split, "count": count}
     (root / "manifest.json").write_text(engtest.canonical(manifest) + "\n")
     return root
 

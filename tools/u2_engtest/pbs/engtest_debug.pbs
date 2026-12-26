@@ -12,11 +12,22 @@
 # starting before its first step, so three of them do not fit one hour.
 #
 #   part 1  extract  frozen AION-1 Base spectrum features for the 416 PRI-36 fit objects
+#           extract-heldout  the same for the 100 PRI-36 development objects (held out;
+#                    test and validation are never extracted); a failure here only
+#                    drops the held-out scores
 #           part-a   train U2ContinuousProjector, forced stop at ENGTEST_STOP_AT, then an
-#                    uninterrupted reference run to ENGTEST_STEPS in the same process
+#                    uninterrupted reference run to ENGTEST_STEPS in the same process;
+#                    then held-out scores of reference:STEPS, reference:0 (the initial
+#                    projector), run:STOP_AT and reference:STOP_AT
 #   part 2  part-b   copy part 1's run directory and resume the copy to ENGTEST_STEPS in a
-#                    new process
+#                    new process; then held-out scores of run:STEPS and run:STOP_AT
 #           check    verify schedule, identities, losses and the final projector
+#
+# Every training process checkpoints at ENGTEST_STOP_AT, so the step-STOP_AT projectors
+# of the run and the reference can be compared. ENGTEST_DETERMINISTIC=1 in the env file
+# runs both training processes with torch's deterministic kernels (warn-only); each
+# process counts the operations that have none in diagnostics/diagnostics-<label>.json,
+# beside its held-out scores. Held-out scores never change an exit status.
 #
 # Part 1's outputs are only read by part 2, which writes into its own directory.
 # Engineering evidence only: captions are stand-in targets, U2 and AION stay
@@ -29,9 +40,10 @@
 #     tools/u2_engtest/pbs/engtest_debug.pbs
 #
 # Part 2 refuses unless part 1 ended with status 0 at the same commit with the same
-# env file. Exit status: 0 all steps passed; otherwise the status of the first
-# failing step (2 refused, 1 failed, 3 deadline stop, 4 module or directory setup
-# failed). steps.tsv records every step.
+# env file and determinism setting. Exit status: 0 all steps passed; otherwise the
+# status of the first failing step (2 refused, 1 failed, 3 deadline stop, 4 module or
+# directory setup failed); extract-heldout is the one step that cannot fail the job.
+# steps.tsv records every step.
 
 set -euo pipefail
 umask 077
@@ -85,6 +97,11 @@ min_admitted="${ENGTEST_MIN_ADMITTED:-64}"
 aion_device="${ENGTEST_AION_DEVICE:-xpu:0}"
 aion_batch="${ENGTEST_AION_BATCH_SIZE:-16}"
 margin_s="${ENGTEST_DEADLINE_MARGIN_S:-300}"
+deterministic="${ENGTEST_DETERMINISTIC:-0}"
+if [[ "${deterministic}" != 0 && "${deterministic}" != 1 ]]; then
+  echo "ENGTEST_DETERMINISTIC must be 0 or 1" >&2
+  exit 2
+fi
 launcher="/opt/cray/pals/1.8/bin/mpiexec"
 read -r -a launch_flags <<< "${ENGTEST_LAUNCH_FLAGS:--n 1 -ppn 1 --cpu-bind depth --depth 8}"
 
@@ -102,6 +119,7 @@ trap 'echo "signal received; stopping" >&2; exit 143' INT TERM
 
 cp -- "${ENGTEST_ENV}" "${out}/inputs/engtest.env"
 printf '%s\n' "${part}" > "${out}/inputs/part.txt"
+printf '%s\n' "${deterministic}" > "${out}/inputs/deterministic.txt"
 head="$(git -C "${ENGTEST_REPO}" rev-parse HEAD 2> /dev/null || echo unknown)"
 printf '%s\n' "${head}" > "${out}/inputs/repo-head.txt"
 git -C "${ENGTEST_REPO}" status --porcelain --untracked-files=no \
@@ -151,6 +169,7 @@ refuse_part2() {
   exit 2
 }
 
+heldout_dir=""
 if [[ "${part}" == 1 ]]; then
   features_dir="${out}/features"
   run_step extract "${ENGTEST_AION_MODULES}" "${ENGTEST_AION_PYTHON}" \
@@ -162,6 +181,23 @@ if [[ "${part}" == 1 ]]; then
     --device "${aion_device}" \
     --batch-size "${aion_batch}" \
     --purpose engineering-test
+  # The held-out set is a monitor, not part of the test: its failure is recorded and
+  # training goes on without it.
+  heldout_code=0
+  run_step extract-heldout "${ENGTEST_AION_MODULES}" "${ENGTEST_AION_PYTHON}" \
+    tools/u2_engtest/extract_aion_spectrum_features.py \
+    --dataset-root "${ENGTEST_DATASET_ROOT}" \
+    --aion-cache-dir "${ENGTEST_AION_CACHE_DIR}" \
+    --aion-revision "${ENGTEST_AION_REVISION}" \
+    --split development \
+    --output-dir "${out}/features-heldout" \
+    --device "${aion_device}" \
+    --batch-size "${aion_batch}" \
+    --purpose engineering-test || heldout_code=$?
+  printf '%s\n' "${heldout_code}" > "${out}/inputs/heldout-extract.txt"
+  if [[ "${heldout_code}" == 0 ]]; then
+    heldout_dir="${out}/features-heldout"
+  fi
 else
   first="${ENGTEST_OUTPUT_ROOT}/u2-engtest-${resume_job}"
   printf '%s\n' "${resume_job}" > "${out}/inputs/resume-job.txt"
@@ -171,13 +207,17 @@ else
     fi
   done
   for path in run/checkpoints/latest.json reference/run-reference.json \
-    features/manifest.json inputs/part.txt inputs/repo-head.txt inputs/engtest.env steps.tsv; do
+    features/manifest.json inputs/part.txt inputs/repo-head.txt inputs/engtest.env \
+    inputs/deterministic.txt steps.tsv; do
     if [[ -L "${first}/${path}" || ! -f "${first}/${path}" ]]; then
       refuse_part2 "the part-1 job has no ${path}"
     fi
   done
   if [[ "$(cat -- "${first}/inputs/part.txt")" != 1 ]]; then
     refuse_part2 "job ${resume_job} is not a part-1 job"
+  fi
+  if [[ "$(cat -- "${first}/inputs/deterministic.txt")" != "${deterministic}" ]]; then
+    refuse_part2 "job ${resume_job} used another determinism setting"
   fi
   if ! awk -F '\t' '$1 == "job" { n++; code = $2 } END { exit !(n == 1 && code == "0") }' \
     "${first}/steps.tsv"; then
@@ -190,6 +230,14 @@ else
     refuse_part2 "job ${resume_job} used another env file"
   fi
   features_dir="${first}/features"
+  # Score the held-out set only if part 1 extracted it cleanly.
+  if [[ ! -L "${first}/inputs/heldout-extract.txt" && -f "${first}/inputs/heldout-extract.txt" \
+    && "$(cat -- "${first}/inputs/heldout-extract.txt")" == 0 \
+    && ! -L "${first}/features-heldout" && -d "${first}/features-heldout" \
+    && ! -L "${first}/features-heldout/manifest.json" \
+    && -f "${first}/features-heldout/manifest.json" ]]; then
+    heldout_dir="${first}/features-heldout"
+  fi
   # Resume a copy, so part 1's outputs stay exactly as part 1 wrote them.
   cp -R -p -- "${first}/run" "${out}/run" || exit 4
   diff -r -q -- "${first}/run" "${out}/run" > /dev/null || exit 4
@@ -217,15 +265,39 @@ train=(
   --min-admitted "${min_admitted}"
   --deadline-unix "${deadline}"
   --deadline-margin-s "${margin_s}"
+  --checkpoint-every "${stop_at}"
+  --diagnostics-dir "${out}/diagnostics"
 )
+if [[ "${deterministic}" == 1 ]]; then
+  train+=(--deterministic)
+fi
+if [[ -n "${heldout_dir}" ]]; then
+  heldout_sha="$(sha256sum "${heldout_dir}/manifest.json" | cut -d ' ' -f 1)"
+  train+=(
+    --heldout-features-dir "${heldout_dir}"
+    --heldout-features-manifest-sha256 "${heldout_sha}"
+  )
+fi
 
 if [[ "${part}" == 1 ]]; then
+  part_args=(--label part-a --force-stop-after-step "${stop_at}" --reference-dir "${out}/reference")
+  if [[ -n "${heldout_dir}" ]]; then
+    # Most informative first, in case the deadline skips the rest: the trained
+    # reference, the untrained projector, then the cross-process probe at STOP_AT.
+    part_args+=(
+      --heldout-eval "reference:${steps}" --heldout-eval reference:0
+      --heldout-eval "run:${stop_at}" --heldout-eval "reference:${stop_at}"
+    )
+  fi
   run_step part-a "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
-    "${train[@]}" --label part-a --force-stop-after-step "${stop_at}" \
-    --reference-dir "${out}/reference"
+    "${train[@]}" "${part_args[@]}"
 else
+  part_args=(--label part-b --resume)
+  if [[ -n "${heldout_dir}" ]]; then
+    part_args+=(--heldout-eval "run:${steps}" --heldout-eval "run:${stop_at}")
+  fi
   run_step part-b "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
-    "${train[@]}" --label part-b --resume
+    "${train[@]}" "${part_args[@]}"
 
   run_step check "${ENGTEST_PARITY_MODULES}" "${ENGTEST_PARITY_PYTHON}" \
     tools/u2_engtest/verify_continuity.py \
