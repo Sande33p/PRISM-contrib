@@ -202,6 +202,31 @@ def _canonical(value: object) -> str:
         raise ValueError("value is not canonical JSON") from exc
 
 
+def _json_string_size(text: str) -> int:
+    r"""Return ``len(_canonical(text))`` for a string, without building any of it.
+
+    ASCII-only JSON keeps printable ASCII other than ``"`` and ``\`` (1 byte),
+    escapes those two and ``\b \f \n \r \t`` in 2 bytes, every other character
+    below U+10000 in 6 (``\uXXXX``) and every other one in 12 (a surrogate
+    pair), plus 2 quotes. Only one character is read at a time.
+    """
+    size = len(text) + 2
+    if text.isascii() and text.isprintable():
+        return size + text.count('"') + text.count("\\")
+    for char in text:
+        if char in '"\\\b\f\n\r\t':
+            size += 1
+        elif not " " <= char <= "~":
+            size += 5 if ord(char) < 0x10000 else 11
+    return size
+
+
+def _canonical_size(record: Mapping[str, str]) -> int:
+    """Return ``len(_canonical(record))`` for a string mapping, without building it."""
+    pairs = sum(_json_string_size(k) + _json_string_size(v) + 2 for k, v in record.items())
+    return pairs + 1 if record else 2
+
+
 def _sha256(*parts: bytes) -> str:
     digest = hashlib.sha256()
     for part in parts:
@@ -346,12 +371,20 @@ def _prefix_nbytes(rows: int, element_size: int, provenance_bytes: int) -> int:
 def _scratch_nbytes(physical_rows: int, element_size: int) -> int:
     """Bound the transient storage that admitting one prefix creates, from metadata.
 
-    It covers the validity copy (one byte per physical row), the source map
-    and its hashed bytes (8 + 8 per row), two gathered feature chunks (one
-    more for a device transfer), one finiteness chunk, four provenance
-    payloads (validated record, canonical JSON, parsed record and hashed
-    bytes, each at most 64 KiB) and 1 KiB of headers. Retained snapshot bytes
-    are charged separately. Interpreter object headers are not counted.
+    Per physical row it covers the validity copy (1 byte), a source map (8)
+    and 8 more for a copy made to hash it (a CPU map is hashed in place). It
+    covers two gathered 16-row feature chunks (a device gather and its CPU
+    transfer; the owner's copy moves each gathered chunk straight into its
+    charged destination) and one 16-row finiteness mask. It covers four 64 KiB
+    provenance payloads: the exact canonical size is checked before any value
+    is inspected or serialized, so the encoder's escaped pieces and growing
+    output (two to three times a text of at most 64 KiB), and later the text
+    with its hashed bytes, fit. The validated record only references the
+    caller's strings, and no content check copies a value: the hidden-state
+    check lowers 261 characters at a time, and the feature-identity comparison
+    re-encodes at most 512. 1 KiB covers headers and index chunks. Retained
+    snapshot bytes are charged separately. Interpreter objects (headers, the
+    record's table) are not counted.
     """
     chunk = _HASH_ROWS * U2_FEATURE_DIM
     return physical_rows * 17 + 2 * chunk * element_size + chunk + 4 * MAX_PROVENANCE_BYTES + 1024
@@ -403,13 +436,30 @@ def _prefix_digest(
             chunk = data.index_select(0, index)
         else:
             chunk = data[start : start + _HASH_ROWS]
-        digest.update(chunk.to("cpu").contiguous().reshape(-1).view(torch.uint8).numpy())
-    for part in (_tensor_bytes(source), provenance.encode()):
-        digest.update(len(part).to_bytes(8, "big") + part)
+        digest.update(chunk.to("cpu").contiguous().reshape(-1).view(torch.uint8).numpy().data)
+    # The length-prefixed source map and provenance are streamed, not joined
+    # into new bytes; a CPU source map is hashed in place.
+    positions = source.detach().to("cpu").contiguous().reshape(-1)
+    label = f"{positions.dtype}:{tuple(source.shape)}:".encode()
+    digest.update((len(label) + positions.numel() * positions.element_size()).to_bytes(8, "big"))
+    digest.update(label)
+    digest.update(positions.view(torch.uint8).numpy().data)
+    encoded = provenance.encode()
+    digest.update(len(encoded).to_bytes(8, "big"))
+    digest.update(encoded)
     return "sha256:" + digest.hexdigest()
 
 
-def _provenance_json(provenance: object, config: NativeConfigV1) -> str:
+def _provenance_json(provenance: object, config: NativeConfigV1) -> tuple[str, dict[str, str]]:
+    """Validate a provenance mapping; return its canonical JSON and validated record.
+
+    The record only references the caller's strings. Size is checked first:
+    the raw count stops the copy loop early, and the exact canonical size
+    (escapes take up to 12 bytes per character) is checked before any value
+    is inspected or serialized. The content checks copy no value, only short
+    windows of one, so an oversized record allocates no text and an admitted
+    one allocates only what the scratch allowance covers.
+    """
     if not isinstance(provenance, Mapping):
         raise ValueError("prefix provenance must be a mapping of strings")
     record: dict[str, str] = {}
@@ -421,18 +471,47 @@ def _provenance_json(provenance: object, config: NativeConfigV1) -> str:
         if total > MAX_PROVENANCE_BYTES:
             raise ValueError("prefix provenance exceeds 64 KiB")
         record[key] = value
-    missing = [name for name in PROVENANCE_FIELDS if not record.get(name, "").strip()]
+    if _canonical_size(record) > MAX_PROVENANCE_BYTES:
+        raise ValueError("prefix provenance exceeds 64 KiB")
+    # ``isspace`` tells what ``strip`` would leave, without copying the value.
+    missing = [name for name in PROVENANCE_FIELDS if not record.get(name) or record[name].isspace()]
     if missing:
         raise ValueError(f"prefix provenance lacks {', '.join(missing)}")
     modality = record["modality"]
-    if "hidden" in modality.lower():
+    if _mentions_hidden(modality):
         raise ValueError("caller-provided hidden states are not continuous prefixes")
     if modality not in config.admitted_modalities:
-        raise ValueError(f"prefix modality {modality!r} is not admitted")
-    text = _canonical(record)
-    if len(text) > MAX_PROVENANCE_BYTES:
-        raise ValueError("prefix provenance exceeds 64 KiB")
-    return text
+        # Admitted names are at most 64 characters; a kept error quotes no more.
+        shown = repr(modality[:64]) + ("..." if len(modality) > 64 else "")
+        raise ValueError(f"prefix modality {shown} is not admitted")
+    return _canonical(record), record
+
+
+def _mentions_hidden(text: str) -> bool:
+    """Return ``"hidden" in text.lower()`` without lowering more than 261 characters at once.
+
+    ``str.lower`` takes 12 scratch bytes per character of a non-ASCII string.
+    Only ASCII letters lower to the letters of "hidden" (U+0130 lowers to an
+    "i" and a combining dot, which no match can use; a capital sigma looks at
+    its neighbours but lowers to a Greek letter), so a match comes from six
+    consecutive characters, and windows that overlap by five find every one.
+    """
+    return any(
+        "hidden" in text[start : start + 261].lower() for start in range(0, len(text) or 1, 256)
+    )
+
+
+def _round_trips_to(provided: str, expected: str) -> bool:
+    """Return ``json.loads(_canonical(provided)) == expected`` within a few KiB.
+
+    The round trip changes a string only by merging surrogate code-point
+    pairs, so it keeps at least half of the characters: a ``provided`` longer
+    than twice ``expected`` differs without being encoded, and a shorter one
+    is encoded and parsed at no more than 12 bytes per character.
+    """
+    if len(provided) > 2 * len(expected):
+        return False
+    return json.loads(_canonical(provided)) == expected
 
 
 def _prefix_metadata(prefix: object, config: NativeConfigV1) -> tuple[ContinuousPrefixV1, int, int]:
@@ -467,25 +546,43 @@ def _prefix_metadata(prefix: object, config: NativeConfigV1) -> tuple[Continuous
     return prefix, rows, features.element_size()
 
 
-def _precheck_prefix(prefix: object, config: NativeConfigV1) -> tuple[int, Tensor, int, str]:
-    """Validate metadata, then mask and provenance, without copying features."""
+def _precheck_prefix(
+    prefix: object, config: NativeConfigV1
+) -> tuple[int, Tensor, int, str, dict[str, str]]:
+    """Validate metadata, then mask and provenance, without copying features.
+
+    Returns the physical rows, the validity copy, the valid rows, the
+    canonical provenance and its validated record (the caller's strings).
+    """
     checked, rows, _ = _prefix_metadata(prefix, config)
-    provenance = _provenance_json(checked.provenance, config)
+    provenance, record = _provenance_json(checked.provenance, config)
     mask = checked.valid.detach().to("cpu", copy=True)
     count = int(mask.sum())
     if count == 0:
         raise ValueError("a supplied prefix with no valid rows is rejected; pass None instead")
-    return rows, mask, count, provenance
+    return rows, mask, count, provenance, record
 
 
 def _snapshot_prefix(
     prefix: ContinuousPrefixV1, rows: int, mask: Tensor, provenance: str
 ) -> AdmittedPrefix:
+    """Copy the valid rows into one owned CPU destination, 16 rows at a time.
+
+    Besides the destination and the source map, which the snapshot charge
+    covers, at most one gathered 16-row chunk on the feature device (with its
+    index) or one 16-row finiteness mask is live at once, so a device gather
+    never coexists with a full CPU copy. On failure the partial destination
+    and chunk stay in this frame, for the caller's frame cleanup.
+    """
     source = mask.nonzero().flatten().contiguous()
     features = prefix.features.detach()
-    owned = features.index_select(0, source.to(features.device)).to("cpu").contiguous()
+    count = int(source.numel())
+    owned = torch.empty((count, U2_FEATURE_DIM), dtype=features.dtype, device="cpu")
+    for start in range(0, count, _HASH_ROWS):
+        index = source[start : start + _HASH_ROWS].to(features.device)
+        owned[start : start + _HASH_ROWS].copy_(features.index_select(0, index))
     # Finiteness is checked a chunk at a time, so its scratch stays bounded.
-    for start in range(0, int(owned.shape[0]), _HASH_ROWS):
+    for start in range(0, count, _HASH_ROWS):
         if not bool(torch.isfinite(owned[start : start + _HASH_ROWS]).all()):
             raise ValueError("valid prefix features must be finite")
     digest = _prefix_digest(prefix.sample_id, rows, owned, source, provenance)
@@ -505,7 +602,7 @@ def admit_prefix(
     """
     if type(config) is not NativeConfigV1:
         raise ValueError("config must be a NativeConfigV1")
-    rows, mask, count, provenance = _precheck_prefix(prefix, config)
+    rows, mask, count, provenance, _ = _precheck_prefix(prefix, config)
     if byte_limit is not None and byte_limit < _prefix_nbytes(
         count, prefix.features.element_size(), len(provenance)
     ):
@@ -962,7 +1059,7 @@ def prepare_native_batch(
         raise ValueError(f"native sequence length {size} exceeds {config.max_positions}")
     admitted = {
         key: _snapshot_prefix(prefix, rows, mask, provenance)
-        for key, (prefix, rows, mask, _count, provenance) in checked.items()
+        for key, (prefix, rows, mask, _count, provenance, _record) in checked.items()
     }
     return _assemble(owned, samples, admitted, config)
 
@@ -1071,11 +1168,18 @@ def _assemble(
     return dataclasses.replace(draft, digest=_native_batch_digest(draft))
 
 
+# Modules of the pinned remote-code LLaDA2-MoE source classes have no static types:
+# torch's ``Module.__getattr__`` stub types each of their attributes ``Tensor | Module``,
+# and ``_require`` cannot narrow. ``_build_plan`` and the ``_check_*`` gates admit their
+# structure at load time, so names holding them, or values read off them, are ``Any``.
+_SourceModule = Any
+
+
 def _linear(module: nn.Linear, hidden: Tensor) -> Tensor:
     return F.linear(hidden, module.weight, module.bias)
 
 
-def _rms_norm(module: nn.Module, hidden: Tensor) -> Tensor:
+def _rms_norm(module: _SourceModule, hidden: Tensor) -> Tensor:
     dtype = hidden.dtype
     value = hidden.to(torch.float32)
     variance = value.pow(2).mean(-1, keepdim=True)
@@ -1083,7 +1187,7 @@ def _rms_norm(module: nn.Module, hidden: Tensor) -> Tensor:
     return module.weight * value.to(dtype)
 
 
-def _rotary(rotary: nn.Module, hidden: Tensor, positions: Tensor) -> tuple[Tensor, Tensor]:
+def _rotary(rotary: _SourceModule, hidden: Tensor, positions: Tensor) -> tuple[Tensor, Tensor]:
     inv_freq = rotary.inv_freq[None, :, None].float().expand(positions.shape[0], -1, 1)
     inv_freq = inv_freq.to(hidden.device)
     device_type = hidden.device.type if hidden.device.type != "mps" else "cpu"
@@ -1118,12 +1222,12 @@ def _repeat_kv(hidden: Tensor, repeats: int) -> Tensor:
     return hidden.reshape(batch, heads * repeats, length, dim)
 
 
-def _mlp(module: nn.Module, hidden: Tensor) -> Tensor:
+def _mlp(module: _SourceModule, hidden: Tensor) -> Tensor:
     gate = F.silu(_linear(module.gate_proj, hidden))
     return _linear(module.down_proj, gate * _linear(module.up_proj, hidden))
 
 
-def _route(gate: nn.Module, hidden: Tensor) -> tuple[Tensor, Tensor]:
+def _route(gate: _SourceModule, hidden: Tensor) -> tuple[Tensor, Tensor]:
     """Source routing: FP32 gating, group-limited discrete top-k, scaled weights.
 
     Only the integer top-k indices are taken from the routing branch, so no
@@ -1178,7 +1282,9 @@ def _moe(layer: "_Layer", hidden: Tensor, observe: list[Tensor] | None) -> Tenso
     return routed
 
 
-def _attention(module: nn.Module, hidden: Tensor, mask: Tensor, cos: Tensor, sin: Tensor) -> Tensor:
+def _attention(
+    module: _SourceModule, hidden: Tensor, mask: Tensor, cos: Tensor, sin: Tensor
+) -> Tensor:
     batch, length, _ = hidden.shape
     heads, kv_heads = module.num_heads, module.num_key_value_heads
     qkv = _linear(module.query_key_value, hidden)
@@ -1272,21 +1378,21 @@ def _named(module: object, name: str) -> bool:
 
 
 def _check_linear(
-    module: object, out_features: int, in_features: int, bias: bool, name: str
+    module: _SourceModule, out_features: int, in_features: int, bias: bool, name: str
 ) -> None:
     _require(type(module) is nn.Linear, f"{name} must be nn.Linear")
     _require(tuple(module.weight.shape) == (out_features, in_features), f"{name} shape")
     _require((module.bias is not None) == bias, f"{name} bias")
 
 
-def _check_rms(module: object, width: int, name: str) -> None:
+def _check_rms(module: _SourceModule, width: int, name: str) -> None:
     _require(_named(module, "LLaDA2MoeRMSNorm"), f"{name} must be the source RMSNorm")
     _require(tuple(module.weight.shape) == (width,), f"{name} shape")
     eps = module.variance_epsilon
     _require(type(eps) is float and math.isfinite(eps) and eps > 0, f"{name} epsilon")
 
 
-def _check_mlp(module: object, hidden: int, intermediate: int, name: str) -> None:
+def _check_mlp(module: _SourceModule, hidden: int, intermediate: int, name: str) -> None:
     _require(_named(module, "LLaDA2MoeMLP"), f"{name} must be the source MLP")
     _check_linear(module.gate_proj, intermediate, hidden, False, f"{name}.gate_proj")
     _check_linear(module.up_proj, intermediate, hidden, False, f"{name}.up_proj")
@@ -1298,7 +1404,9 @@ def _check_mlp(module: object, hidden: int, intermediate: int, name: str) -> Non
     _require(silu, f"{name} activation must be SiLU")
 
 
-def _check_attention(module: object, cfg: Any, hidden: int, rope_dim: int, name: str) -> None:
+def _check_attention(
+    module: _SourceModule, cfg: Any, hidden: int, rope_dim: int, name: str
+) -> None:
     _require(_named(module, "LLaDA2MoeSdpaAttention"), f"{name} must be the source SDPA attention")
     heads, kv_heads = cfg.num_attention_heads, cfg.num_key_value_heads
     head_dim = getattr(cfg, "head_dim", None) or hidden // heads
@@ -1323,7 +1431,7 @@ def _check_attention(module: object, cfg: Any, hidden: int, rope_dim: int, name:
     _check_rms(module.key_layernorm, head_dim, f"{name}.key_layernorm")
 
 
-def _check_moe(module: nn.Module, block: object, cfg: Any, hidden: int, name: str) -> _Layer:
+def _check_moe(module: nn.Module, block: _SourceModule, cfg: Any, hidden: int, name: str) -> _Layer:
     _require(_named(block, "LLaDA2MoeSparseMoeBlock"), f"{name} must be the split MoE block")
     experts, gate, count = block.experts, block.gate, cfg.num_experts
     _require(type(experts) is nn.ModuleList and len(experts) == count, f"{name} experts")
@@ -1403,6 +1511,7 @@ def _check_profile(bound: BoundCheckpoint, config: NativeConfigV1) -> None:
 def _build_plan(bound: BoundCheckpoint, config: NativeConfigV1) -> _Plan:
     """Admit only the source split layout this functional composition reproduces."""
     _require(type(bound) is BoundCheckpoint, "a strict BoundCheckpoint is required")
+    model: _SourceModule
     model, spec = bound.model, bound.spec
     identity, cfg = spec.identity, model.config
     _require(_named(model, "LLaDA2MoeModelLM"), "model must be LLaDA2MoeModelLM")
@@ -1438,7 +1547,7 @@ def _build_plan(bound: BoundCheckpoint, config: NativeConfigV1) -> _Plan:
     heads = cfg.num_attention_heads
     head_dim = getattr(cfg, "head_dim", None) or hidden // heads
     rope_dim = int(head_dim * getattr(cfg, "partial_rotary_factor", 1.0))
-    inv_freq = getattr(rotary, "inv_freq", None)
+    inv_freq: _SourceModule = getattr(rotary, "inv_freq", None)
     _require(
         _named(rotary, "LLaDA2MoeRotaryEmbedding")
         and rotary.rope_type == "default"
@@ -1479,7 +1588,7 @@ def _build_plan(bound: BoundCheckpoint, config: NativeConfigV1) -> _Plan:
             f"{name} dtype or device differs from the bound specification",
         )
         _require(parameter.grad is None, f"{name} already carries a gradient")
-    boa = spec.special_token_ids.get("<answer>")
+    boa: Any = spec.special_token_ids.get("<answer>")  # an int once the gate below admits it
     _require(type(boa) is int and 0 <= boa < vocab, "BOA token")
     return _Plan(
         model,
@@ -1563,6 +1672,7 @@ class U2NativeForward:
             raise ValueError("a strict BoundCheckpoint is required")
         bound_checkpoint.verify_binding()
         self._plan = _build_plan(bound_checkpoint, config)
+        model: _SourceModule
         model, spec = bound_checkpoint.model, bound_checkpoint.spec
         for parameter in model.parameters():
             parameter.requires_grad_(False)
@@ -1574,12 +1684,13 @@ class U2NativeForward:
         self._frozen_digest = _sha256(_canonical(records).encode())
         self.identity: RuntimeIdentity = spec.identity
         self.capacity = min(config.max_positions, spec.max_position_embeddings)
+        prompt_vocab: Any = spec.prompt_vocab_size  # typed optional; _check_profile checked it
         self.tokens = SamplerTokens(
             boa=self._plan.boa_token_id,
             eoa=self.identity.eoa_token_id,
             mask=self.identity.mask_token_id,
             vocab_size=self.identity.vocab_size,
-            prompt_vocab_size=spec.prompt_vocab_size,
+            prompt_vocab_size=prompt_vocab,
         )
         provenance = bound_checkpoint.provenance
         self.binding: Mapping[str, str] = MappingProxyType(
@@ -1966,7 +2077,7 @@ def _complete(check: Callable[..., None], exc: BaseException) -> None:
         if hasattr(exc, "add_note"):  # Python 3.11+
             exc.add_note(note)
         else:  # Python 3.10: the same PEP 678 attribute, without display
-            exc.__notes__ = [*getattr(exc, "__notes__", ()), note]
+            vars(exc)["__notes__"] = [*getattr(exc, "__notes__", ()), note]
 
 
 def _project(projector: U2ContinuousProjector, features: Tensor) -> Tensor:
@@ -2023,7 +2134,7 @@ class U2NativeAdapter:
        running the runtime; after entry it is cooperative.
     6. A rejection raised by the canonical adapter releases the charge only when
        the last caller exits and no accepted, entered or ambiguous outcome
-       holds the binding.
+       holds the binding; the snapshot is dropped before the charge and ID.
 
     These are scoped invariants of the supported paths, not a rule about
     exception types: the canonical adapter can raise a ``ValueError`` about an
@@ -2142,12 +2253,16 @@ class U2NativeAdapter:
         """Check everything that needs no feature copy, inside the charged scratch."""
         plan = None
         if prefix is not None:
-            physical, mask, rows, provenance = _precheck_prefix(prefix, self._config)
+            physical, mask, rows, provenance, record = _precheck_prefix(prefix, self._config)
             nbytes = _prefix_nbytes(rows, prefix.features.element_size(), len(provenance))
             if nbytes > self._config.max_request_prefix_bytes:
                 raise ValueError("prefix exceeds the per-request storage bound")
-            record = json.loads(provenance)
-            if any(record[key] != value for key, value in self._feature_identity.items()):
+            # Compared as the canonical text would parse, without parsing all of
+            # it: each check encodes at most twice the adapter's 256 characters.
+            if any(
+                not _round_trips_to(record[key], value)
+                for key, value in self._feature_identity.items()
+            ):
                 raise ValueError("prefix feature identity differs from the adapter projector")
             plan = _PrefixPlan(prefix, physical, mask, rows, provenance, nbytes)
         rows = 0 if plan is None else plan.rows
@@ -2270,6 +2385,10 @@ class U2NativeAdapter:
                 elif outcome == "ambiguous":
                     binding.ambiguous = True
                 if binding.in_flight == 0 and not binding.held:
+                    # The snapshot ends before its charge and ID are released:
+                    # a kept exception, or a joined caller's frame, still
+                    # references the binding, but no longer its feature copy.
+                    binding.prefix = None
                     del self._bindings[request.request_id]
                     self._reserved_bytes -= binding.nbytes
 
