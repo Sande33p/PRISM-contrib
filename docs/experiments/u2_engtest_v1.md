@@ -1,12 +1,18 @@
 # U2 engineering test v1: projector-only training on one Aurora XPU tile
 
-**Status:** the two-job layout ran as jobs 9260742 (part 1, exit 0) and 9262160
-(part 2, exit 1). Training, the forced stop, the resume in a new job and the
-frozen-weight checks all worked. The continuity check failed its tolerances, but two
-runs that were never interrupted differ from each other by as much (see **Results of
-the two-job run**). The failure therefore measures XPU run-to-run noise, not a resume
-fault. Version 4 adds deterministic mode and held-out scores to measure that noise (see
-**Diagnostics (v4)**); it has not run yet.
+**Status:** version 4 ran as jobs 9266643 (part 1) and 9266965 (part 2) at commit
+40dfcf5, in deterministic mode, and both exited 0. The unchanged continuity check
+passed with every difference exactly zero, and the resumed run's checkpoints hold the
+same projector, optimizer and RNG bytes as the uninterrupted reference's (see **Results
+of v4**).
+
+Before that, the two-job layout ran as jobs 9260742 (part 1, exit 0) and 9262160 (part
+2, exit 1) with deterministic mode off. Training, the forced stop, the resume in a new
+job and the frozen-weight checks all worked. The continuity check failed its
+tolerances, but two runs that were never interrupted differ from each other by as much
+(see **Results of the two-job run**). That failure measured XPU run-to-run noise, not a
+resume fault, which is why version 4 adds deterministic mode and held-out scores (see
+**Diagnostics (v4)**).
 
 Earlier jobs: 9258197 was refused at admission before any training (see **U2** below),
 and 9258684 trained part-a and the resumed part-b, but its reference reached the
@@ -338,6 +344,49 @@ The pairs measure, on one fixed set:
 A held-out loss is an engineering diagnostic like the training loss. It supports no
 claim and does not change the PRI-36 hold.
 
+## Results of v4
+
+Jobs 9266643 and 9266965 ran at commit 40dfcf5, in BF16 on one tile, with
+`ENGTEST_DETERMINISTIC=1`. Both exited 0, using 0.81 and 0.57 node-hours. Job 2 ran on a
+different device of the same model. The comparison (PRI-50's frozen criterion v1) was
+fixed before job 1 was created, and the board recomputed every value below from a
+hash-verified copy of both jobs' outputs.
+
+| Quantity | Result | Tolerance |
+|---|---|---|
+| Micro-step losses outside tolerance | 0 of 64; every difference is exactly 0 | none |
+| Final projector distance, relative to the reference weights | 0 | ≤ 1% |
+| Final projector distance, relative to the reference's movement | 0 | ≤ 10% |
+
+- The continuity check, unchanged since v3, passed. Its in-job report is byte-identical
+  to the board's own run of the same checker.
+- All 64 micro-step losses are bitwise equal: part-a against the reference for steps
+  1–8, and part-b against it for steps 9–16.
+- At step 8 (part-a and the reference) and at step 16 (part-b and the reference), the
+  checkpoints hold byte-identical projector and AdamW states, RNG states (Python, NumPy,
+  torch CPU and device), step, data cursor and configuration. Only their labels differ.
+- The held-out score pairs that should match did, object by object: part-a's step 8
+  against the reference's step 8, the same part-a checkpoint scored again in job 2, and
+  part-b's step 16 against the reference's step 16.
+- The reference's token-weighted held-out loss was 4.40 at step 0, 4.04 at step 8 and
+  3.88 at step 16. Like the training loss, it is a diagnostic only.
+- All four deterministic switches were on in both jobs, and no operation warned that it
+  lacks a deterministic version. Zero warnings do not prove that every kernel is
+  deterministic.
+- The median step took 15.45 s (part-a), 15.56 s (reference) and 15.49 s (part-b), and
+  peak allocated device memory was 36.40, 36.40 and 36.11 GB.
+
+This is one resumed run against one uninterrupted reference. In deterministic mode,
+that resume reproduced the uninterrupted run exactly, across two processes and two
+devices. It does not show restart equivalence in general or that every kernel is
+deterministic, and the known v3 results shaped the criterion, so it is not an
+independent validation.
+
+Round 4 of the native path (07ad030), merged after these jobs, changes
+`src/backends/u2_native.py` and so the implementation digest in every projector
+manifest. Resuming from or scoring a v4 checkpoint is therefore refused under the
+merged tree, and rerunning or extending the v4 jobs needs commit 40dfcf5.
+
 ## Deviations from the requested design, and why
 
 1. **The extractor is standalone.** It mirrors the 935d2ba spectrum path, because that code is not on the PR4 branch and this change adds files only.
@@ -353,7 +402,8 @@ claim and does not change the PRI-36 hold.
 **Resources.** Two debug jobs, each one node for at most 1:00:00 walltime, on
 `ModCon`, with `filesystems=flare`. Add `home` if any input lives in home. Job 2 is
 submitted after job 1 ends with status 0. Jobs 9260742 and 9262160 used 0.57 and 0.39
-node-hours; the hard cap is 1.0 each (2.0 for the test).
+node-hours, and v4's jobs 9266643 and 9266965 used 0.81 and 0.57 (48 and 34 minutes);
+the hard cap is 1.0 each (2.0 for the test).
 
 **Version 4 adds**, in BF16 at the measured speed: about a minute for the held-out
 extraction, about 80 s for the held-out data plan (100 new captions), and 2–3 minutes
@@ -361,10 +411,11 @@ per held-out score, four in job 1 and two in job 2. Job 1 then needs about 40 mi
 and job 2 about 30. The reference's data plan should take seconds instead of about
 343 s, because the codec keeps the encodings part-a's plan accepted.
 
-Deterministic mode slows each step by a factor not yet measured. As the slowdown
-grows, the deadline first costs held-out scores, which are skipped without failing the
-job. If a step became more than about 4 times slower, the reference itself could not
-finish in job 1: a deadline stop, exit 3, which job 2 refuses.
+Deterministic mode did not slow training measurably: in v4's jobs the median step took
+15.45–15.56 s, against 15.5 s in job 9258684 with it off. A slower step would first
+cost held-out scores, which are skipped without failing the job. If a step became more
+than about 4 times slower, the reference itself could not finish in job 1: a deadline
+stop, exit 3, which job 2 refuses.
 
 **Time estimates**, from job 9258684:
 
