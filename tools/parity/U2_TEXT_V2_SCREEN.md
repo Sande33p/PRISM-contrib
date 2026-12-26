@@ -1,7 +1,12 @@
 # U2 BF16 first-step screen (protocol v2.1): qualification, runtime account, operations
 
-**Status.** Candidate package, revision 3, for Evaluation's re-review and the v2.1 freeze
-check.
+**Status.** Candidate package, revision 4, for Evaluation's re-review and a new v2.1
+freeze.
+- **Revision 3** (`152c4c7`) was frozen by Evaluation on 2026-12-23. Revision 4 changes
+  the driver and the scorer, so that freeze does not cover it. The operational addendum
+  is reissued a second time, with the new hashes and the evidence sync.
+- **Copilot's review** of revision 3, on PR #13, made 16 comments. Revision 4 resolves 14
+  of them; the other two are answered without a change.
 - **Review r2** of revision 2 (`21f507a`) requested changes, findings R2-1 to R2-4, and
   did not adopt addendum A1.
 - **Review r1** of revision 1 (`4f43a8a`) requested changes, findings F1–F5.
@@ -11,7 +16,9 @@ This is not a result. It awards no acceptance, freezes nothing and authorizes no
 neither the driver nor the scorer can self-award acceptance.
 
 **Builder.** A Claude Code session acting for the board user, in an isolated clone on
-branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pushed.
+branch `u2-v2-first-step-screen`. The builder is not the reviewer. The branch is on the
+fork as PR #13, open and not merged; revision 4 is added to that branch. Nothing is
+merged.
 
 **Base.** Fork main `be18440a0737fd72ca44107c504a6c8e0e900f89` (tree
 `0b70373519440cd2866502268bf9f5cd240e3af4`).
@@ -23,11 +30,11 @@ branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pu
 
 | File | SHA256 | Lines |
 |---|---|---|
-| `tools/parity/u2_text_v2.py` (observer, driver) | `6702e50f83464a9c1d398beafbc65a7d1a928b61d9868fd7b70fb3ef3e9eef22` | 1204 |
-| `tools/parity/u2_text_v2_score.py` (scorer) | `53096457fadd49fd80e3108627355b62250630c5da70d6d7a5ca04692162d3b6` | 2203 |
-| `tests/test_u2_text_v2_observer.py` | `312d1d343fc4fb01443eabc9dde2ef71ebd7f22c51d7a2b9d661939e0af48479` | 1548 |
-| `tests/test_u2_text_v2_scorer.py` | `d35536f3ac23f014a5befa957ea28d19ac163d38a0bfa876635f29ba1a3a0475` | 604 |
-| `tools/parity/U2_TEXT_V2_ADDENDUM.md` (operational addendum, draft A1, reissued) | `d40770a4bcc9c794b2df5c38677a918976111c872d230b2dd76152c2a79ad9e0` | 254 |
+| `tools/parity/u2_text_v2.py` (observer, driver) | `db9ab8e9bbc4295c7b42c4904fad5329bcc4463e38b18504a729a0d4ec908b2c` | 1268 |
+| `tools/parity/u2_text_v2_score.py` (scorer) | `05de322bcc69746d742cf96902814c62c68771a9c36a0630a3bf61a36645e8bd` | 2315 |
+| `tests/test_u2_text_v2_observer.py` | `de13acc8821e8a7ee46a4b49a00bcf43308a80edfb0452efd9156a8601d0dcf2` | 1717 |
+| `tests/test_u2_text_v2_scorer.py` | `403c0e93d4b3cf02224254354eb1d9094334f83c790b2e51de7a0bed6b1ff1ad` | 768 |
+| `tools/parity/U2_TEXT_V2_ADDENDUM.md` (operational addendum, draft A1, second reissue) | `12654b30cc1ec96a7f020b6c060b1530c95eeaee22674bbfb69df04eb010c887` | 270 |
 
 **Frozen inputs,** checked byte-identical by a test:
 - `tools/parity/u2_text.py` (v1 evaluator):
@@ -67,6 +74,19 @@ branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pu
   - the device is not an explicit `xpu:N`;
   - new in revision 2: torch lacks one of the nine global module hook registries the
     screen records. This is checked before the checkpoint loads.
+- **Unavailable inputs are missing evidence** (new in revision 4). These refusals are
+  `EvidenceError`s, so UNRESOLVED (exit 2); revision 3 recorded them as driver failures,
+  so FAIL:
+  - a run context that is not a well-formed JSON object;
+  - staging that cannot be judged: an artifact root that is not a directory, a manifest
+    that is not a regular file, or a file the trusted manifest lists that is absent.
+    `verify_staged` checks this only after `verify_manifest` has refused, and the
+    absence decides even where a present file also differs, as after an interrupted
+    copy.
+
+  A staged input observed to differ is still a driver failure, so FAIL: a different
+  manifest SHA256, checkpoint identity, unlisted file or file hash. Observed allocation
+  and binding mismatches are unchanged.
 - **Output directory.** The driver refuses an output directory that overlaps an input, or
   that already holds any of these:
   - a result, a manifest or an evidence-suffixed file;
@@ -80,6 +100,12 @@ branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pu
   - the receipt (schema 2) records when the evidence was durable, `evidence_written_s`;
   - the completion cutoff is a confirming check once the receipt is durable. A late clock
     read or a recorded signal there withdraws the receipt, by atomic replacement.
+
+  New in revision 4: each evidence file is fsynced as it is hashed for the manifest,
+  before `result.json` is written. v1's writers sync only the events journals; they close
+  the logits, mask and confidence files and the traces unsynced. Before this, a confirmed
+  receipt could name evidence that a node failure loses. A failed sync raises, which
+  leaves the marker and no `result.json` or receipt.
 
   The receipt, the cutoff, what they guarantee and the signal handling are specified in
   the addendum, section 2.
@@ -122,6 +148,10 @@ branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pu
     artifact list and verify.
 - **Absent is UNRESOLVED.** A field or file that was not recorded, is null, is unlisted or
   is unreadable is missing evidence, never FAIL.
+  - New in revision 4: this now also holds for a null forward record and a null capture,
+    which were FAIL, and for a null `schedule` or `stage_times`, which went unflagged.
+  - A capture label or RNG-receipt label that is not text is FAIL; revision 3 crashed on
+    one that was a list or an object.
 - **Recorded but wrong is FAIL.** Each of these mismatches fails:
   - **Frozen identities.** Twelve are compared field by field with their frozen values:
     the checkpoint repository, revision, variant and asset manifest; the oracle revision
@@ -140,6 +170,20 @@ branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pu
 - **The runtime's RNG receipts are required.** `seed_and_rng_state_hashes` holds one per
   capture, and each must agree with its capture's own receipt. A missing receipt is
   UNRESOLVED, and a differing one is FAIL.
+  - New in revision 4: every copy is checked, in order. First its label, then the format
+    and frozen seed that a capture's receipt must have, then agreement with its capture.
+    A copy that lacks a field is UNRESOLVED.
+  - A contradicting copy is FAIL even where another copy with the same label agrees, and
+    a copy for no capture still needs the frozen seed and format.
+  - Revision 3 compared copies on shared fields only, and the last copy with a label hid
+    the others.
+- **The PRISM control receipt's runtime identity** (new in revision 4) is checked field by
+  field against the six `RuntimeIdentity` fields, the same specification as the bound
+  identity at the start.
+  - An absent or null field is UNRESOLVED.
+  - A malformed field, a field outside the identity, or a value that differs from the
+    bound identity is FAIL.
+  - Revision 3 compared shared fields only, so an empty identity was accepted.
 - **Diagnostics are required and recomputed** from the verified logits and candidate
   files. These are `argmax_ties`, `diagnostic_candidate_ids`, `near_tie_margins.argmax`,
   `near_tie_margins.selection_boundary` and `selection_boundary_ties`.
@@ -161,9 +205,18 @@ branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pu
   - **The record:** it must hash to `run_context.sha256`, and `run_context.values` must
     agree with it. Its protocol revision and body must be v2.1's. A record naming a
     scorer other than the executing one is a tool mismatch, so UNRESOLVED.
+  - **The copy in `run_context.values`** (new in revision 4) is compared with the record
+    field by field, at every depth, and null-aware.
+    - A field only the copy has, or a value where the record has null, is FAIL, and the
+      finding names the fields.
+    - A field the copy lacks, or leaves null, is UNRESOLVED.
+    - Revision 3 skipped nulls, so a null job ID in the copy was not flagged.
   - **Must equal the record (FAIL otherwise):** the ten admitted identities, the three
     admitted runtime fields, and the observed allocation (job ID and modules).
-  - **No record, or an unreadable one:** UNRESOLVED.
+  - **No record, or an unreadable one:** UNRESOLVED. New in revision 4: an unreadable
+    record (absent, a directory or over 8 MiB) no longer stops the CLI before scoring.
+    The evidence is scored, `admission record unreadable: <error type>` is recorded as
+    missing, and a verified FAIL stands.
   - **The driver's own score:** it is computed with the run context the driver read. The
     independent re-score must use the packet's record.
 - **Evidence kinds.**
@@ -181,6 +234,10 @@ branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pu
     They hold back only the findings that rest on an affected file, which are moved to
     `fail_findings_on_unverified_evidence`. A problem with the manifest itself holds back
     all findings.
+  - **The report lists the files** (new in revision 4). `fail_evidence`, at the top level
+    and in each case, gives every failure finding with its sorted files and whether all
+    of them verified. The `fail` and `fail_findings_on_unverified_evidence` text lists
+    are unchanged.
 - **CLI:** `u2_text_v2_score.py --evidence-dir DIR --output FILE [--admission-record FILE]
   [--external-file NAME ...]`.
   - **Order of checks:** it first verifies every manifest entry: each file's size and
@@ -189,6 +246,15 @@ branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pu
     It then checks the receipt: its hashes (integrity), then that it is confirmed,
     schema 2, complete in time, unsignalled, not withdrawn, and has possible times that
     `result.json` records (a pass drops to UNRESOLVED; new in revision 3, R2-1).
+  - **New in revision 4,** two of these checks:
+    - An entry in `result.json`'s artifact list without a text `relative_path`, or one
+      repeating a name, is the integrity problem `artifact list mismatch: result.json:
+      invalid entry …`. Every finding rests on `result.json`, so all are held back.
+      Revision 3 crashed on a name that was a list or an object.
+    - A hash the receipt does not record, or records as null, is a completion problem: no
+      pass, but no integrity problem, so a verified FAIL stands. Revision 3 reported it
+      as a mismatch, an integrity problem that held back every finding. A recorded hash
+      that differs is still an integrity problem.
   - **Files in DIR:** a file outside the manifest is an integrity problem unless it is
     named with `--external-file`. The CLI refuses an output file or admission record
     inside DIR.
@@ -196,7 +262,9 @@ branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pu
     `embedded_status_matches` (status and outcome), `external_files` and `unlisted_files`.
     New in revision 3 (R2-4): the report is written once, with exclusive create, and
     fsynced. An existing report is never replaced. A write that fails leaves no partial
-    file, prints the error and exits 2.
+    file, prints the error and exits 2. New in revision 4: the report's directory is
+    fsynced too, inside the same cleanup, so its new entry is durable before the CLI
+    exits. A failed directory sync removes the report and exits 2.
   - **Exit codes:** the driver's. An internal error exits 2, and synthetic evidence never
     exits 3.
 
@@ -223,19 +291,35 @@ branch `u2-v2-first-step-screen`. The builder is not the reviewer. Nothing is pu
 - real checkpoint loading and full-verification timing;
 - PBS, PALS and the watchdog.
 
-**Results.** On the hashes in section 1. Local CPU with OMP/MKL/OpenBLAS at 2 threads,
-Python 3.10.19, torch 2.9.1, pytest 9.0.1. Each run had a fresh `--basetemp` and
-`-o tmp_path_retention_policy=failed`, under the resource guard of section 4:
+**Results.** Revision 4's run is on the hashes in section 1, and revision 3's on that
+revision's. Local CPU with OMP/MKL/OpenBLAS at 2 threads, Python 3.10.19, torch 2.9.1,
+pytest 9.0.1. Each run had a fresh `--basetemp` and `-o tmp_path_retention_policy=failed`,
+under the resource guard of section 4:
 
 | Run | Result | Time and memory |
 |---|---|---|
+| revision 4: the two v2 files, `U2_PHASE_B_RESULT` set | 170 passed, none skipped | 96.2 s (deletion sweep 71.3 s); 2.6 CPU-min; max RSS 0.63 GB; scratch growth 16 MB (section 4) |
 | revision 3: the two v2 files, `U2_PHASE_B_RESULT` set | 160 passed | 89.6 s (deletion sweep 67.6 s); 2.4 CPU-min; max RSS 0.81 GB; scratch peak 16 MB |
 
-- **The v2 files hold 160 tests:** 52 observer and 108 scorer. Revision 2 had 44 and 79.
-- **Not re-run in revision 3:** the 8 v1 files and `test_u2_checkpoint.py`.
+- **The v2 files hold 170 tests:** 56 observer and 114 scorer. Revision 3 had 52 and 108,
+  and revision 2 had 44 and 79.
+- **Negative control** (new in revision 4). The 10 new tests were run against revision
+  3's code (`152c4c7`) with revision 4's test files, and all 10 failed (1.0 s).
+  - **Seven failed on the defect they target:** an unhashable artifact name (a
+    `TypeError`); an unrecorded receipt hash reported as a mismatch; the CLI stopping
+    with exit 2 on an absent admission record; a null run-context copy unflagged; a null
+    forward record scored FAIL; evidence files not synced; and a malformed run context
+    recorded as a driver failure, exit 1.
+  - **Three failed because they call functions revision 4 adds:** `fail_evidence`,
+    `sync_directory` and `verify_staged`.
+- **Lint.** `ruff check` and `ruff format --check` pass on the four changed Python files.
+  mypy was not run: the project configures it for `src/` only, which this branch does not
+  change.
+- **Not re-run in revisions 3 and 4:** the 8 v1 files and `test_u2_checkpoint.py`.
   - Their bytes, and everything they import, are unchanged since `21f507a`. This
     branch only adds six files, and nothing outside the two v2 test files imports the v2
-    modules.
+    modules. Revision 4's driver imports one more name, `VerifiedFiles`, from the
+    unchanged `src/backends/u2_checkpoint.py`.
   - At `21f507a` they passed. Run together with the v2 files, v2 first, the 10 files gave
     732 passed and 107 subtests: 609 from the v1 files, as when run alone in revision 1,
     so there were no order effects. `test_u2_checkpoint.py` gave 111 passed and 2 skipped.
@@ -260,8 +344,8 @@ Python 3.10.19, torch 2.9.1, pytest 9.0.1. Each run had a fresh `--basetemp` and
   (`407dcd5012f37c9f5d81781c783bf67a4080d83b9c509cfe80af9354d14ff301`) and reproduces all
   four B constants exactly. It skips without the env var. No archive data is committed.
 
-**Scenarios, observer and driver.** Revision 2's additions are marked *new*, and
-revision 3's *r3*.
+**Scenarios, observer and driver.** Revision 2's additions are marked *new*, revision
+3's *r3* and revision 4's *r4*.
 - **The probe:**
   - Each actual generator stops after its first step.
   - The O0 and P0 first forwards match the v1 runner's first calls.
@@ -310,6 +394,16 @@ revision 3's *r3*.
   - *r3:* a null selection boundary on every capture, or a null boundary value on one
     capture, is UNRESOLVED. A string, boolean, NaN, infinite or list value, or a record
     that is a list, is FAIL.
+  - *r4:* each of these is UNRESOLVED:
+    - a null forward record, capture, `schedule`, `stage_times` or RNG-receipt label;
+    - an RNG receipt holding only its label, or with a null seed;
+    - a PRISM receipt identity that is empty or lacks `vocab_size`.
+  - *r4:* each of these is FAIL:
+    - a forward record that is the string `"x"`;
+    - a capture or RNG-receipt label that is a list;
+    - a contradicting RNG receipt ahead of the agreeing one;
+    - an extra RNG receipt, for no capture, with seed 7;
+    - a PRISM receipt identity with an extra field, or one that is a string.
 - **Admission record,** *new*: no record, an empty record, a non-object, non-JSON, or
   bytes off by one space: UNRESOLVED. A changed commit, tree, job ID, allocation,
   modules, protocol body, addendum or observer hash: FAIL. A record missing a field:
@@ -337,6 +431,8 @@ revision 3's *r3*.
     - a kill between the receipt write and the check leaves a receipt that still claims
       completion, but also the marker. The re-score is UNRESOLVED, with no integrity
       problem.
+  - *r4:* every evidence file is fsynced as it is hashed. With that sync failing,
+    finalization raises and leaves the marker, with no `result.json` and no receipt.
 - **Re-score and integrity:**
   - An independent CLI re-score reproduces the embedded outcome.
   - *New:* without the admission record nothing binds the launch identities.
@@ -359,6 +455,16 @@ revision 3's *r3*.
     unchanged. *r3:* so is a stale marker or withdrawal file alone.
   - *New:* an unrecordable hook registry is refused before the checkpoint loads.
   - Output inside an input is refused.
+  - *r4:* staging, on a synthetic two-file checkpoint.
+    - A complete staging verifies.
+    - These are an `EvidenceError`: an absent manifest; an absent root; a listed file
+      absent while another file differs; a listed source file absent.
+    - These are a `CheckpointError`: a different manifest SHA256, an unlisted file, a
+      changed file.
+  - *r4:* through `execute`, each recorded and scored:
+    - a malformed run context: UNRESOLVED, exit 2;
+    - an absent source manifest: UNRESOLVED, exit 2;
+    - a different source manifest: FAIL, exit 1.
 
 **Scenarios, scorer.**
 - **Threshold regimes:** all three: floor, proportional and cap.
@@ -388,6 +494,21 @@ revision 3's *r3*.
   candidate file as well. With no boundary (quota 0 or all candidates), only null agrees.
 - *r3:* **A report that is not delivered:** an existing report (left unchanged), a failed
   fsync or a missing directory each exit 2 and leave no partial file.
+- *r4:* **The report's directory** is synced after the report. A failed directory sync
+  exits 2 and leaves no report.
+- *r4:* **What each failure rests on:** `fail_evidence` lists each failure with its files
+  and whether they verified, at the top level and in each case. A finding held back by a
+  receipt mismatch is listed as unverified, and an unscored result lists none.
+- *r4:* **The artifact list:** an entry whose `relative_path` is a list or an object, an
+  entry that is a string, or a repeated entry is one integrity problem on `result.json`,
+  not a crash, and it holds a FAIL back as UNRESOLVED.
+- *r4:* **An unrecorded receipt hash** (null or absent, for either file) is a completion
+  problem, not an integrity problem; a recorded hash that differs is still a mismatch.
+  Through the CLI, a FAIL stands beside it, with exit 1.
+- *r4:* **An unreadable admission record** (absent, a directory, or over 8 MiB): the
+  evidence is still scored, a FAIL stands with exit 1, and the reason is recorded.
+- *r4:* **The run-context copy:** a null, missing or partial value is UNRESOLVED. A
+  different or extra value is FAIL, with one finding naming the fields.
 - *New:* every required field is checked against a frozen value or a format.
 - **No pass candidate** unless the evidence is measured and complete.
 - **Frozen constants** match the fixture (*new:* including its checkpoint block), the
@@ -414,6 +535,45 @@ revision 3's *r3*.
    agrees with its capture. One is added.
 
 ## 3. Reviews: resolutions
+
+**Copilot's review of revision 3** (`152c4c7`), on PR #13: 16 inline comments. Each is
+named by its file and line at `152c4c7`. Fourteen are resolved:
+
+| Finding | Change | Tests |
+|---|---|---|
+| `u2_text_v2.py:1164`: every `CheckpointError` is a driver failure, so FAIL, including an unparseable run context or an absent artifact root or manifest | `read_context` raises `EvidenceError` for a run context that is not a well-formed JSON object. `verify_staged` wraps both `verify_manifest` calls: when one refuses, `unstaged` looks again, and an artifact root that is not a directory, a manifest that is not a regular file or an absent listed file is an `EvidenceError`, so UNRESOLVED. Otherwise the `CheckpointError` stands: a different manifest SHA256, identity, unlisted file or file hash is FAIL | `test_unavailable_staging_is_missing_evidence_and_a_different_input_fails`, `test_execute_records_unavailable_staging_as_unresolved` |
+| `u2_text_v2.py:747`: the v1 writers do not fsync the logits, masks, confidence files or traces, so a confirmed receipt could name evidence a crash loses | `artifact_records` fsyncs each evidence file as it hashes it, before `result.json` is written. A failed sync raises, leaving the marker and no receipt | `test_each_evidence_file_is_synced_before_the_receipt_names_it` |
+| `u2_text_v2_score.py:1057`: a null entry in `calls` is FAIL | A null forward record is missing evidence; a non-null record of the wrong form is still FAIL | `test_null_records_are_unresolved_and_malformed_labels_fail` |
+| `u2_text_v2_score.py:1274`: an empty or partial PRISM receipt identity passes, since only shared keys are compared | The identity is checked field by field against the six `RuntimeIdentity` fields (`RUNTIME_IDENTITY_SPEC`, shared with the start identity): absent is UNRESOLVED; malformed, extra or differing is FAIL | the same test |
+| `u2_text_v2_score.py:1645`: RNG receipt copies are compared on shared fields only; a list label crashes the re-score | Each copy is checked in order: its label first (null UNRESOLVED, not text FAIL), then `check_rng`'s format and frozen seed, then agreement with its capture. A copy for no capture is still checked, and a later copy no longer hides an earlier one | the same test |
+| `u2_text_v2_score.py:1677`: a null capture is FAIL | A null capture is missing evidence; a non-null capture that is not a record is still FAIL | the same test |
+| `u2_text_v2_score.py:1682`: a capture label that is a list or an object crashes the scorer | A label that is not text is FAIL, checked before it is used as a key | the same test |
+| `u2_text_v2_score.py:1742`: a null `schedule` or `stage_times` passes | Each is missing evidence when null | the same test |
+| `u2_text_v2_score.py:1799`: null values in the run-context copy are accepted | `_copy_differences` compares the copy with the admission record recursively and null-aware: a field only the copy has, or a value where the record has null, is FAIL, naming the fields; a field the copy lacks or leaves null is UNRESOLVED | `test_a_null_or_partial_run_context_copy_is_incomplete_never_a_match` |
+| `u2_text_v2_score.py:1929`: the report lists finding texts only, not the files each rests on | `fail_evidence`, at the top level and in each case: each failure finding, its sorted files and whether all of them verified. The text lists are kept | `test_each_failure_lists_the_files_it_rests_on` |
+| `u2_text_v2_score.py:2002`: an artifact-list name that is a list or an object crashes `load_evidence` | Each entry is checked before it is a key. One without a text name, or a repeated one, is an integrity problem on `result.json` | `test_an_invalid_artifact_list_entry_is_an_integrity_problem_not_a_crash` |
+| `u2_text_v2_score.py:2038`: an absent or null receipt hash is an integrity mismatch, which holds back a verified FAIL | An unrecorded hash is a completion problem; only a recorded hash that differs is an integrity problem | `test_an_unrecorded_receipt_hash_is_incomplete_never_a_mismatch` |
+| `u2_text_v2_score.py:2155`: the report's directory entry is not fsynced | `write_report` fsyncs the directory inside the same cleanup: a failed sync removes the report and exits 2 | `test_a_report_is_delivered_only_once_its_directory_entry_is_synced` |
+| `u2_text_v2_score.py:2172`: an absent or unreadable `--admission-record` stops the CLI before scoring, with no report | An unreadable record is unavailable: the evidence is scored, the reason is recorded as missing, and a verified FAIL stands | `test_an_unreadable_admission_record_is_unavailable_and_the_evidence_still_scored` |
+
+**Not changed,** two comments. Either would change the frozen evidence rule, so each is
+left for Evaluation to request:
+- **`u2_text_v2_score.py:471`: treat the autocast `unavailable` form as missing.** The
+  form records a torch that cannot report a device's autocast state. It was part of the
+  evidence rule reviewed in revisions 1 to 3. The local torch 2.9.1 answers both queries
+  the driver makes, `torch.is_autocast_enabled("xpu")` and
+  `torch.get_autocast_dtype("xpu")`, without an XPU. Phase B ran on a later torch
+  (`2.10.0a0`), so an admitted run is expected to record the state itself. Where the form
+  does appear, it stays in the evidence for the reviewer to see. The comparison between
+  paths does not catch it: it compares only the fields both records have, here
+  `device_type`.
+- **`u2_text_v2_score.py:1754`: check the stage order and the `path_end` marks.** The
+  scorer checks the addendum's stage rule (its section 1): each required stage recorded,
+  times not decreasing, each stage within its deadline, every path admitted before
+  2700 s. It also requires the `path_start` marks to name the captures, in order.
+  Neither the protocol nor the addendum defines a stage order or a `path_end` rule. The
+  reviewed driver writes the journal in program order, and each path's evidence is its
+  capture, whose labels, order and count `check_session` checks.
 
 **Review r2,** of revision 2 (`21f507a`):
 
@@ -482,6 +642,9 @@ authoritative substitutes stay mandatory; they do. Revision 3 now checks one of 
   gated tensors are sidecars and are not affected. The synthetic non-finite-logits test
   scores the session in memory and does not exercise this write. This predates revision 3
   and errs toward no outcome, never toward a pass.
+- **Two Copilot comments not adopted** (above). The autocast `unavailable` form is
+  accepted as a recorded form, and the stage journal's order and `path_end` marks are not
+  checked. Either is a change to the frozen evidence rule if Evaluation asks for it.
 - **What the synthetic tests cannot reach:** XPU numerics, checkpoint loading, PBS, PALS
   and the real watchdog. They are qualification only.
 
@@ -516,10 +679,14 @@ per-path full verification.
   vary between jobs.
 - Under v1's schedule (setup ≤ 900 s), Phase B's measured 864 s would have left 36 s (4%).
   The addendum's setup deadline is 2100 s.
+- Revision 4 adds one fsync per evidence file to finalization: the 48 capture files and
+  the session journal, about 7.7 MB in all. This is not measured on Aurora's storage, and
+  the 15 s finalize allocation was not re-derived for it.
 
 **Storage.** Measured on revision 2. Revision 3 changes only the receipt, now schema 2,
 and adds an in-progress marker that is removed on completion. A withdrawal replaces the
-receipt rather than adding a file.
+receipt rather than adding a file. Revision 4 adds no file; the embedded score's
+`fail_evidence` adds one short entry per failure finding to `result.json`.
 
 | Item | Bytes | Basis |
 |---|---|---|
@@ -543,14 +710,16 @@ other than the synthetic model's. The limits are cumulative across revisions: 30
 | Evaluation, review r1 qualification | 21.46 s | 33.52 s | as restated in review r2 |
 | Evaluation, review r2 qualification | 86.64 s | 134.94 s | review r2 |
 | builder, revision 3: four guarded runs | 204.2 s | 323.7 s | measured: a targeted run (21.4 s, 32.2 CPU-s); a full v2 run (90.0 s, 144.0 CPU-s) before the R2-3 every-pair extension; that extension's targeted run (2.8 s, 3.6 CPU-s); the final run of section 2 (90.0 s, 144.0 CPU-s) |
-| **cumulative** | **1332.3 s (22 min 12 s)** | **1914.2 s (31.9 CPU-min)** | revision 1's share is an estimate, so this is too |
+| Evaluation, review r3 qualification | 91.65 s | 143.06 s | review r3, the final review of revision 3 |
+| builder, revision 4: three guarded runs | 123.1 s | 194.1 s | measured: a targeted run (24.7 s, 37.6 CPU-s); the negative control of section 2 (1.5 s, 1.7 CPU-s); the final run of section 2 (96.8 s, 154.8 CPU-s) |
+| **cumulative** | **1547.0 s (25 min 47 s)** | **2251.3 s (37.5 CPU-min)** | summed from the unrounded figures; revision 1's share is an estimate, so this is too |
 
-- **Left:** 467.7 s wall and 28.1 CPU-min. The builder stopped with 240 s of wall in
-  reserve for Evaluation's re-qualification; one full run of the two v2 files takes
-  about 90 s and 2.4 CPU-min.
-- **Enforcement in revision 3.** Every run went through a builder-side guard script, kept
-  outside the repository. Before starting, it refused a run that the ledger could not
-  afford, keeping the reserve. Each run got:
+- **Left:** 253.0 s wall and 22.5 CPU-min, for Evaluation's re-qualification of
+  revision 4, above the 240 s wall reserve kept for it. One full run of the two v2 files
+  now takes about 97 s and 2.6 CPU-min, so the wall left covers two full runs, not three.
+- **Enforcement in revisions 3 and 4.** Every run went through a builder-side guard
+  script, kept outside the repository. Before starting, it refused a run that the ledger
+  could not afford, keeping the reserve. Each run got:
   - a fresh `--basetemp` and `TMPDIR` inside the scratch area;
   - `-o tmp_path_retention_policy=failed`, so pytest deletes each passing test's
     directory;
@@ -559,7 +728,17 @@ other than the synthetic model's. The limits are cumulative across revisions: 30
   - deletion of its directory afterwards, and its measured wall, CPU (the guard's own
     included), memory and scratch appended to the ledger.
 
-  No run was killed. The peak scratch was 23 MB, and 16 MB in the final run.
+  No run was killed. In revision 3 the peak scratch was 23 MB, and 16 MB in the final
+  run. In revision 4 the runs added 16–24 MB. The scratch area also held 0.58 GB of
+  staging copies from the engineering-test work, which the guard's poll counted, so at
+  the highest peak (0.60 GB) the 900 MiB kill threshold left about 0.34 GB.
+- **A guard defect in revision 4.** The guard's running total left out Evaluation's r3
+  entry, which its ledger holds apart from the builder's runs. Its allowances were
+  therefore set against a total 91.6 s short: 1332.3 s used at the start of revision 4,
+  not 1424.0 s.
+  - Only the final run was affected: its wall kill was at 150 s, where the full ledger
+    allowed 109.8 s. It took 96.8 s, so the reserve held.
+  - The guard now counts every entry. The totals above include Evaluation's r3 entry.
 - **Earlier scratch overruns stand as recorded.** In revisions 1 and 2, pytest kept each
   run's temporary directories in the scratch area. They reached about 1.6 GB in
   revision 1, and with revision 2's peak about 2.9 GB was on disk. Revision 1's

@@ -1,9 +1,17 @@
-# U2 BF16 first-step screen, protocol v2.1: operational addendum (draft A1, reissued)
+# U2 BF16 first-step screen, protocol v2.1: operational addendum (draft A1, second reissue)
 
-**Status.** Draft for Evaluation's freeze check. Review r2 did not adopt the first issue
-(package revision 2, SHA256
-`516029ab340349cd1f33ce61c871ba68fcdf01c20df60cdc06ceaae46d4bd1da`). This reissue
-corrects its completion and signal claims (finding R2-1) and carries revision 3's hashes.
+**Status.** Draft for Evaluation's freeze check of package revision 4.
+- **First issue** (package revision 2, SHA256
+  `516029ab340349cd1f33ce61c871ba68fcdf01c20df60cdc06ceaae46d4bd1da`): review r2 did not
+  adopt it.
+- **First reissue** (package revision 3, SHA256
+  `d40770a4bcc9c794b2df5c38677a918976111c872d230b2dd76152c2a79ad9e0`): it corrected the
+  completion and signal claims (finding R2-1). Evaluation adopted it unchanged with its
+  freeze of revision 3, as Paperclip document revision
+  `2c96d95e-2c54-4bb3-978d-af1441caa622`.
+- **This second reissue** carries revision 4's hashes and adds the evidence sync
+  (section 2). Nothing else changes.
+
 It binds nothing until it is posted unchanged as a versioned Paperclip document, and the
 admission record names that document's revision and the SHA256 of its body
 (`operational_addendum_revision`, `operational_addendum_sha256`). It authorizes no job.
@@ -16,8 +24,8 @@ admission record names that document's revision and the SHA256 of its body
 
 | File | SHA256 |
 |---|---|
-| `tools/parity/u2_text_v2.py` (driver) | `6702e50f83464a9c1d398beafbc65a7d1a928b61d9868fd7b70fb3ef3e9eef22` |
-| `tools/parity/u2_text_v2_score.py` (scorer) | `53096457fadd49fd80e3108627355b62250630c5da70d6d7a5ca04692162d3b6` |
+| `tools/parity/u2_text_v2.py` (driver) | `db9ab8e9bbc4295c7b42c4904fad5329bcc4463e38b18504a729a0d4ec908b2c` |
+| `tools/parity/u2_text_v2_score.py` (scorer) | `05de322bcc69746d742cf96902814c62c68771a9c36a0630a3bf61a36645e8bd` |
 | `tools/parity/u2_text.py` (v1 evaluator, frozen) | `74366e7678bbefa3d6b7ffd54b76478759e76f6bed07140cee9a8cd961ec691e` |
 | `tests/fixtures/u2_aurora_text_parity_v1.json` (frozen) | `103aeddaf7175f74513f29ca748d3b331726468b5d35fdeff033079c9843c48f` |
 
@@ -53,14 +61,19 @@ that is not within [0, 3600) s before its own start.
 
 ## 2. Completion receipt
 
-**Order of writes.** `finalize` creates each file once, with exclusive create, and fsyncs
-it. It fsyncs the output directory after each step.
+**Order of writes.** `finalize` creates each of its files once, with exclusive create,
+and fsyncs it. It fsyncs the output directory after each step that creates, replaces or
+removes a file.
 1. `finalization-in-progress`, a marker, as finalization starts.
-2. `result.json`, then `artifact-manifest.json`.
-3. `finalization-receipt.json`.
-4. The confirming check (below). To withdraw the receipt, it writes a withdrawn copy to
+2. The evidence files the session wrote are each read, fsynced and hashed for the
+   manifest (new in revision 4). v1's writers sync only the events journals. The
+   directory sync after the marker covers these files' entries. A failed sync stops
+   finalization before `result.json` is written, so the marker stays.
+3. `result.json`, then `artifact-manifest.json`.
+4. `finalization-receipt.json`.
+5. The confirming check (below). To withdraw the receipt, it writes a withdrawn copy to
    `finalization-receipt.json.withdrawal` and renames it over the receipt atomically.
-5. The marker is removed.
+6. The marker is removed.
 
 | Receipt field (schema 2) | Meaning |
 |---|---|
@@ -97,7 +110,8 @@ the result is UNRESOLVED, or FAIL if a verified failure stands.
 An impossible or contradictory record is UNRESOLVED, never FAIL.
 
 **What a confirmed receipt guarantees,** given the reviewed driver:
-- `result.json` and the manifest were durable by 3300 s;
+- the evidence files the manifest lists, `result.json` and the manifest were durable by
+  3300 s;
 - the receipt was then durable, and the check after it read the clock at or before
   3300 s;
 - no SIGTERM or SIGINT was recorded from the handler's installation through that check.
@@ -134,6 +148,8 @@ records it in `withdrawn`.
 - a clock read past 3300 s at the check withdraws the receipt;
 - a signal recorded after the receipt write withdraws it;
 - a kill between the receipt write and the check leaves the marker, which is UNRESOLVED;
+- every evidence file is fsynced as it is hashed, and a failed sync leaves the marker
+  and no `result.json` or receipt (new in revision 4, with an injected fsync failure);
 - finalization whose evidence is written after 3300 s gives no pass;
 - impossible, negative, non-finite or contradictory receipt times are UNRESOLVED.
 

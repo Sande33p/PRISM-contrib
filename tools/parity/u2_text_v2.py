@@ -40,6 +40,7 @@ from src.backends.u2_checkpoint import (
     BoundCheckpoint,
     CheckpointError,
     UnsupportedRuntimeError,
+    VerifiedFiles,
     imported_code,
     json_object,
     load_checkpoint,
@@ -701,7 +702,63 @@ def read_context(path: Path) -> tuple[bytes, dict[str, Any]]:
         raw = stream.read(8 * 1024 * 1024 + 1)
     if len(raw) > 8 * 1024 * 1024:
         raise v1.EvidenceError("private run context exceeds 8 MiB")
-    return raw, json_object(raw)
+    try:
+        return raw, json_object(raw)
+    except CheckpointError as exc:  # unparseable staging, never an observed mismatch
+        raise v1.EvidenceError("private run context is not a well-formed JSON object") from exc
+
+
+def unstaged(root: Path, manifest: Path, kind: str, expected_sha256: str) -> str | None:
+    """Why the staged inputs cannot be judged, or None when nothing is missing.
+
+    Missing means an artifact root that is not a directory, a manifest that is not a
+    regular file, or a file the trusted manifest lists that the staging lacks. A
+    different manifest, or an entry verify_manifest refuses, is not missing.
+    """
+    try:
+        if not safe_path(root).is_dir():
+            return "artifact root is not a directory"
+        path = safe_path(manifest.parent, manifest.name)
+        if not path.is_file():
+            return "manifest is not a regular file"
+        raw = path.read_bytes()
+        if sha256(raw) != expected_sha256:
+            return None
+        files = json_object(raw).get("files")
+        if kind == "checkpoint" and isinstance(files, list):
+            names = [
+                item["path"].removeprefix("nvidia/")
+                for item in files
+                if isinstance(item, dict)
+                and isinstance(item.get("path"), str)
+                and item["path"].startswith("nvidia/")
+            ]
+        elif kind == "source" and isinstance(files, dict):
+            names = [name for name in files if isinstance(name, str)]
+        else:
+            return None
+        absent = sorted(name for name in names if not os.path.lexists(safe_path(root, name)))
+    except (CheckpointError, OSError):
+        return None
+    return f"{len(absent)} listed files absent, first {absent[0]}" if absent else None
+
+
+def verify_staged(root: Path, manifest: Path, *, kind: str, **options: Any) -> VerifiedFiles:
+    """verify_manifest, with unavailable staging refused as missing evidence.
+
+    New in revision 4. When verify_manifest refuses, the staging is examined again.
+    If anything is missing (see ``unstaged``), the run cannot be judged: an
+    EvidenceError, so UNRESOLVED, even where a present file also differs, as after
+    an interrupted copy. Otherwise the CheckpointError stands, an observed failure:
+    a different manifest, identity, unlisted file or file hash.
+    """
+    try:
+        return verify_manifest(root, manifest, kind=kind, **options)
+    except CheckpointError as exc:
+        reason = unstaged(root, manifest, kind, options["expected_sha256"])
+        if reason is None:
+            raise
+        raise v1.EvidenceError(f"{kind} staging unavailable: {reason}") from exc
 
 
 def verify_session_end(
@@ -740,11 +797,18 @@ def verify_session_end(
 
 
 def artifact_records(root: Path) -> list[dict[str, Any]]:
-    """Size and SHA256 of every evidence file the driver writes, sorted by name."""
+    """Size and SHA256 of every evidence file the driver writes, sorted by name.
+
+    New in revision 4: each file is fsynced as it is hashed, so the receipt written
+    later never names evidence a crash could still lose. A failed sync raises, and
+    the finalization marker stays.
+    """
     records = []
     for path in sorted(root.iterdir()):
         if path.name.endswith(EVIDENCE_SUFFIXES):
-            raw = safe_path(root, path.name).read_bytes()
+            with safe_path(root, path.name).open("rb") as stream:
+                raw = stream.read()
+                os.fsync(stream.fileno())
             records.append(
                 {"relative_path": path.name, "size_bytes": len(raw), "sha256": sha256(raw)}
             )
@@ -1066,7 +1130,7 @@ def run_admitted(
             "torch_num_threads": torch.get_num_threads(),
             "deadline_origin_epoch_s": clock.origin_epoch_s,
         }
-        source = verify_manifest(
+        source = verify_staged(
             args.source_root,
             Path(context["imported_source_manifest"]),
             expected_sha256=context["imported_source_manifest_sha256"],
@@ -1082,7 +1146,7 @@ def run_admitted(
         if not backend.is_available() or device.index >= backend.device_count():
             raise UnsupportedRuntimeError("selected indexed device unavailable; no fallback")
         result["runtime"]["device_identity"] = str(backend.get_device_properties(device))
-        files = verify_manifest(
+        files = verify_staged(
             args.checkpoint_root,
             args.asset_manifest,
             expected_sha256=fixture["checkpoint"]["operator_asset_manifest_sha256"],

@@ -293,6 +293,35 @@ def test_a_failure_rests_only_on_the_files_it_names():
     assert scorer.verdict(findings) == (scorer.UNRESOLVED, [], ["observed"])
 
 
+def test_each_failure_lists_the_files_it_rests_on(tmp_path):
+    """Revision 4 (Copilot review of revision 3): fail_evidence beside the finding texts."""
+    logits = "short_final_block-O0-0-logits.bin"
+    fail = [
+        ("on logits", frozenset({logits, "result.json"})),
+        ("on result", frozenset({"result.json"})),
+    ]
+    assert scorer.fail_evidence(fail, []) == [
+        {"finding": "on logits", "files": ["result.json", logits], "verified": True},
+        {"finding": "on result", "files": ["result.json"], "verified": True},
+    ]
+    altered = [f"manifest integrity mismatch: {logits}"]
+    assert [item["verified"] for item in scorer.fail_evidence(fail, altered)] == [False, True]
+    doubt = ["artifact manifest unreadable: OSError: x"]
+    assert [item["verified"] for item in scorer.fail_evidence(fail, doubt)] == [False, False]
+    driver = scorer.score(bare(driver_failure="x"), tmp_path)
+    finding = "driver identity/structure failure: x"
+    assert driver["fail_evidence"] == [
+        {"finding": finding, "files": ["result.json"], "verified": True}
+    ]
+    assert all(case["fail_evidence"] == [] for case in driver["cases"].values())
+    integrity = ["finalization receipt mismatch: result.json"]
+    held = scorer.score(bare(driver_failure="x"), tmp_path, integrity_problems=integrity)
+    assert held["fail"] == [] and held["fail_evidence"] == [
+        {"finding": finding, "files": ["result.json"], "verified": False}
+    ]
+    assert scorer.unscored("x")["fail_evidence"] == []
+
+
 def evidence_entry(name, raw):
     return {
         "relative_path": name,
@@ -329,6 +358,31 @@ def test_load_evidence_verifies_every_manifest_entry_and_names_strays(tmp_path):
     loaded, problems, strays = scorer.load_evidence(tmp_path)
     assert loaded is None and strays == []
     assert problems[0].startswith("artifact manifest unreadable: TypeError")
+
+
+def test_an_invalid_artifact_list_entry_is_an_integrity_problem_not_a_crash(tmp_path):
+    """Revision 4: an entry that is not a record with a text name, once, is result.json's."""
+    name, data = "short_final_block-O0-0-logits.bin", bytes(8)
+    (tmp_path / name).write_bytes(data)
+    entry = evidence_entry(name, data)
+    invalid = "artifact list mismatch: result.json: invalid entry "
+    for listed in (
+        [entry, {**entry, "relative_path": ["x"]}],
+        [entry, {**entry, "relative_path": {"x": 1}}],
+        [entry, "x"],
+        [entry, entry],
+    ):
+        result = {"artifacts": listed}
+        raw = json.dumps(result).encode()
+        (tmp_path / "result.json").write_bytes(raw)
+        manifest = {"schema_version": 1, "files": [entry, evidence_entry("result.json", raw)]}
+        (tmp_path / scorer.MANIFEST).write_text(json.dumps(manifest))
+        loaded, problems, strays = scorer.load_evidence(tmp_path)
+        assert loaded == result and strays == [] and len(problems) == 1, listed
+        assert problems[0].startswith(invalid)
+        assert scorer.integrity_file(problems[0]) == "result.json"
+        held = scorer.score(bare(driver_failure="x"), tmp_path, integrity_problems=problems)
+        assert held["status"] == scorer.UNRESOLVED and held["fail"] == []
 
 
 DROP = object()
@@ -404,6 +458,29 @@ def test_the_receipt_shows_completion_in_time_and_without_a_signal(tmp_path):
     ):
         expected = [f"{fields}[{key!r}]", *also]
         assert receipt_problems(tmp_path, **{key: DROP}) == ([], expected), key
+
+
+def test_an_unrecorded_receipt_hash_is_incomplete_never_a_mismatch(tmp_path):
+    """Revision 4: only a recorded hash that differs puts the file's bytes in doubt."""
+    fields = "finalization receipt is not schema 2: version 2, absent or extra fields "
+    for key in ("result_sha256", "manifest_sha256"):
+        unrecorded = [f"finalization receipt does not record {key}"]
+        assert receipt_problems(tmp_path, **{key: None}) == ([], unrecorded), key
+        dropped = [*unrecorded, f"{fields}[{key!r}]"]
+        assert receipt_problems(tmp_path, **{key: DROP}) == ([], dropped), key
+    mismatch = [f"finalization receipt mismatch: {scorer.MANIFEST}"]
+    assert receipt_problems(tmp_path, manifest_sha256="0" * 64) == (mismatch, [])
+    # So a verified FAIL stands beside an incomplete receipt.
+    root = tmp_path / "evidence"
+    root.mkdir()
+    failing_evidence(root)
+    receipt = {"schema_version": 2, "result_sha256": None, "manifest_sha256": None}
+    (root / scorer.RECEIPT).write_text(json.dumps(receipt))
+    output = tmp_path / "report.json"
+    assert scorer.main(["--evidence-dir", str(root), "--output", str(output)]) == 1
+    report = json.loads(output.read_bytes())
+    assert report["status"] == scorer.FAIL and report["integrity"] == []
+    assert "finalization receipt does not record result_sha256" in report["missing"]
 
 
 @pytest.mark.parametrize(
@@ -514,6 +591,93 @@ def test_a_report_that_is_not_delivered_is_an_error_never_a_failure(tmp_path, mo
     unplaced = tmp_path / "absent" / "report.json"
     assert scorer_cli(unplaced) == 2 and not unplaced.parent.exists()
     assert "report not delivered: FileNotFoundError" in capsys.readouterr().err
+
+
+def test_a_report_is_delivered_only_once_its_directory_entry_is_synced(
+    tmp_path, monkeypatch, capsys
+):
+    """Revision 4: the directory sync is part of delivery, inside its cleanup."""
+    root = tmp_path / "evidence"
+    root.mkdir()
+    failing_evidence(root)
+    synced = []
+    real = scorer.sync_directory
+
+    def recording(path):
+        synced.append(path)
+        real(path)
+
+    def failing(path):
+        raise OSError("synthetic directory sync failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(scorer, "sync_directory", recording)
+        output = tmp_path / "report.json"
+        assert scorer.main(["--evidence-dir", str(root), "--output", str(output)]) == 1
+    assert synced == [tmp_path] and json.loads(output.read_bytes())["status"] == scorer.FAIL
+    with monkeypatch.context() as patch:
+        patch.setattr(scorer, "sync_directory", failing)
+        failed = tmp_path / "failed.json"
+        assert scorer.main(["--evidence-dir", str(root), "--output", str(failed)]) == 2
+    assert not failed.exists()  # no report left that was never durably delivered
+    error = "scorer error: report not delivered: OSError: synthetic directory sync failure\n"
+    assert capsys.readouterr().err == error
+
+
+def test_an_unreadable_admission_record_is_unavailable_and_the_evidence_still_scored(
+    tmp_path, capsys
+):
+    """Revision 4: the report is delivered; a verified FAIL stands and nothing can pass."""
+    root = tmp_path / "evidence"
+    root.mkdir()
+    failing_evidence(root)
+    oversized = tmp_path / "oversized.json"
+    oversized.write_bytes(b" " * (8 * 1024 * 1024 + 1))
+    (tmp_path / "directory").mkdir()
+    for record, error in (
+        (tmp_path / "absent.json", "FileNotFoundError"),
+        (tmp_path / "directory", "IsADirectoryError"),
+        (oversized, "ValueError"),
+    ):
+        output = tmp_path / f"{record.name}-report.json"
+        argv = ["--evidence-dir", str(root), "--output", str(output)]
+        assert scorer.main([*argv, "--admission-record", str(record)]) == 1, error
+        report = json.loads(output.read_bytes())
+        assert report["status"] == scorer.FAIL
+        assert f"admission record unreadable: {error}" in report["missing"]
+    capsys.readouterr()
+
+
+def test_a_null_or_partial_run_context_copy_is_incomplete_never_a_match(tmp_path):
+    """Revision 4: the copy is compared with its record field by field, null-aware."""
+    record = {"authorized_job_id": "1.synthetic", "execution_allocation": {"nodes": 1}}
+    raw = json.dumps(record).encode()
+
+    def scored(**changes):
+        values = {key: value for key, value in {**record, **changes}.items() if value is not DROP}
+        context = {"sha256": hashlib.sha256(raw).hexdigest(), "source": "x", "values": values}
+        return scorer.score(bare(run_context=context), tmp_path, admission=raw)
+
+    exact = scored()
+    assert not any(item.startswith("run_context") for item in exact["fail"] + exact["missing"])
+    nodes = "execution_allocation.nodes"
+    for changes, lacking in (
+        ({"authorized_job_id": None}, ["authorized_job_id"]),
+        ({"execution_allocation": DROP}, ["execution_allocation"]),
+        ({"execution_allocation": {}}, [nodes]),
+        ({"execution_allocation": {"nodes": None}}, [nodes]),
+    ):
+        report = scored(**changes)
+        incomplete = f"run_context values incomplete: {lacking}"
+        assert report["fail"] == [] and incomplete in report["missing"], changes
+    for changes, differs in (
+        ({"authorized_job_id": "2.other"}, ["authorized_job_id"]),
+        ({"execution_allocation": {"nodes": 2}}, [nodes]),
+        ({"execution_allocation": {"nodes": 1, "gpus": 6}}, ["execution_allocation.gpus"]),
+        ({"unlisted": 1}, ["unlisted"]),
+    ):
+        differ = f"run_context values differ from the admission record they hash to: {differs}"
+        assert scored(**changes)["fail"] == [differ], changes
 
 
 def test_unmeasured_or_incomplete_results_are_never_a_pass_candidate(tmp_path):

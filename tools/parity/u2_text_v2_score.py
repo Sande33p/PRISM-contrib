@@ -331,6 +331,32 @@ def _conflicts(a: Any, b: Any, path: str = "") -> list[str]:
     return [] if _same(a, b) else [path or "value"]
 
 
+def _copy_differences(copy: Any, record: Any, path: str = "") -> tuple[list[str], list[str]]:
+    """A verbatim copy against its record: (fields that differ, fields it lacks).
+
+    New in revision 4. Nested records recurse. A field only the copy has, or a value
+    where the record has null, differs. A field the copy lacks, or leaves null where
+    the record has a value, is lacking: missing evidence, never a match.
+    """
+    if isinstance(copy, dict) and isinstance(record, dict):
+        differs: list[str] = []
+        lacking: list[str] = []
+        for key in sorted(set(copy) | set(record), key=str):
+            name = f"{path}.{key}" if path else str(key)
+            if key not in record:
+                differs.append(name)
+            elif key not in copy:
+                lacking.append(name)
+            else:
+                more, less = _copy_differences(copy[key], record[key], name)
+                differs += more
+                lacking += less
+        return differs, lacking
+    if copy is None and record is not None:
+        return [], [path or "value"]
+    return ([] if _same(copy, record) else [path or "value"]), []
+
+
 def _brief(value: Any) -> str:
     text = repr(value)
     return text if len(text) <= 120 else f"{text[:117]}..."
@@ -521,6 +547,16 @@ USAGE_SPEC = dict.fromkeys(
     ("forward_starts", "forward_returns", "processed_positions", "second_invocation_attempts"),
     _is_count,
 )
+# The six fields of a RuntimeIdentity: the bound identity at the start of an execution
+# and the identity its PRISM control receipt reports (new in revision 4).
+RUNTIME_IDENTITY_SPEC: dict[str, Any] = {
+    "runtime_id": _is_text,
+    "source_revision": _is_text,
+    "tokenizer_digest": _is_digest,
+    "vocab_size": _is_positive,
+    "eoa_token_id": _is_count,
+    "mask_token_id": _is_count,
+}
 SIDECARS = {
     "attention_mask": "mask",
     "raw_logits": "logits",
@@ -677,16 +713,32 @@ def integrity_file(problem: str) -> str:
     return "*"
 
 
+def fail_evidence(
+    fail: list[tuple[str, frozenset[str]]], integrity: list[str]
+) -> list[dict[str, Any]]:
+    """Each failure finding, the files it rests on and whether all of them verified.
+
+    New in revision 4: the report keeps this beside its lists of finding texts.
+    """
+    unverified = {integrity_file(problem) for problem in integrity}
+    return [
+        {
+            "finding": message,
+            "files": sorted(files),
+            "verified": not ("*" in unverified or bool(files & unverified)),
+        }
+        for message, files in fail
+    ]
+
+
 def split(
     fail: list[tuple[str, frozenset[str]]], integrity: list[str]
 ) -> tuple[list[str], list[str]]:
     """Failure findings whose files all verified, and those resting on unverified bytes."""
-    unverified = {integrity_file(problem) for problem in integrity}
     supported: list[str] = []
     unsupported: list[str] = []
-    for message, files in fail:
-        held = "*" in unverified or bool(files & unverified)
-        (unsupported if held else supported).append(message)
+    for item in fail_evidence(fail, integrity):
+        (supported if item["verified"] else unsupported).append(item["finding"])
     return supported, unsupported
 
 
@@ -1052,6 +1104,9 @@ def check_call(
     label = f"{case_id}-{suffix}"
     f = evidence.findings
     rows, quota = first_step_quota(case_id)
+    if call is None:  # an unrecorded forward is missing evidence (revision 4)
+        f.absent(f"{label}: forward record not recorded")
+        return None
     if not isinstance(call, dict):
         f.failed(f"{label}: forward record is malformed: {_brief(call)}")
         return None
@@ -1264,14 +1319,18 @@ def check_receipt_of_prism(label: str, capture: dict[str, Any], f: Findings) -> 
     f.exact(f"{label}: PRISM receipt usage.observed_model_calls", calls, 1)
     if receipt.get("finish_reason") in ("eoa", "length"):
         f.failed(f"{label}: probe stop reported as a completion terminal")
+    # Field by field (revision 4): an empty or partial identity is missing evidence,
+    # never a pass, and a field outside the runtime identity is FAIL.
     identity = _dig(capture, "identity_at_start", "runtime_identity")
     recorded = receipt.get("identity")
-    if recorded is None:
-        f.absent(f"{label}: PRISM receipt identity not recorded")
-    elif isinstance(identity, dict) and (
-        not isinstance(recorded, dict) or _conflicts(recorded, identity)
-    ):
-        f.failed(f"{label}: PRISM receipt identity differs from the bound runtime identity")
+    what = f"{label}: PRISM receipt identity"
+    f.fields(what, recorded, RUNTIME_IDENTITY_SPEC)
+    if isinstance(recorded, dict):
+        extra = sorted(map(str, set(recorded) - set(RUNTIME_IDENTITY_SPEC)))
+        if extra:
+            f.failed(f"{what} has fields outside the runtime identity: {extra}")
+        if isinstance(identity, dict) and _conflicts(recorded, identity):
+            f.failed(f"{label}: PRISM receipt identity differs from the bound runtime identity")
 
 
 def check_capture(
@@ -1429,14 +1488,7 @@ def check_start_identity(
 ) -> None:
     """The bound runtime identity at the start of the execution."""
     spec = {
-        "runtime_identity": {
-            "runtime_id": _is_text,
-            "source_revision": _is_text,
-            "tokenizer_digest": _is_digest,
-            "vocab_size": _is_positive,
-            "eoa_token_id": _is_count,
-            "mask_token_id": _is_count,
-        },
+        "runtime_identity": RUNTIME_IDENTITY_SPEC,
         "dtype": _is_text,
         "device": _is_text,
         "tokenizer_digest": _is_digest,
@@ -1635,14 +1687,25 @@ def check_runtime(result: dict[str, Any], captures: list[Any], f: Findings) -> d
     elif not isinstance(hashes, list) or not all(isinstance(item, dict) for item in hashes):
         f.failed(f"runtime seed_and_rng_state_hashes are malformed: {_brief(hashes)}")
     else:
-        copies = {item.get("label"): item for item in hashes}
-        unmatched = sorted(set(resets) - set(copies))
-        if unmatched:
-            f.absent(f"runtime RNG receipts not recorded for {unmatched}")
-        for label, item in copies.items():
+        # Every copy is checked (revision 4): its label before any lookup, its own
+        # format and seed as a capture's are, then against its capture.
+        copied: set[str] = set()
+        for index, item in enumerate(hashes):
+            label = item.get("label")
+            if label is None:
+                f.absent(f"runtime RNG receipt {index} label not recorded")
+                continue
+            if not _is_text(label):
+                f.failed(f"runtime RNG receipt {index} label is malformed: {_brief(label)}")
+                continue
+            copied.add(label)
             copy = {key: value for key, value in item.items() if key != "label"}
+            check_rng(f"runtime RNG receipt for {label}", copy, runtime.get("device_type"), f)
             if label in resets and _conflicts(copy, resets[label]):
                 f.failed(f"runtime RNG receipt for {label} differs from its capture")
+        unmatched = sorted(set(resets) - copied)
+        if unmatched:
+            f.absent(f"runtime RNG receipts not recorded for {unmatched}")
     return runtime
 
 
@@ -1672,6 +1735,9 @@ def check_session(
         captures = []
     by_label: dict[str, dict[str, Any]] = {}
     for index, capture in enumerate(captures):
+        if capture is None:  # null is missing evidence, never FAIL (revision 4)
+            f.absent(f"capture {index} not recorded")
+            continue
         if not isinstance(capture, dict):
             f.failed(f"capture {index} is not a record: {_brief(capture)}")
             continue
@@ -1679,10 +1745,13 @@ def check_session(
         if label is None:
             f.absent(f"capture {index} label not recorded")
             continue
+        if not _is_text(label):  # checked before it is used as a key (revision 4)
+            f.failed(f"capture {index} label is malformed: {_brief(label)}")
+            continue
         if label in by_label:
             f.failed(f"{label}: duplicate capture (retry or reordering)")
             continue
-        by_label[str(label)] = capture
+        by_label[label] = capture
     order = [c.get("label") if isinstance(c, dict) else None for c in captures]
     if any(
         label is not None and (index >= len(SEQUENCE) or label != SEQUENCE[index])
@@ -1734,11 +1803,15 @@ def check_session(
 
 def check_stages(result: dict[str, Any], labels: list[Any], f: Findings) -> None:
     """Operational addendum schedule; a missed deadline is UNRESOLVED, never FAIL."""
+    # A null schedule or stage times record is missing evidence (revision 4): no pass.
     schedule = result.get("schedule")
-    if schedule is not None and not _same(schedule, SCHEDULE):
+    if schedule is None:
+        f.absent("schedule not recorded")
+    elif not _same(schedule, SCHEDULE):
         f.absent(f"schedule {_brief(schedule)} differs from the operational addendum")
     marks = result.get("stage_times")
     if marks is None:
+        f.absent("stage times not recorded")
         return
     if not isinstance(marks, list) or not all(
         isinstance(m, dict) and _is_text(m.get("stage")) and _is_number(m.get("elapsed_s"))
@@ -1792,11 +1865,13 @@ def check_admission(result: dict[str, Any], admission: bytes | None, f: Findings
     if context["sha256"] != sha256(admission):
         f.absent("result was not produced under the supplied admission record")
         return
-    values = context["values"]
-    if set(values) - set(record) or _conflicts(values, record):
-        f.failed("run_context values differ from the admission record they hash to")
-    elif set(record) - set(values):
-        f.absent(f"run_context values incomplete: {sorted(set(record) - set(values))}")
+    # Compared null-aware and field by field (revision 4): a null copy of a recorded
+    # value is incomplete, never a match.
+    differs, lacking = _copy_differences(context["values"], record)
+    if differs:
+        f.failed(f"run_context values differ from the admission record they hash to: {differs}")
+    elif lacking:
+        f.absent(f"run_context values incomplete: {lacking}")
     absent = [key for key in ADMISSION_FIELDS if record.get(key) in (None, "", [], {})]
     if absent:
         f.absent(f"admission record fields not recorded: {absent}")
@@ -1915,6 +1990,7 @@ def score(
         case_reports[case_id] = {
             "fail": held,
             "fail_findings_on_unverified_evidence": unheld,
+            "fail_evidence": fail_evidence(findings.fail, f.integrity),
             "missing": findings.missing,
             **report,
         }
@@ -1927,6 +2003,7 @@ def score(
         "evidence_kind": kind,
         "fail": supported,
         "fail_findings_on_unverified_evidence": unsupported,
+        "fail_evidence": fail_evidence(f.fail, f.integrity),
         "integrity": list(f.integrity),
         "missing": f.missing,
         "cases": case_reports,
@@ -1955,6 +2032,7 @@ def unscored(reason: str) -> dict[str, Any]:
         "evidence_kind": "unscored",
         "fail": [],
         "fail_findings_on_unverified_evidence": [],
+        "fail_evidence": [],
         "integrity": [],
         "missing": [reason],
         "cases": {},
@@ -1999,8 +2077,18 @@ def load_evidence(root: Path) -> tuple[dict[str, Any] | None, list[str], list[st
         return None, [*problems, "result.json is not a JSON object"], strays
     listed = result.get("artifacts")
     if isinstance(listed, list):
-        by_name = {a.get("relative_path"): a for a in listed if isinstance(a, dict)}
-        for name in sorted(map(str, set(by_name) | (set(records) - {"result.json"}))):
+        # Each name is checked before it is a key (revision 4). An invalid or repeated
+        # entry is a defect of result.json's own list, so every finding is held back.
+        by_name: dict[str, Any] = {}
+        for item in listed:
+            name = item.get("relative_path") if isinstance(item, dict) else None
+            if not _is_text(name) or name in by_name:
+                problems.append(
+                    f"artifact list mismatch: result.json: invalid entry {_brief(item)}"
+                )
+                continue
+            by_name[name] = item
+        for name in sorted(set(by_name) | (set(records) - {"result.json"})):
             if not _same(by_name.get(name), records.get(name)):
                 problems.append(f"artifact list mismatch: {name}")
     return result, problems, strays
@@ -2030,11 +2118,15 @@ def check_receipt(root: Path, result: Any) -> tuple[list[str], list[str]]:
         return [], [*completion, f"finalization receipt unreadable: {type(exc).__name__}"]
     integrity: list[str] = []
     for name, key in (("result.json", "result_sha256"), (MANIFEST, "manifest_sha256")):
+        recorded = receipt.get(key)
+        if recorded is None:  # unrecorded: a completion problem, not a mismatch (revision 4)
+            completion.append(f"finalization receipt does not record {key}")
+            continue
         try:
             digest = sha256(safe_path(root, name).read_bytes())
         except Exception:
             digest = None
-        if receipt.get(key) != digest:
+        if recorded != digest:
             integrity.append(f"finalization receipt mismatch: {name}")
     if not _same(receipt.get("schema_version"), 2) or set(receipt) != set(RECEIPT_FIELDS):
         differing = sorted(map(str, set(receipt) ^ set(RECEIPT_FIELDS)))
@@ -2142,9 +2234,19 @@ def main(argv: list[str] | None = None) -> int:
     return {FAIL: 1, PASS_PENDING: 3}.get(report["status"], 2)
 
 
+def sync_directory(path: Path) -> None:
+    """fsync a directory, so the entries created in it are durable."""
+    descriptor = os.open(path, os.O_RDONLY)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+
+
 def write_report(path: Path, report: dict[str, Any]) -> None:
-    """Write the report once and fsync it. An existing file is never replaced, and a
-    partial file left by a failed write is removed (this call created it)."""
+    """Write the report once and fsync it, then its directory. An existing file is
+    never replaced, and a file left by a failed write or sync is removed (this call
+    created it)."""
     raw = (json.dumps(report, indent=2, sort_keys=True, allow_nan=False) + "\n").encode()
     target = safe_path(path.parent, path.name)
     stream = target.open("xb")  # FileExistsError leaves an existing report untouched
@@ -2153,6 +2255,7 @@ def write_report(path: Path, report: dict[str, Any]) -> None:
             stream.write(raw)
             stream.flush()
             os.fsync(stream.fileno())
+        sync_directory(target.parent)  # inside the cleanup (revision 4)
     except BaseException:
         target.unlink(missing_ok=True)
         raise
@@ -2169,7 +2272,15 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any] | None:
                 file=sys.stderr,
             )
             return None
-    admission = read_bounded(args.admission_record) if args.admission_record else None
+    # An admission record that cannot be read is unavailable, like an absent one: the
+    # launch identities stay unbound and the evidence is still scored (revision 4).
+    admission: bytes | None = None
+    unavailable: list[str] = []
+    if args.admission_record:
+        try:
+            admission = read_bounded(args.admission_record)
+        except (OSError, ValueError) as exc:
+            unavailable.append(f"admission record unreadable: {type(exc).__name__}")
     result, problems, strays = load_evidence(root)
     if result is None:
         report = unscored("; ".join(problems))
@@ -2195,6 +2306,7 @@ def evaluate(args: argparse.Namespace) -> dict[str, Any] | None:
             embedded.get("synthetic_outcome"),
         ) == (report["status"], report["synthetic_outcome"])
         report["external_files"] = sorted(external & set(strays))
+    downgrade(report, unavailable)
     report["unlisted_files"] = strays
     return report
 

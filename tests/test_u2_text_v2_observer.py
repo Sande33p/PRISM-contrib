@@ -24,7 +24,7 @@ from pathlib import Path
 import pytest
 import torch
 from src.backends.text_contracts import RuntimeIdentity, TextRequest
-from src.backends.u2_checkpoint import BoundCheckpoint, CheckpointError
+from src.backends.u2_checkpoint import CHECKPOINT_REVISION, BoundCheckpoint, CheckpointError
 from src.backends.u2_preflight import SOURCE_HASHES, SOURCE_REVISION, preflight_u2
 from src.backends.u2_text_renderer import RenderedTextPrompt
 from src.backends.u2_text_runtime import EOA, MASK, LocalModelSpec
@@ -640,6 +640,50 @@ def test_recorded_values_outside_the_protocol_fail(tmp_path, generator, report):
     assert_failed(scored)  # the captures were bound on the CPU
 
 
+def test_null_records_are_unresolved_and_malformed_labels_fail(tmp_path, generator, report):
+    """Revision 4 (Copilot review of revision 3): a null record is unrecorded, never a pass.
+
+    A recorded record of the wrong form is FAIL, never an uncaught error. Each runtime
+    RNG receipt and the PRISM receipt's runtime identity are checked field by field.
+    """
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    assert_pass_candidate(score(result, root))
+    rngs = ("runtime", "seed_and_rng_state_hashes")
+    last = len(LABELS) - 1
+    prism = at("short_final_block-P0")
+    identity = (*prism, "prism_control_receipt", "identity")
+    capture = result["session"]["captures"][INDEX["short_final_block-P0"]]
+    bound = capture["identity_at_start"]["runtime_identity"]
+    partial = {key: value for key, value in bound.items() if key != "vocab_size"}
+    for path, value in (
+        (at("short_final_block-O0", *CALL), None),
+        (("session", "captures", last), None),
+        (("schedule",), None),
+        (("stage_times",), None),
+        ((*rngs, 0, "label"), None),
+        ((*rngs, 0), {"label": LABELS[0]}),
+        ((*rngs, 0, "seed"), None),
+        (identity, {}),
+        (identity, partial),
+    ):
+        assert_unresolved(score(altered(result, path, value), root), (path, value))
+    hashes = result["runtime"]["seed_and_rng_state_hashes"]
+    contradicting = altered(hashes[0], ("state_sha256s", "cpu"), "0" * 64)
+    for path, value in (
+        (at("short_final_block-O0", *CALL), "x"),
+        (("session", "captures", last, "label"), [LABELS[last]]),
+        ((*rngs, 0, "label"), [LABELS[0]]),
+        # Every copy is checked: a contradicting copy is not hidden by a later one, and
+        # a copy for no capture still has the frozen seed and form.
+        (rngs, [contradicting, *hashes]),
+        (rngs, [*hashes, {**hashes[0], "label": "unlisted", "seed": 7}]),
+        (identity, {**bound, "unlisted": 1}),
+        (identity, "x"),
+    ):
+        assert_failed(score(altered(result, path, value), root), (path, value))
+
+
 def test_the_measured_runtime_identity_on_cpu_is_not_admitted(tmp_path, generator, report):
     bound = make_bound(report, Plan(), runtime_id=scorer.MEASURED_RUNTIME_ID)
     _, root, session = run(tmp_path, generator, report, bound=bound)
@@ -1236,6 +1280,37 @@ def test_a_kill_before_the_check_leaves_the_receipt_unconfirmed(
     assert rescored["integrity"] == []  # the marker is a known file, not an unlisted one
 
 
+def test_each_evidence_file_is_synced_before_the_receipt_names_it(
+    tmp_path, generator, report, monkeypatch
+):
+    """Revision 4 (driver): a failed sync leaves the finalization marker and no receipt."""
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    synced = []
+    real = os.fsync
+
+    def recording(descriptor):
+        synced.append(os.fstat(descriptor).st_ino)
+        real(descriptor)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(v2.os, "fsync", recording)
+        records = v2.artifact_records(root)
+    evidence = {(root / item["relative_path"]).stat().st_ino for item in records}
+    assert records and evidence <= set(synced)
+
+    def failing(descriptor):
+        if os.fstat(descriptor).st_ino in evidence:
+            raise OSError("synthetic evidence sync failure")
+        real(descriptor)
+
+    monkeypatch.setattr(v2.os, "fsync", failing)
+    with pytest.raises(OSError, match="synthetic evidence sync failure"):
+        finalized(result, root)
+    assert (root / scorer.FINALIZING).exists()
+    assert not (root / scorer.RECEIPT).exists() and not (root / "result.json").exists()
+
+
 def test_a_missing_or_altered_receipt_leaves_no_pass(tmp_path, generator, report):
     _, root, session = run(tmp_path, generator, report)
     finalized(synthetic_result(session, root), root)
@@ -1411,8 +1486,11 @@ def reviewed_context(**overrides):
 ALLOCATED = {"PBS_JOBID": "1.synthetic", "LOADEDMODULES": "frameworks/2025.3.1"}
 
 
-def execute_refused(tmp_path, monkeypatch, context, environment, device):
-    """The driver on synthetic inputs: (exit code, argv, output directory)."""
+def execute_refused(tmp_path, monkeypatch, context, environment, device, staged=None):
+    """The driver on synthetic inputs: (exit code, argv, output directory).
+
+    ``staged``, when given, is called with the inputs directory to alter the staging.
+    """
     monkeypatch.setattr(v1, "_git", lambda *args: "" if args[0] == "status" else COMMIT)
     for name in ("PBS_JOBID", "LOADEDMODULES"):
         monkeypatch.delenv(name, raising=False)
@@ -1424,6 +1502,8 @@ def execute_refused(tmp_path, monkeypatch, context, environment, device):
         *("--output-dir", str(output), "--device", device, "--dtype", "bfloat16"),
         *("--deadline-origin-epoch-s", repr(time.time())),
     ]
+    if staged is not None:
+        staged(tmp_path / "inputs")
     return v2.main(argv), argv, output
 
 
@@ -1534,6 +1614,95 @@ def test_execute_refuses_an_unrecordable_hook_registry_before_the_checkpoint_loa
     reason = "UnsupportedRuntimeError: torch lacks a module hook registry the screen records"
     result = assert_refusal_finalized(output, code, reason)
     assert "device_identity" not in result["runtime"]
+
+
+def staged_checkpoint(tmp_path):
+    """A complete synthetic checkpoint staging: (root, manifest, manifest SHA256)."""
+    root = tmp_path / "nvidia"
+    root.mkdir()
+    files = []
+    for index, name in enumerate(("config.json", "model.safetensors")):
+        raw = bytes([index]) * 4
+        (root / name).write_bytes(raw)
+        digest = hashlib.sha256(raw).hexdigest()
+        files.append({"path": f"nvidia/{name}", "bytes": len(raw), "sha256": digest})
+    manifest = tmp_path / "assets.json"
+    record = {
+        "schema": 1,
+        "repository": "internlm/InternLumina-U2",
+        "revision": CHECKPOINT_REVISION,
+        "files": files,
+        "total_bytes": sum(item["bytes"] for item in files),
+    }
+    manifest.write_text(json.dumps(record))
+    return root, manifest, hashlib.sha256(manifest.read_bytes()).hexdigest()
+
+
+def test_unavailable_staging_is_missing_evidence_and_a_different_input_fails(tmp_path):
+    """Revision 4 (driver): only an input observed to differ is a driver failure.
+
+    Staging that cannot be judged (an absent root, manifest or listed file) is an
+    EvidenceError, so UNRESOLVED, even where a present file also differs.
+    """
+
+    def verify(root, manifest, digest):
+        options = {"expected_sha256": digest, "variant_prefix": "nvidia/"}
+        return v2.verify_staged(root, manifest, kind="checkpoint", **options)
+
+    root, manifest, digest = staged_checkpoint(tmp_path)
+    assert set(verify(root, manifest, digest).files) == {"config.json", "model.safetensors"}
+    unavailable = "checkpoint staging unavailable: "
+    with pytest.raises(v1.EvidenceError, match=f"{unavailable}manifest is not a regular file"):
+        verify(root, tmp_path / "absent.json", digest)
+    with pytest.raises(v1.EvidenceError, match=f"{unavailable}artifact root is not a directory"):
+        verify(tmp_path / "absent" / "nvidia", manifest, digest)
+    with pytest.raises(CheckpointError, match="trusted manifest SHA256 mismatch"):
+        verify(root, manifest, "0" * 64)
+    (root / "extra.bin").write_bytes(b"x")
+    with pytest.raises(CheckpointError, match="file set mismatch"):
+        verify(root, manifest, digest)
+    (root / "extra.bin").unlink()
+    (root / "config.json").write_bytes(b"\xff" * 4)
+    with pytest.raises(CheckpointError, match="original artifact identity mismatch"):
+        verify(root, manifest, digest)
+    (root / "model.safetensors").unlink()
+    absent = f"{unavailable}1 listed files absent, first model.safetensors"
+    with pytest.raises(v1.EvidenceError, match=absent):
+        verify(root, manifest, digest)
+    # A source manifest lists its files by name.
+    source = tmp_path / "source"
+    source.mkdir()
+    (source / "present.py").write_text("")
+    listing = tmp_path / "source-manifest.json"
+    listing.write_text(json.dumps({"files": {"present.py": {}, "absent.py": {}}}))
+    listed = hashlib.sha256(listing.read_bytes()).hexdigest()
+    reason = "1 listed files absent, first absent.py"
+    assert v2.unstaged(source, listing, "source", listed) == reason
+    assert v2.unstaged(source, listing, "source", "0" * 64) is None
+
+
+def test_execute_records_unavailable_staging_as_unresolved(tmp_path, monkeypatch):
+    """Revision 4 (driver): a staging error is UNRESOLVED; a different input is FAIL."""
+
+    def malformed(inputs):
+        (inputs / "context.json").write_text('{"prism_commit": ')
+
+    case = tmp_path / "context"
+    code, _, output = execute_refused(case, monkeypatch, {}, {}, "xpu:0", malformed)
+    assert code == 2
+    reason = "EvidenceError: private run context is not a well-formed JSON object"
+    assert_refusal_finalized(output, code, reason)
+    case = tmp_path / "absent"
+    context = {"imported_source_manifest": str(case / "inputs" / "absent-manifest.json")}
+    code, _, output = execute_refused(case, monkeypatch, context, ALLOCATED, "xpu:0")
+    assert code == 2
+    reason = "EvidenceError: source staging unavailable: manifest is not a regular file"
+    assert_refusal_finalized(output, code, reason)
+    case = tmp_path / "different"
+    context = {"imported_source_manifest": str(case / "inputs" / "source-manifest.json")}
+    code, _, output = execute_refused(case, monkeypatch, context, ALLOCATED, "xpu:0")
+    assert code == 1
+    assert_refusal_finalized(output, code, "CheckpointError: trusted manifest SHA256 mismatch")
 
 
 def test_execute_refuses_output_inside_an_input(tmp_path):
