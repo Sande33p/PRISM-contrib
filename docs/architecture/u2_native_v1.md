@@ -239,11 +239,15 @@ the feature identity and the conservative length
 against the bound context capacity (at most 768). A request over that bound
 leaves no binding, charge or record, so its ID stays free for a corrected
 request. A new request ID then gets an immutable binding, charged its exact
-snapshot size under the adapter's lock. The copy is made outside the lock and
-becomes the binding's owned snapshot. If the copy fails or is interrupted,
-including a size mismatch after it, the snapshot and the tensors held by
-finished helper frames are dropped before the charge and the ID are released,
-so a kept exception holds no uncharged copy. A duplicate caller makes no full
+snapshot size under the adapter's lock. The copy is made outside the lock, 16
+valid rows at a time, into one preallocated CPU destination that becomes the
+binding's owned snapshot, so a device gather never coexists with a full CPU
+copy. If the copy fails or is interrupted, including a size mismatch after it,
+the snapshot and the tensors held by finished helper frames are dropped before
+the charge and the ID are released, so a kept exception holds no uncharged
+copy. A binding released after a canonical rejection drops its snapshot the
+same way: a kept exception or a joined caller's frame still reaches the
+binding, but no longer its copy. A duplicate caller makes no full
 copy: it waits for a pending snapshot, then compares a digest streamed from
 its own valid rows one 16-row chunk at a time. A reused ID with different
 text or conditioning raises `RequestConflictError`; an identical one
@@ -258,16 +262,24 @@ provenance record, it charges a scratch allowance computed from shape and
 dtype alone: one byte per physical row for the validity copy, 16 for the
 source map and its hashed bytes, two 16-row feature chunks (gather and device
 transfer), one 16-row finiteness chunk, four 64 KiB provenance payloads and
-1 KiB of headers. The allowance covers prechecks, duplicate digests and the
-owner's copy, and is released exactly once when admission ends, on every exit
-and after that scratch is dropped. At every charge, retained and pending
-snapshots plus live allowances fit within the bound, so retained prefixes are
-bounded by it minus live scratch. A charge that does not fit raises
-`LedgerCapacityError` immediately and never waits, so while the bound is full
-even a duplicate or replay of a conditioned request is refused. The lock is
-held only to compare and update bindings and counters, never across copies,
-hashing, model work or cancellation. The bound counts byte payloads, not
-interpreter object headers or process memory.
+1 KiB of headers. Provenance is sized before any value is inspected or
+serialized: a raw count stops copying the caller's mapping early, and the
+exact canonical size (an escape takes up to 12 bytes per character) must be at
+most 64 KiB, so an oversized record builds no text. The four payloads cover
+the encoder's escaped pieces and growing output, then the text with its hashed
+bytes. No content check copies a value: blank fields are found with
+`isspace`, the hidden-state check lowers 261 characters at a time, a modality
+error quotes at most 64, and the feature-identity comparison encodes at most
+twice the adapter's 256-character value. The allowance covers prechecks,
+duplicate digests and the owner's copy, and is released exactly once when
+admission ends, on every exit and after that scratch is dropped. At every
+charge, retained and pending snapshots plus live allowances fit within the
+bound, so retained prefixes are bounded by it minus live scratch. A charge
+that does not fit raises `LedgerCapacityError` immediately and never waits, so
+while the bound is full even a duplicate or replay of a conditioned request is
+refused. The lock is held only to compare and update bindings and counters,
+never across copies, hashing, model work or cancellation. The bound counts
+byte payloads, not interpreter object headers or process memory.
 
 Once created, a binding follows the six invariants listed in the
 `U2NativeAdapter` docstring:
@@ -285,7 +297,8 @@ Once created, a binding follows the six invariants listed in the
    running the runtime; after entry it is cooperative.
 6. A rejection raised by the canonical adapter releases the charge only after
    the last caller exits, and only if no accepted, entered or ambiguous
-   outcome holds the binding.
+   outcome holds the binding. The snapshot is dropped before the charge and
+   the ID are released.
 
 These are scoped invariants of the supported paths, not a rule about
 exception types. The canonical adapter can raise a `ValueError` about an
@@ -371,10 +384,14 @@ python -B -m pytest -q -p no:cacheprovider \
   orders, request binding, replay, conflicts, rollback and cancellation,
   storage charged before copies (with copies held at barriers), peak live
   admission scratch under concurrent duplicates at a lowered bound, failed
-  snapshots that free their tensors before their charge, the conservative
-  context bound, chunked prefix digests, frozen-byte re-hashes at runtime
-  entry and at every exit (projection failures and interruptions included),
-  and multi-layer reachability.
+  snapshots that free their tensors before their charge, rejected snapshots
+  that end before their charge and ID (kept exceptions, joined callers and a
+  lowered FP64 bound), exact provenance sizing before any text is built (every
+  escape width; exactly 64 KiB admitted, one byte more refused), content
+  checks in bounded pieces, 16-row snapshot copies into one destination, the
+  conservative context bound, chunked prefix digests, frozen-byte re-hashes at
+  runtime entry and at every exit (projection failures and interruptions
+  included), and multi-layer reachability.
 - [`tests/test_u2_native_gradients.py`](../../tests/test_u2_native_gradients.py)
   checks gradients. The functional routed block matches a dense differentiable
   oracle, including the routing-weight derivative. Projector gradients agree

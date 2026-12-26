@@ -25,13 +25,16 @@ with the separately written functional composition in
 Results are wiring evidence, not checkpoint or model parity.
 """
 
+import contextlib
 import copy
 import dataclasses
 import hashlib
+import json
 import math
 import random
 import threading
 import traceback
+import tracemalloc
 import weakref
 from concurrent.futures import FIRST_COMPLETED, ThreadPoolExecutor, wait
 from types import SimpleNamespace
@@ -1560,6 +1563,337 @@ def test_failed_snapshots_free_their_tensors_before_their_charge(failure, monkey
     assert adapter.generate(NativeRequestV1(text_request("kept"), prefix(1, 2))) is kept
 
 
+# Provenance is sized exactly before any text is built, content checks copy no
+# value, and a rejected snapshot ends before its charge and ID are released.
+
+MAX_PROVENANCE = u2_native.MAX_PROVENANCE_BYTES
+ESCAPES = {  # one character of each canonical width: 1, 2, 6, 6, 6 and 12 bytes
+    "ascii": "x",
+    "short": "\n",
+    "control": "\x01",
+    "bmp": "\u00e9",
+    "surrogate": "\ud800",
+    "astral": "\U0001f600",
+}
+WRONG_DIGEST = {"tokenizer_digest": "sha256:" + "8" * 64}
+
+
+def canonical_json(value):
+    """The canonical encoding, written independently of the adapter's helpers."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=True)
+
+
+def sized_provenance(kind, size, *, keys=0, **changes):
+    """Valid provenance whose canonical JSON is exactly ``size`` bytes.
+
+    The note is ``kind`` characters padded with ASCII; ``keys`` extra short
+    keys each hold one ``kind`` character.
+    """
+    unit = ESCAPES[kind]
+    extra = {f"{unit}{index:03d}": unit for index in range(keys)}
+    record = provenance(**extra, **changes, note="")
+    count, pad = divmod(size - len(canonical_json(record)), len(canonical_json(unit)) - 2)
+    record["note"] = unit * count + "x" * pad
+    assert len(canonical_json(record)) == size
+    return record
+
+
+@contextlib.contextmanager
+def traced():
+    """Peak Python allocations above the starting level (torch storage is not traced)."""
+    started = not tracemalloc.is_tracing()
+    if started:
+        tracemalloc.start()
+    tracemalloc.reset_peak()
+    base = tracemalloc.get_traced_memory()[0]
+    memory = SimpleNamespace(peak=0)
+    try:
+        yield memory
+    finally:
+        memory.peak = tracemalloc.get_traced_memory()[1] - base
+        if started:
+            tracemalloc.stop()
+
+
+def test_canonical_sizes_equal_the_encoded_lengths_for_every_character():
+    astral = (0x10000, 0x1F600, 0x10FFFF, *range(0x10000, 0x110000, 4093))
+    for code in (*range(0x10000), *astral):
+        assert u2_native._json_string_size(chr(code)) == len(json.dumps(chr(code))), hex(code)
+    rng = random.Random(7)
+    pool = [chr(code) for code in (*range(0x80), 0xA0, 0x2028, 0xD800, 0xDFFF, 0xFFFF, *astral)]
+    records = [{}, {"": ""}, provenance(), {"\ud83d": "\ude00", "\ud83d\ude00": "\U0001f600"}]
+    for _ in range(200):
+        records.append(
+            {
+                "".join(rng.choices(pool, k=rng.randrange(6))): "".join(
+                    rng.choices(pool, k=rng.randrange(60))
+                )
+                for _ in range(rng.randrange(1, 9))
+            }
+        )
+    for record in records:
+        text = u2_native._canonical(record)
+        assert text == canonical_json(record) and u2_native._canonical_size(record) == len(text)
+
+
+def test_bounded_content_checks_equal_their_whole_value_forms():
+    pairs = (
+        ("abc", "abc"),
+        ("abc", "abd"),
+        ("", ""),
+        ("\ud83d\ude00", "\U0001f600"),  # a parse merges an escaped surrogate pair
+        ("\U0001f600", "\ud83d\ude00"),
+        ("\ud83d", "\ud83d"),
+        ("\ud83d\ude00" * 256, "\U0001f600" * 256),
+        ("x" * 512, "x" * 256),
+        ("x" * 513, "x" * 256),
+    )
+    for provided, expected in pairs:
+        parsed = json.loads(canonical_json(provided)) == expected
+        assert u2_native._round_trips_to(provided, expected) == parsed, ascii(provided)
+    rng = random.Random(11)
+    letters = "hidenHIDENx\u0130\u03a3\u212a\u00e9"
+    texts = ["", "hidden", "HIDDEN", "h\u0130dden", "\u03a3hidden\u03a3", "hidde\u212an"]
+    texts += ["x" * offset + "HiDdEn" for offset in range(240, 530)]  # across windows
+    for _ in range(300):
+        chars = rng.choices(letters, k=rng.randrange(700))
+        if rng.random() < 0.5:  # one "hidden" in random case at a random offset
+            at = rng.randrange(len(chars) + 1)
+            chars[at:at] = [rng.choice((c, c.upper())) for c in "hidden"]
+        texts.append("".join(chars))
+    for text in texts:
+        assert u2_native._mentions_hidden(text) == ("hidden" in text.lower()), ascii(text)
+
+
+def oversized_provenance(kind):
+    if kind == "reviewed":  # the reviewers' case: 60,000 emoji, 720,000 canonical bytes
+        return provenance(note="\U0001f600" * 60000)
+    if kind == "keys":  # 300 short keys with escaped values, then an escaped note
+        return sized_provenance("control", MAX_PROVENANCE + 1, keys=300)
+    return sized_provenance(kind, MAX_PROVENANCE + 1)  # one byte over, by its exact size
+
+
+@pytest.mark.parametrize("kind", ("reviewed", *ESCAPES, "keys"))
+def test_escaped_oversized_provenance_is_rejected_before_any_text_is_built(kind, monkeypatch):
+    request = NativeRequestV1(text_request(), changed_prefix(provenance=oversized_provenance(kind)))
+    config = NativeConfigV1(profile="synthetic", max_adapter_prefix_bytes=400_000)
+    adapter, _, _ = adapter_and_oracle(config=config)
+    kept = adapter.generate(NativeRequestV1(text_request("kept"), prefix(1, 2)))
+    held, reserved = adapter._bindings["kept"], adapter._reserved_bytes
+    steps, live = Steps(monkeypatch, adapter), LiveStorage()
+    released, built, canonical = counted_releases(monkeypatch, adapter), [], u2_native._canonical
+
+    def counted(value):
+        built.append(type(value).__name__)
+        return canonical(value)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(u2_native, "_canonical", counted)
+        with traced() as memory, pytest.raises(ValueError, match="provenance exceeds 64 KiB"):
+            live.run(adapter.generate, request)
+    # No canonical text, escaped copy, tensor or record was made for the request.
+    assert built == [] and memory.peak < MAX_PROVENANCE and live.peak == 0
+    assert released == [u2_native._scratch_nbytes(3, 4)] and adapter._scratch_bytes == 0
+    assert adapter._bindings == {"kept": held} and adapter._reserved_bytes == reserved
+    assert steps.calls == 0 and adapter.native_provenance("native-1") is None
+    assert adapter.generate(NativeRequestV1(text_request(), prefix(0, 3))).error_code is None
+    assert adapter.generate(NativeRequestV1(text_request("kept"), prefix(1, 2))) is kept
+
+
+@pytest.mark.parametrize("kind", (*ESCAPES, "keys"))
+def test_provenance_of_exactly_64_kib_is_admitted_and_one_byte_more_is_not(kind):
+    unit, keys = ("control", 300) if kind == "keys" else (kind, 0)
+    exact = sized_provenance(unit, MAX_PROVENANCE, keys=keys)
+    admitted = admit_prefix(changed_prefix(provenance=exact), SYNTHETIC)
+    assert admitted.provenance_json == canonical_json(exact)
+    assert len(admitted.provenance_json) == MAX_PROVENANCE
+    assert json.loads(admitted.provenance_json) == exact
+    over = {**exact, "note": exact["note"] + "x"}
+    with pytest.raises(ValueError, match="provenance exceeds 64 KiB"):
+        admit_prefix(changed_prefix(provenance=over), SYNTHETIC)
+
+
+@pytest.mark.parametrize("kind", ("ascii", "astral", "mixed", "keys"))
+def test_a_64_kib_provenance_stays_inside_the_scratch_allowance(kind, monkeypatch):
+    unit, keys = {"keys": ("control", 300), "mixed": ("ascii", 0)}.get(kind, (kind, 0))
+    record = sized_provenance(unit, MAX_PROVENANCE, keys=keys)
+    if kind == "mixed":  # one emoji stores the caller's whole note at 4 bytes a character
+        record["note"] = "\U0001f600" + record["note"][12:]
+    assert len(canonical_json(record)) == MAX_PROVENANCE
+    adapter, _, _ = adapter_and_oracle()
+    steps, live = Steps(monkeypatch, adapter), LiveStorage()
+    released = counted_releases(monkeypatch, adapter)
+    # Rejected by the canonical adapter after the snapshot, so every admission step ran.
+    request = NativeRequestV1(text_request(**WRONG_DIGEST), changed_prefix(provenance=record))
+    with traced() as memory, pytest.raises(ValueError, match="tokenizer_digest"):
+        live.run(adapter.generate, request)
+    # The 64 KiB text was built; the encoder's pieces and output, the text and its
+    # hashed bytes stayed inside the four 64 KiB payloads of the scratch allowance.
+    assert MAX_PROVENANCE < memory.peak <= 4 * MAX_PROVENANCE + 1024
+    assert released == [u2_native._scratch_nbytes(3, 4)] and adapter._scratch_bytes == 0
+    assert live.live == 0 and adapter._reserved_bytes == 0 and adapter._bindings == {}
+    assert steps.calls == 0
+
+
+def test_long_modalities_are_checked_and_quoted_in_bounded_pieces():
+    # 60,009 characters, one of them non-ASCII: lowering all of it at once takes 720 KB.
+    long = "spectrum\u00e9" + "x" * 60000
+    unknown, states = (
+        changed_prefix(provenance=provenance(modality=value))
+        for value in (long, "x" * 30000 + "\u00e9HIDDEN")
+    )
+    with traced() as memory, pytest.raises(ValueError, match="is not admitted") as caught:
+        admit_prefix(unknown, SYNTHETIC)
+    assert memory.peak < MAX_PROVENANCE
+    assert str(caught.value) == f"prefix modality {long[:64]!r}... is not admitted"
+    with traced() as memory, pytest.raises(ValueError, match="hidden states are not"):
+        admit_prefix(states, SYNTHETIC)
+    assert memory.peak < MAX_PROVENANCE
+
+
+def test_feature_identity_is_compared_as_parsed_without_parsing_the_record(monkeypatch):
+    identity = {**FEATURES, "codec_revision": "codec-\U0001f600"}
+    adapter = U2NativeAdapter(bind(build_toy()), projector(), SYNTHETIC, feature_identity=identity)
+    steps, parsed, results = Steps(monkeypatch, adapter), [], {}
+
+    def loads(text):
+        parsed.append(len(text))
+        return json.loads(text)
+
+    cases = {"pair": "codec-\ud83d\ude00", "emoji": "codec-\U0001f600", "lone": "codec-\ud83d"}
+    with monkeypatch.context() as patch:
+        patch.setattr(u2_native, "json", SimpleNamespace(dumps=json.dumps, loads=loads))
+        for name, revision in cases.items():
+            record = sized_provenance("astral", MAX_PROVENANCE, codec_revision=revision)
+            request = NativeRequestV1(text_request(name), changed_prefix(provenance=record))
+            try:
+                results[name] = adapter.generate(request).error_code
+            except ValueError as error:
+                results[name] = str(error)
+    # An escaped surrogate pair parses to the projector's emoji, as the whole record
+    # would; each comparison parsed one short value, never the 64 KiB record.
+    differs = "prefix feature identity differs from the adapter projector"
+    assert results == {"pair": None, "emoji": None, "lone": differs}
+    assert len(parsed) == 5 + 5 + 4 and max(parsed) < 100 and steps.calls > 0
+
+
+REJECTED_AFTER_SNAPSHOT = {
+    "tokenizer": (WRONG_DIGEST, "tokenizer_digest"),
+    "vocabulary": ({"prompt_ids": (41, VOCAB)}, "out-of-vocabulary"),
+}
+
+
+def recorded_snapshots(monkeypatch):
+    """Weak references to the features of every snapshot that admission makes."""
+    snapshots, snapshot = [], u2_native._snapshot_prefix
+
+    def recorded(*args):
+        admitted = snapshot(*args)
+        snapshots.append(weakref.ref(admitted.features))
+        return admitted
+
+    monkeypatch.setattr(u2_native, "_snapshot_prefix", recorded)
+    return snapshots
+
+
+class ReleaseLog(dict):
+    """Bindings that record, as an ID is freed, what its binding and storage still hold."""
+
+    def __init__(self, bindings, live):
+        super().__init__(bindings)
+        self.live, self.freed = live, []
+
+    def __delitem__(self, key):
+        binding = self[key]
+        self.freed.append((key, binding.prefix is None, binding.in_flight, self.live.live))
+        super().__delitem__(key)
+
+
+def frame_locals(exc, name):
+    """Locals of the outermost frame of ``name`` in an exception's traceback."""
+    tb = exc.__traceback__
+    while tb is not None:
+        if tb.tb_frame.f_code.co_name == name:
+            return tb.tb_frame.f_locals
+        tb = tb.tb_next
+    raise AssertionError(f"{name} is not in the traceback")
+
+
+@pytest.mark.parametrize("case", tuple(REJECTED_AFTER_SNAPSHOT))
+def test_rejected_snapshots_end_before_their_charge_and_id(case, monkeypatch):
+    changes, message = REJECTED_AFTER_SNAPSHOT[case]
+    adapter, _, _ = adapter_and_oracle()
+    kept = adapter.generate(NativeRequestV1(text_request("kept"), prefix(1, 2)))
+    held, reserved = adapter._bindings["kept"], adapter._reserved_bytes
+    steps, live = Steps(monkeypatch, adapter), LiveStorage()
+    log = adapter._bindings = ReleaseLog(adapter._bindings, live)
+    snapshots, futures = recorded_snapshots(monkeypatch), []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for seed in range(3):  # every rejected Future, with its exception, stays alive
+            request = NativeRequestV1(text_request(**changes), prefix(0, 3, seed=seed))
+            futures.append(pool.submit(live.run, adapter.generate, request))
+            caught = futures[-1].exception(timeout=WAIT)
+            assert type(caught) is ValueError and message in str(caught)
+            assert live.live == 0 and adapter._scratch_bytes == 0
+            assert adapter._reserved_bytes == reserved and set(adapter._bindings) == {"kept"}
+    # Each snapshot was real (3 rows of 768 FP32 values) and had ended when its ID
+    # and charge were freed; each kept exception reaches its binding, not the copy.
+    assert live.peak >= 3 * 768 * 4 and log.freed == [("native-1", True, 0, 0)] * 3
+    assert len(snapshots) == 3 and all(ref() is None for ref in snapshots)
+    for future in futures:
+        binding = frame_locals(future.exception(), "generate")["binding"]
+        assert binding.prefix is None and binding.nbytes > 3 * 768 * 4
+    assert steps.calls == 0 and adapter.native_provenance("native-1") is None
+    retried = adapter.generate(NativeRequestV1(text_request(), prefix(0, 3)))
+    assert retried.error_code is None and adapter._bindings["kept"] is held
+    assert adapter.generate(NativeRequestV1(text_request("kept"), prefix(1, 2))) is kept
+
+
+def test_a_joined_rejection_frees_its_snapshot_with_the_last_caller(monkeypatch):
+    adapter, _, _ = adapter_and_oracle()
+    canonical, barrier = adapter._reference.generate, threading.Barrier(2, timeout=WAIT)
+
+    def gated(request):
+        barrier.wait()  # both callers hold the binding before either is rejected
+        return canonical(request)
+
+    live = LiveStorage()
+    log = adapter._bindings = ReleaseLog({}, live)
+    snapshots = recorded_snapshots(monkeypatch)
+    monkeypatch.setattr(adapter._reference, "generate", gated)
+    request = NativeRequestV1(text_request(**WRONG_DIGEST), prefix(0, 3))
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        futures = [pool.submit(live.run, adapter.generate, request) for _ in range(2)]
+        errors = [future.exception(timeout=WAIT) for future in futures]
+    assert all(type(error) is ValueError and "tokenizer_digest" in str(error) for error in errors)
+    # One snapshot, joined by the second caller, freed once by the last caller before
+    # its charge; both kept exceptions still reach the binding, but not the copy.
+    first, second = (frame_locals(error, "generate")["binding"] for error in errors)
+    assert first is second and first.prefix is None and first.in_flight == 0
+    assert len(snapshots) == 1 and snapshots[0]() is None and live.live == 0
+    assert log.freed == [("native-1", True, 0, 0)] and adapter._reserved_bytes == 0
+
+
+def test_rejected_fp64_snapshots_do_not_accumulate_under_a_lowered_cap(monkeypatch):
+    nbytes = admit_prefix(prefix(0, 273, dtype=torch.float64), SYNTHETIC).nbytes
+    scratch = u2_native._scratch_nbytes(273, 8)
+    cap = 3 * 2**20  # one 273-row FP64 snapshot and its scratch fit; two snapshots do not
+    assert nbytes + scratch <= cap < 2 * nbytes
+    config = NativeConfigV1(profile="synthetic", max_adapter_prefix_bytes=cap)
+    adapter, _, _ = adapter_and_oracle(config=config)
+    steps, live, futures = Steps(monkeypatch, adapter), LiveStorage(), []
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        for seed in range(4):  # every rejected Future, with its exception, stays alive
+            pfx = prefix(0, 273, seed=seed, dtype=torch.float64)
+            request = NativeRequestV1(text_request(**WRONG_DIGEST), pfx)
+            futures.append(pool.submit(live.run, adapter.generate, request))
+            assert type(futures[-1].exception(timeout=WAIT)) is ValueError
+            assert live.live == 0 and adapter._reserved_bytes == adapter._scratch_bytes == 0
+    # Each copy was real and ended with its charge: live storage never held two.
+    assert 273 * 768 * 8 <= live.peak <= nbytes + scratch
+    assert steps.calls == 0 and adapter._bindings == {}
+
+
 @pytest.mark.parametrize("rows", (273, 0), ids=("prefix", "text-only"))
 def test_the_conservative_length_is_checked_before_any_copy_charge_or_record(rows, monkeypatch):
     adapter, _, _ = adapter_and_oracle()
@@ -2144,6 +2478,42 @@ def test_prefix_digests_stream_bounded_chunks_with_unchanged_values(dtype):
             )
         # Only the in-place form gathers, one chunk of rows at a time; neither copies whole.
         assert digest == expected and spy.nbytes <= bound and (spy.nbytes > 0) == gather
+
+
+class CopyRecorder(torch.overrides.TorchFunctionMode):
+    """Record the rows of every gathered or copied chunk, and every ``torch.empty`` shape."""
+
+    def __init__(self):
+        super().__init__()
+        self.gathered, self.copied, self.empty = [], [], []
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        result = func(*args, **kwargs)
+        if func is torch.Tensor.index_select:
+            self.gathered.append(int(result.shape[0]))
+        elif func is torch.Tensor.copy_:
+            self.copied.append(int(args[1].shape[0]))
+        elif func is torch.empty:
+            self.empty.append(tuple(result.shape))
+        return result
+
+
+@pytest.mark.parametrize("dtype", u2_native.FEATURE_DTYPES, ids=str)
+def test_snapshots_are_copied_sixteen_rows_at_a_time_into_one_destination(dtype):
+    pfx = prefix(4, 273, valid=[i % 7 != 3 for i in range(273)], seed=5, dtype=dtype)
+    spy, live = CopyRecorder(), LiveStorage()
+    with spy:
+        admitted = live.run(admit_prefix, pfx, SYNTHETIC)
+    assert admitted.rows == 234 and torch.equal(admitted.features, pfx.features[pfx.valid])
+    assert admitted.features.is_contiguous() and admitted.features.device.type == "cpu"
+    assert admitted.digest == legacy_prefix_digest(admitted)
+    # One destination, filled by 16-row gathers: no whole gather or second copy exists.
+    assert spy.empty == [(234, 768)] and sum(spy.gathered) == sum(spy.copied) == 234
+    assert max(spy.gathered) <= 16 and max(spy.copied) <= 16
+    size = admitted.features.element_size()
+    owned = 234 * 768 * size + 234 * 8 + 273  # features, source map and validity copy
+    assert owned <= live.peak <= owned + 16 * 768 * (size + 1)
 
 
 def test_split_prefix_batch_views_admit_like_single_prefixes():
