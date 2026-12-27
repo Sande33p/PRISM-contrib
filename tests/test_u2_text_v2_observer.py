@@ -684,6 +684,79 @@ def test_null_records_are_unresolved_and_malformed_labels_fail(tmp_path, generat
         assert_failed(score(altered(result, path, value), root), (path, value))
 
 
+def test_a_null_runtime_rng_receipt_is_unresolved_and_the_others_still_checked(
+    tmp_path, generator, report
+):
+    """Revision 5 (review r4, R4-2): a null RNG receipt copy is unrecorded, not malformed.
+
+    The other copies are still checked: a contradicting or malformed copy beside the null
+    one is FAIL, and so is a verified failure elsewhere.
+    """
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    rngs = ("runtime", "seed_and_rng_state_hashes")
+    hashes = result["runtime"]["seed_and_rng_state_hashes"]
+    nulled = altered(result, (*rngs, 0), None)
+    scored = score(nulled, root)
+    assert_unresolved(scored)
+    for message in (
+        "runtime RNG receipt 0 not recorded",
+        f"runtime RNG receipts not recorded for {[LABELS[0]]}",
+    ):
+        assert message in scored["missing"], scored["missing"]
+    contradicting = altered(hashes[1], ("state_sha256s", "cpu"), "0" * 64)
+    for value in (
+        [None, contradicting, *hashes[2:]],
+        [None, "x", *hashes[1:]],
+        ["x", *hashes[1:]],
+        [None, *hashes[1:], {**hashes[0], "label": "unlisted", "seed": 7}],
+    ):
+        assert_failed(score(altered(result, rngs, value), root), value[:2])
+    assert_failed(score(altered(nulled, ("runtime", "dtype"), "float16"), root))
+
+
+def test_an_unavailable_autocast_mode_is_unresolved_and_its_reason_never_compared(
+    tmp_path, generator, report
+):
+    """Revision 5 (review r4, R4-1): v2.1 requires the autocast mode observed.
+
+    The ``unavailable`` form keeps the query's failure as a diagnostic: the mode is
+    missing evidence, in one capture or in all, and the reason is never compared as a
+    mode. An observed mode that differs, or a verified failure elsewhere, is FAIL.
+    """
+    _, root, session = run(tmp_path, generator, report)
+    result = synthetic_result(session, root)
+    assert_pass_candidate(score(result, root))
+    entry = (*CALL, "model_entry", "autocast")
+    mode = result["session"]["captures"][0]["calls"][0]["model_entry"]["autocast"]
+    assert set(mode) == {"device_type", "enabled", "dtype"}  # the synthetic run observes it
+
+    def unavailable(reason):
+        return {"device_type": mode["device_type"], "unavailable": reason}
+
+    one = altered(result, at(LABELS[0], *entry), unavailable("query failed"))
+    scored = score(one, root)
+    assert_unresolved(scored)
+    unobserved = f"{LABELS[0]}: call.model_entry.autocast not observed: 'query failed'"
+    assert unobserved in scored["missing"], scored["missing"]
+    same = different = contexts = result
+    for index, label in enumerate(LABELS):
+        same = altered(same, at(label, *entry), unavailable("query failed"))
+        different = altered(different, at(label, *entry), unavailable(f"reason {index}"))
+        for side in ("context_before", "context_after"):
+            contexts = altered(contexts, at(label, side, "autocast"), unavailable(side))
+    for name, edited in (("same", same), ("different", different), ("contexts", contexts)):
+        assert_unresolved(score(edited, root), name)
+    for edited in (
+        altered(result, at(LABELS[0], *entry, "enabled"), not mode["enabled"]),
+        altered(result, at(LABELS[0], *entry, "dtype"), "torch.float16"),
+        altered(one, at(LABELS[1], *entry, "dtype"), "torch.float16"),
+        altered(one, ("runtime", "dtype"), "float16"),
+        altered(different, ("runtime", "dtype"), "float16"),
+    ):
+        assert_failed(score(edited, root))
+
+
 def test_the_measured_runtime_identity_on_cpu_is_not_admitted(tmp_path, generator, report):
     bound = make_bound(report, Plan(), runtime_id=scorer.MEASURED_RUNTIME_ID)
     _, root, session = run(tmp_path, generator, report, bound=bound)
@@ -1642,7 +1715,9 @@ def test_unavailable_staging_is_missing_evidence_and_a_different_input_fails(tmp
     """Revision 4 (driver): only an input observed to differ is a driver failure.
 
     Staging that cannot be judged (an absent root, manifest or listed file) is an
-    EvidenceError, so UNRESOLVED, even where a present file also differs.
+    EvidenceError, so UNRESOLVED, where the absence is what verify_manifest refused
+    (revision 5). The checkpoint's file set is checked before any file is hashed, so a
+    changed file beside an absent one is never inspected: unjudged, not a failure.
     """
 
     def verify(root, manifest, digest):
@@ -1677,8 +1752,91 @@ def test_unavailable_staging_is_missing_evidence_and_a_different_input_fails(tmp
     listing.write_text(json.dumps({"files": {"present.py": {}, "absent.py": {}}}))
     listed = hashlib.sha256(listing.read_bytes()).hexdigest()
     reason = "1 listed files absent, first absent.py"
-    assert v2.unstaged(source, listing, "source", listed) == reason
+    assert v2.unstaged(source, listing, "source", listed).reason == reason
     assert v2.unstaged(source, listing, "source", "0" * 64) is None
+
+
+def source_listing(order):
+    """A source manifest listing the pinned files in ``order``: its bytes."""
+    files = {name: {"sha256": SOURCE_HASHES[name], "bytes": 1} for name in order}
+    return json.dumps({"source_revision": SOURCE_REVISION, "files": files}).encode()
+
+
+def stage_source(root, absent=()):
+    """One byte for each pinned file, so none verifies; ``absent`` ones are not staged."""
+    for name in SOURCE_HASHES:
+        if name not in absent:
+            (root / name).parent.mkdir(parents=True, exist_ok=True)
+            (root / name).write_bytes(b"x")
+
+
+def test_a_refusal_absent_staging_does_not_explain_stays_a_failure(tmp_path):
+    """Revision 5 (review r4, R4-3): absent staging never hides an observed refusal.
+
+    verify_manifest stops at its first refusal. A different file it reached, an
+    unlisted file or a directory in place of a listed file is FAIL (StagingRefused),
+    with the absent staging carried beside it. Only a refusal of the absent staging
+    itself is UNRESOLVED.
+    """
+    source = tmp_path / "source"
+    stage_source(source, absent=("README.md",))
+    missing = "source staging unavailable: 1 listed files absent, first README.md"
+    others = [name for name in SOURCE_HASHES if name != "README.md"]
+    assert others[0] == "infer_mmu_sft.py"
+    for index, (order, refused) in enumerate(
+        (
+            # Verification reaches the changed file first: observed, so FAIL.
+            ([*others, "README.md"], "original artifact identity mismatch: infer_mmu_sft.py"),
+            # It reaches the absent file first: the changed file is never inspected.
+            (["README.md", *others], None),
+        )
+    ):
+        manifest = tmp_path / f"source-manifest-{index}.json"
+        manifest.write_bytes(source_listing(order))
+        digest = hashlib.sha256(manifest.read_bytes()).hexdigest()
+        if refused is None:
+            with pytest.raises(v1.EvidenceError, match=missing):
+                v2.verify_staged(source, manifest, kind="source", expected_sha256=digest)
+            continue
+        with pytest.raises(v2.StagingRefused, match=refused) as info:
+            v2.verify_staged(source, manifest, kind="source", expected_sha256=digest)
+        assert isinstance(info.value, CheckpointError) and info.value.missing == missing
+    options = {"variant_prefix": "nvidia/"}
+    missing = "checkpoint staging unavailable: 1 listed files absent, first model.safetensors"
+    for name, unlisted in (("extra", "extra.bin"), ("directory", "config.json")):
+        (tmp_path / name).mkdir()
+        root, manifest, digest = staged_checkpoint(tmp_path / name)
+        (root / "model.safetensors").unlink()
+        if name == "directory":  # a listed path present, but not as a file
+            (root / unlisted).unlink()
+            (root / unlisted).mkdir()
+        else:
+            (root / unlisted).write_bytes(b"x")
+        with pytest.raises(v2.StagingRefused, match="file set mismatch") as info:
+            v2.verify_staged(root, manifest, kind="checkpoint", expected_sha256=digest, **options)
+        assert info.value.missing == missing, name
+
+
+def test_execute_records_an_observed_refusal_beside_absent_staging_as_fail(tmp_path, monkeypatch):
+    """Revision 5 (review r4, R4-3): FAIL, with the absent staging a separate reason."""
+    raw = source_listing([*(name for name in SOURCE_HASHES if name != "README.md"), "README.md"])
+    context = {
+        "imported_source_manifest": str(tmp_path / "inputs" / "source-r5.json"),
+        "imported_source_manifest_sha256": hashlib.sha256(raw).hexdigest(),
+    }
+
+    def staged(inputs):
+        (inputs / "source-r5.json").write_bytes(raw)
+        stage_source(inputs / "source", absent=("README.md",))
+
+    code, _, output = execute_refused(tmp_path, monkeypatch, context, ALLOCATED, "xpu:0", staged)
+    assert code == 1
+    refusal = "StagingRefused: original artifact identity mismatch: infer_mmu_sft.py"
+    result = assert_refusal_finalized(output, code, refusal)
+    missing = "source staging unavailable: 1 listed files absent, first README.md"
+    assert result["failure_reasons"][:2] == [refusal, missing]
+    assert result["driver_failure"] == refusal
+    assert f"driver: {missing}" in result["screen_score"]["missing"]
 
 
 def test_execute_records_unavailable_staging_as_unresolved(tmp_path, monkeypatch):

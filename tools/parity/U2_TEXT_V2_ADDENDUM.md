@@ -1,6 +1,6 @@
-# U2 BF16 first-step screen, protocol v2.1: operational addendum (draft A1, second reissue)
+# U2 BF16 first-step screen, protocol v2.1: operational addendum (draft A1, third reissue)
 
-**Status.** Draft for Evaluation's freeze check of package revision 4.
+**Status.** Draft for Evaluation's freeze check of package revision 5.
 - **First issue** (package revision 2, SHA256
   `516029ab340349cd1f33ce61c871ba68fcdf01c20df60cdc06ceaae46d4bd1da`): review r2 did not
   adopt it.
@@ -9,8 +9,14 @@
   completion and signal claims (finding R2-1). Evaluation adopted it unchanged with its
   freeze of revision 3, as Paperclip document revision
   `2c96d95e-2c54-4bb3-978d-af1441caa622`.
-- **This second reissue** carries revision 4's hashes and adds the evidence sync
-  (section 2). Nothing else changes.
+- **Second reissue** (package revision 4, SHA256
+  `12654b30cc1ec96a7f020b6c060b1530c95eeaee22674bbfb69df04eb010c887`): it carried
+  revision 4's hashes and added the evidence sync (section 2). Review r4 requested
+  changes to revision 4's driver and scorer, so it was not adopted.
+- **This third reissue** carries revision 5's driver and scorer hashes. Nothing else
+  changes: revision 5 changes how staging refusals and two evidence records are scored,
+  not the schedule, the receipt, the resources, the launch template or what each exit
+  code means.
 
 It binds nothing until it is posted unchanged as a versioned Paperclip document, and the
 admission record names that document's revision and the SHA256 of its body
@@ -24,8 +30,8 @@ admission record names that document's revision and the SHA256 of its body
 
 | File | SHA256 |
 |---|---|
-| `tools/parity/u2_text_v2.py` (driver) | `db9ab8e9bbc4295c7b42c4904fad5329bcc4463e38b18504a729a0d4ec908b2c` |
-| `tools/parity/u2_text_v2_score.py` (scorer) | `05de322bcc69746d742cf96902814c62c68771a9c36a0630a3bf61a36645e8bd` |
+| `tools/parity/u2_text_v2.py` (driver) | `df24c23dd74b76042496392705d8a8fae12538889f09a5a3585dcf631616024d` |
+| `tools/parity/u2_text_v2_score.py` (scorer) | `7391787d6f98dc45a68881fe35bf7cfd5aa2f4fba804aedc28b0db922eea6ef1` |
 | `tools/parity/u2_text.py` (v1 evaluator, frozen) | `74366e7678bbefa3d6b7ffd54b76478759e76f6bed07140cee9a8cd961ec691e` |
 | `tests/fixtures/u2_aurora_text_parity_v1.json` (frozen) | `103aeddaf7175f74513f29ca748d3b331726468b5d35fdeff033079c9843c48f` |
 

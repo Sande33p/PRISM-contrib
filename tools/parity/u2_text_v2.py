@@ -708,8 +708,59 @@ def read_context(path: Path) -> tuple[bytes, dict[str, Any]]:
         raise v1.EvidenceError("private run context is not a well-formed JSON object") from exc
 
 
-def unstaged(root: Path, manifest: Path, kind: str, expected_sha256: str) -> str | None:
-    """Why the staged inputs cannot be judged, or None when nothing is missing.
+FILE_SET_MISMATCH = "checkpoint file set mismatch: "
+
+
+@dataclasses.dataclass(frozen=True)
+class Absence:
+    """Staging that is not there, and the verify_manifest refusals it alone explains.
+
+    New in revision 5. verify_manifest stops at its first refusal, so absent staging
+    explains a refusal only when the refusal is about that staging itself.
+    """
+
+    reason: str
+    refusals: frozenset[str]
+    file_set: bool = False  # a checkpoint file set lacks only absent files, holds no other
+
+    def explains(self, refusal: CheckpointError) -> bool:
+        message = str(refusal)
+        if message.startswith(FILE_SET_MISMATCH):
+            return self.file_set
+        return message in self.refusals
+
+
+class StagingRefused(CheckpointError):
+    """verify_manifest's refusal of an input observed to differ, beside absent staging.
+
+    New in revision 5. The refusal stands as an observed failure, so FAIL. ``missing``
+    says which staging is also absent; the driver records it as a separate failure
+    reason, so the result also shows the staging incomplete.
+    """
+
+    def __init__(self, refusal: CheckpointError, missing: str) -> None:
+        super().__init__(str(refusal))
+        self.missing = missing
+
+
+def listed_files(raw: bytes, kind: str) -> dict[str, Any] | None:
+    """A manifest's entries by path under the artifact root, or None if unlisted."""
+    files = json_object(raw).get("files")
+    if kind == "checkpoint" and isinstance(files, list):
+        return {
+            item["path"].removeprefix("nvidia/"): item
+            for item in files
+            if isinstance(item, dict)
+            and isinstance(item.get("path"), str)
+            and item["path"].startswith("nvidia/")
+        }
+    if kind == "source" and isinstance(files, dict):
+        return dict(files)
+    return None
+
+
+def unstaged(root: Path, manifest: Path, kind: str, expected_sha256: str) -> Absence | None:
+    """What staging is missing, or None when nothing is.
 
     Missing means an artifact root that is not a directory, a manifest that is not a
     regular file, or a file the trusted manifest lists that the staging lacks. A
@@ -717,48 +768,63 @@ def unstaged(root: Path, manifest: Path, kind: str, expected_sha256: str) -> str
     """
     try:
         if not safe_path(root).is_dir():
-            return "artifact root is not a directory"
+            return Absence(
+                "artifact root is not a directory",
+                frozenset({"artifact root must be a directory"}),
+            )
         path = safe_path(manifest.parent, manifest.name)
         if not path.is_file():
-            return "manifest is not a regular file"
+            return Absence(
+                "manifest is not a regular file",
+                frozenset({"manifest must be a bounded regular file"}),
+            )
         raw = path.read_bytes()
         if sha256(raw) != expected_sha256:
             return None
-        files = json_object(raw).get("files")
-        if kind == "checkpoint" and isinstance(files, list):
-            names = [
-                item["path"].removeprefix("nvidia/")
-                for item in files
-                if isinstance(item, dict)
-                and isinstance(item.get("path"), str)
-                and item["path"].startswith("nvidia/")
-            ]
-        elif kind == "source" and isinstance(files, dict):
-            names = [name for name in files if isinstance(name, str)]
-        else:
+        entries = listed_files(raw, kind)
+        if entries is None:
             return None
-        absent = sorted(name for name in names if not os.path.lexists(safe_path(root, name)))
+        absent = sorted(name for name in entries if not os.path.lexists(safe_path(root, name)))
+        if not absent:
+            return None
+        # Reached in manifest order, an absent file is refused as missing or invalid;
+        # a non-integer byte count would be refused even if the file were staged.
+        refusals = frozenset(
+            f"missing or invalid artifact: {name}"
+            for name in absent
+            if isinstance(entries[name], dict) and type(entries[name].get("bytes")) is int
+        )
+        file_set = False
+        if kind == "checkpoint":
+            present = {p.relative_to(root).as_posix() for p in root.rglob("*") if p.is_file()}
+            file_set = present <= set(entries) and set(entries) - present == set(absent)
     except (CheckpointError, OSError):
         return None
-    return f"{len(absent)} listed files absent, first {absent[0]}" if absent else None
+    return Absence(f"{len(absent)} listed files absent, first {absent[0]}", refusals, file_set)
 
 
 def verify_staged(root: Path, manifest: Path, *, kind: str, **options: Any) -> VerifiedFiles:
-    """verify_manifest, with unavailable staging refused as missing evidence.
+    """verify_manifest, with refusals that absent staging explains as missing evidence.
 
-    New in revision 4. When verify_manifest refuses, the staging is examined again.
-    If anything is missing (see ``unstaged``), the run cannot be judged: an
-    EvidenceError, so UNRESOLVED, even where a present file also differs, as after
-    an interrupted copy. Otherwise the CheckpointError stands, an observed failure:
-    a different manifest, identity, unlisted file or file hash.
+    New in revision 4; refusals classified by their cause in revision 5. When
+    verify_manifest refuses, the staging is examined again (see ``unstaged``). A
+    refusal that absent staging alone explains (no artifact root, no manifest, a
+    listed file absent where verification reached it, or a checkpoint file set that
+    lacks listed files and holds nothing else) is an EvidenceError, so UNRESOLVED; a
+    file verification never reached is unjudged. Any other refusal is an observed
+    failure, so FAIL: a different manifest, identity, unlisted file or file hash. If
+    staging is also absent then, StagingRefused carries it beside the failure.
     """
     try:
         return verify_manifest(root, manifest, kind=kind, **options)
     except CheckpointError as exc:
-        reason = unstaged(root, manifest, kind, options["expected_sha256"])
-        if reason is None:
+        absence = unstaged(root, manifest, kind, options["expected_sha256"])
+        if absence is None:
             raise
-        raise v1.EvidenceError(f"{kind} staging unavailable: {reason}") from exc
+        missing = f"{kind} staging unavailable: {absence.reason}"
+        if absence.explains(exc):
+            raise v1.EvidenceError(missing) from exc
+        raise StagingRefused(exc, missing) from exc
 
 
 def verify_session_end(
@@ -1226,6 +1292,8 @@ def run_admitted(
         result["failure_reasons"].append(reason)
         if isinstance(exc, CheckpointError):
             result["driver_failure"] = reason
+        if isinstance(exc, StagingRefused):  # the absent staging, beside the failure
+            result["failure_reasons"].append(exc.missing)
     return admission
 
 

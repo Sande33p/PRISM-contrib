@@ -495,6 +495,10 @@ AUTOCAST_SPECS: tuple[dict[str, Any], ...] = (
     {"device_type": _is_text, "enabled": _is_bool, "dtype": _is_text},
     {"device_type": _is_text, "unavailable": _is_text},
 )
+# The autocast mode v2.1 requires observed (revision 5). The ``unavailable`` form the
+# driver writes when the query raises is a diagnostic: the mode is missing evidence,
+# and the reason is never compared as a mode.
+AUTOCAST_MODE = ("device_type", "enabled", "dtype")
 ALLOCATOR_SPECS: tuple[dict[str, Any], ...] = (
     {"unavailable": _is_text},
     dict.fromkeys(ALLOCATOR_STATS, _is_stat),
@@ -938,7 +942,7 @@ def check_entry(label: str, call: dict[str, Any], f: Findings) -> None:
             f.choice(f"{label}: call.allocator.{side}", allocator.get(side), ALLOCATOR_SPECS)
     entry = call.get("model_entry")
     if isinstance(entry, dict):
-        f.choice(f"{label}: call.model_entry.autocast", entry.get("autocast"), AUTOCAST_SPECS)
+        check_autocast(f"{label}: call.model_entry.autocast", entry.get("autocast"), f)
         if entry.get("deterministic_algorithms") is True:
             f.failed(f"{label}: deterministic algorithms enabled at model entry")
         if entry.get("tracer_active") is False:
@@ -1290,17 +1294,32 @@ def comparable_inputs(call: dict[str, Any], mask_verified: bool) -> dict[str, An
     if isinstance(output, dict) and output:
         comparable["output"] = {k: output.get(k) for k in ("shape", "dtype", "device")}
     autocast = _dig(call, "model_entry", "autocast")
-    if autocast is not None:
-        comparable["autocast"] = autocast
+    if isinstance(autocast, dict):
+        # Observed mode fields only (revision 5): an unavailable reason is not a mode.
+        mode = {key: autocast[key] for key in AUTOCAST_MODE if autocast.get(key) is not None}
+        if mode:
+            comparable["autocast"] = mode
     backend = _dig(call, "attention_backend", "effective_hf_attn_implementation")
     if backend is not None:
         comparable["attention_implementation"] = backend
     return comparable
 
 
+def check_autocast(what: str, record: Any, f: Findings) -> None:
+    """A recorded autocast mode; the ``unavailable`` form is missing evidence (revision 5).
+
+    v2.1 requires the mode observed. The unavailable form passes its format check and
+    keeps the query's failure as a diagnostic, but the mode is not evidenced: no pass.
+    """
+    if f.choice(what, record, AUTOCAST_SPECS) and any(
+        record.get(key) is None for key in AUTOCAST_MODE
+    ):
+        f.absent(f"{what} not observed: {_brief(record['unavailable'])}")
+
+
 def check_mode(label: str, name: str, record: Any, f: Findings) -> None:
     if f.fields(f"{label}: {name}", record, CONTEXT_SPEC):
-        f.choice(f"{label}: {name}.autocast", record.get("autocast"), AUTOCAST_SPECS)
+        check_autocast(f"{label}: {name}.autocast", record.get("autocast"), f)
 
 
 def check_receipt_of_prism(label: str, capture: dict[str, Any], f: Findings) -> None:
@@ -1684,13 +1703,20 @@ def check_runtime(result: dict[str, Any], captures: list[Any], f: Findings) -> d
     }
     if hashes is None:
         f.absent("runtime seed_and_rng_state_hashes not recorded")
-    elif not isinstance(hashes, list) or not all(isinstance(item, dict) for item in hashes):
+    elif not isinstance(hashes, list):
         f.failed(f"runtime seed_and_rng_state_hashes are malformed: {_brief(hashes)}")
     else:
         # Every copy is checked (revision 4): its label before any lookup, its own
-        # format and seed as a capture's are, then against its capture.
+        # format and seed as a capture's are, then against its capture. A null copy is
+        # unrecorded (revision 5): missing, and the other copies are still checked.
         copied: set[str] = set()
         for index, item in enumerate(hashes):
+            if item is None:
+                f.absent(f"runtime RNG receipt {index} not recorded")
+                continue
+            if not isinstance(item, dict):
+                f.failed(f"runtime RNG receipt {index} is malformed: {_brief(item)}")
+                continue
             label = item.get("label")
             if label is None:
                 f.absent(f"runtime RNG receipt {index} label not recorded")
