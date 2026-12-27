@@ -63,7 +63,12 @@ from src.data.diffusion_batch import (
     TextTurn,
     compile_text_batch,
 )
-from src.modules.projector import U2_FEATURE_DIM, U2ContinuousProjector, check_u2_projector
+from src.modules.projector import (
+    U2_FEATURE_DIM,
+    U2_HIDDEN_SIZE,
+    U2ContinuousProjector,
+    check_u2_projector,
+)
 from src.objectives.masked_categorical import GLOBAL_POLICY, REFERENCE_POLICY
 
 FEATURES_SCHEMA = "prism_u2_engtest_features_v1"
@@ -568,6 +573,13 @@ class TrainConfig:
             raise EngtestRefused("max_grad_norm must be positive")
         if self.objective_policy not in (REFERENCE_POLICY, GLOBAL_POLICY):
             raise EngtestRefused("objective_policy must be a named PR4 policy")
+        if self.objective_policy == GLOBAL_POLICY and self.grad_accum > 1:
+            # Each micro-step normalises by its own weight and the loop divides by
+            # grad_accum, so the window would be a mean of means, not one weighted mean.
+            raise EngtestRefused(
+                f"objective_policy {GLOBAL_POLICY} needs grad_accum 1: accumulation "
+                "would average per-micro-step means instead of taking one weighted mean"
+            )
 
     def record(self) -> dict[str, Any]:
         """Return the JSON record of every field."""
@@ -606,9 +618,14 @@ class RunControl:
 
 
 def initial_projector(seed: int) -> U2ContinuousProjector:
-    """Return the FP32 CPU projector initialised from ``seed`` without touching global RNG."""
+    """Return the FP32 CPU projector initialised from ``seed`` without touching global RNG.
+
+    Only the CPU generator is seeded, inside a fork that restores it afterwards.
+    ``torch.manual_seed`` would also reseed every accelerator generator, which a
+    fork over no devices does not restore.
+    """
     with torch.random.fork_rng(devices=[]):
-        torch.manual_seed(seed)
+        torch.default_generator.manual_seed(seed)
         projector = U2ContinuousProjector()
     check_u2_projector(projector, trainable=True)
     return projector
@@ -788,6 +805,48 @@ def read_state(run_dir: Path, *, step: int | None = None) -> tuple[dict[str, Any
     return payload, info
 
 
+UNCOMMITTED_DIR = "uncommitted"
+_CHECKPOINT_FILE = re.compile(r"state-step(\d{6})\.pt(?:\.json)?")
+
+
+def set_aside_uncommitted(run_dir: Path, committed: int) -> list[str]:
+    """Move checkpoint files of steps after ``committed`` into ``checkpoints/uncommitted/``.
+
+    ``latest.json`` is the commit point and :func:`save_state` writes it last,
+    so a checkpoint or sidecar of a later step is what a save interrupted before
+    its commit left behind. Left in place, it would stop the resumed run from
+    saving that step. Nothing is deleted or overwritten: a name that is already
+    set aside gets a numeric suffix. Return the moved names relative to
+    ``checkpoints/``.
+    """
+    directory = Path(run_dir) / "checkpoints"
+    names = []
+    for entry in sorted(directory.iterdir()):
+        match = _CHECKPOINT_FILE.fullmatch(entry.name)
+        if match is None or int(match.group(1)) <= committed:
+            continue
+        if entry.is_symlink() or not entry.is_file():
+            raise EngtestRefused(f"resume refused: checkpoints/{entry.name} is not a regular file")
+        names.append(entry.name)
+    if not names:
+        return []
+    target = directory / UNCOMMITTED_DIR
+    if target.is_symlink() or (target.exists() and not target.is_dir()):
+        raise EngtestRefused(f"resume refused: checkpoints/{UNCOMMITTED_DIR} is not a directory")
+    target.mkdir(exist_ok=True)
+    moved = []
+    for name in names:
+        destination, suffix = target / name, 0
+        while destination.exists() or destination.is_symlink():
+            suffix += 1
+            destination = target / f"{name}.{suffix}"
+        os.rename(directory / name, destination)  # one job owns the run directory
+        moved.append(f"{UNCOMMITTED_DIR}/{destination.name}")
+    _fsync_dir(target)
+    _fsync_dir(directory)
+    return moved
+
+
 # --------------------------------------------------------------------------------------
 # Training
 
@@ -897,12 +956,25 @@ def train(
         "codec_identity": dict(codec.identity),
         "binding": dict(forward.binding),
     }
+    try:
+        run_identities = json.loads(canonical(dict(identities or {})))
+    except (TypeError, ValueError) as exc:
+        raise EngtestRefused("identities must be JSON") from exc
     resumed: dict[str, Any] | None = None
+    set_aside: list[str] = []
     if resume:
         payload, resumed = read_state(run_dir)
         for key, value in context.items():
             if payload.get(key) != value:
                 raise EngtestRefused(f"resume refused: {key} differs from the checkpoint")
+        # The continuity check makes the same comparison between the run records.
+        if not isinstance(payload.get("identities"), dict) or _cross_job_identities(
+            payload["identities"]
+        ) != _cross_job_identities(run_identities):
+            raise EngtestRefused(
+                "resume refused: identities differ from the checkpoint in more than "
+                "the PBS job id and device uuid"
+            )
         step = payload["step"]
         if (
             type(step) is not int
@@ -910,6 +982,10 @@ def train(
             or payload.get("cursor") != step * config.grad_accum
         ):
             raise EngtestRefused("resume refused: checkpoint step or data cursor is inconsistent")
+        problems = _optimizer_problems(payload.get("optimizer"), step)
+        problems += _rng_problems(payload.get("rng"))
+        if problems:
+            raise EngtestRefused("resume refused: the checkpoint " + "; ".join(problems))
         try:
             projector = load_projector_checkpoint(payload["projector"], expected_manifest=manifest)
         except ValueError as exc:
@@ -918,6 +994,7 @@ def train(
         optimizer = make_optimizer(projector, config)
         optimizer.load_state_dict(payload["optimizer"])
         restore_rng(payload["rng"], device)
+        set_aside = set_aside_uncommitted(run_dir, step)
         last_saved: int | None = step
     else:
         step = 0
@@ -938,6 +1015,7 @@ def train(
             "rng": capture_rng(device),
             "train_config": config.record(),
             **context,
+            "identities": run_identities,
         }
 
     orders: dict[int, tuple[int, ...]] = {}
@@ -1057,6 +1135,7 @@ def train(
         "end_step": step,
         "target_steps": config.steps,
         "resumed_from": resumed,
+        "set_aside_checkpoints": set_aside,
         "checkpoint": checkpoint,
         "train_config": config.record(),
         "control": control.record(),
@@ -1073,7 +1152,7 @@ def train(
             "peak_allocated_bytes": max(allocated) if None not in allocated and allocated else None,
             "peak_reserved_bytes": max(reserved) if None not in reserved and reserved else None,
         },
-        "identities": dict(identities or {}),
+        "identities": run_identities,
     }
     write_json(run_dir / f"run-{label}.json", result_record)
     return result_record
@@ -1389,6 +1468,30 @@ _IDENTITY_TEXT = (
     "tokenizer_digest",
     "renderer_revision",
 )
+# The runtime identity train_projector.runtime_record() writes, in its order; a test
+# pins the two, and determinism_state() to DETERMINISM_SWITCHES.
+RUNTIME_PACKAGES = (
+    "torch",
+    "transformers",
+    "safetensors",
+    "numpy",
+    "intel-extension-for-pytorch",
+)
+DETERMINISM_SWITCHES = (
+    "deterministic_algorithms",
+    "deterministic_warn_only",
+    "mkldnn_deterministic",
+    "fill_uninitialized_memory",
+)
+RUNTIME_FIELDS = (
+    "python_version",
+    "platform",
+    "package_versions",
+    "device",
+    "device_identity",
+    *DETERMINISM_SWITCHES,
+    "pbs_jobid",
+)
 # The fields train() writes for every micro-step.
 MICRO_FIELDS = (
     "micro",
@@ -1513,10 +1616,49 @@ def _identity_problems(identities: object) -> list[str]:
             valid = value is None or (isinstance(value, str) and value != "")
         elif key in _IDENTITY_TEXT:
             valid = isinstance(value, str) and value != ""
-        else:  # the two digest maps, the special token ids and the runtime record
+        elif key == "runtime":
+            if isinstance(value, dict):
+                problems.extend(_runtime_problems(value))
+                continue
+            valid = False
+        else:  # the two digest maps and the special token ids
             valid = isinstance(value, dict) and len(value) > 0
         if not valid:
             problems.append(f"identity {key} is empty or malformed")
+    return problems
+
+
+def _runtime_field_ok(key: str, value: object) -> bool:
+    if key == "package_versions":
+        return (
+            isinstance(value, dict)
+            and set(value) == set(RUNTIME_PACKAGES)
+            and isinstance(value["torch"], str)
+            and all(
+                item is None or (isinstance(item, str) and item != "") for item in value.values()
+            )
+        )
+    if key in DETERMINISM_SWITCHES:
+        return type(value) is bool
+    if key == "pbs_jobid":
+        return value is None or isinstance(value, str)
+    return isinstance(value, str) and value != ""  # versions, platform and device names
+
+
+def _runtime_problems(runtime: Mapping[str, Any]) -> list[str]:
+    """Return what is wrong with a runtime identity; runtime_record() writes every field."""
+    problems = []
+    missing = [key for key in RUNTIME_FIELDS if key not in runtime]
+    if missing:
+        problems.append("identity runtime lacks " + ", ".join(missing))
+    extra = sorted(str(key) for key in runtime if key not in RUNTIME_FIELDS)
+    if extra:
+        problems.append("identity runtime has unexpected " + ", ".join(extra[:_MAX_LISTED]))
+    malformed = [
+        key for key in RUNTIME_FIELDS if key in runtime and not _runtime_field_ok(key, runtime[key])
+    ]
+    if malformed:
+        problems.append("identity runtime has malformed " + ", ".join(malformed))
     return problems
 
 
@@ -1663,6 +1805,124 @@ def _micro_key(item: Mapping[str, Any]) -> tuple[Any, ...]:
     return (item["micro"], item["sample_index"], item["compile_seed"], item["batch_digest"])
 
 
+# The projector's tensors in optimizer order, the weight and then the bias.
+_PROJECTOR_SHAPES = ((U2_HIDDEN_SIZE, U2_FEATURE_DIM), (U2_HIDDEN_SIZE,))
+_ADAM_FIELDS = {"step", "exp_avg", "exp_avg_sq"}
+
+
+def _dense_cpu(value: object, dtype: torch.dtype, shape: tuple[int, ...] | None) -> bool:
+    """Whether ``value`` is a dense CPU tensor of ``dtype``; ``None`` means any 1-D non-empty."""
+    return (
+        isinstance(value, torch.Tensor)
+        and value.layout == torch.strided
+        and value.device.type == "cpu"
+        and value.dtype == dtype
+        and (
+            tuple(value.shape) == shape
+            if shape is not None
+            else value.dim() == 1 and value.numel() > 0
+        )
+    )
+
+
+def _words(value: object, length: int) -> bool:
+    """Whether ``value`` is the int64 tensor of ``length`` 32-bit words an RNG state holds."""
+    return (
+        isinstance(value, torch.Tensor)
+        and _dense_cpu(value, torch.int64, (length,))
+        and bool(((value >= 0) & (value <= 0xFFFFFFFF)).all())
+    )
+
+
+def _finite_float_value(value: object) -> bool:
+    return type(value) is float and math.isfinite(value)
+
+
+def _optimizer_problems(optimizer: object, step: int) -> list[str]:
+    """Return what is wrong with the AdamW state a checkpoint at ``step`` must hold."""
+    if not isinstance(optimizer, dict) or set(optimizer) != {"state", "param_groups"}:
+        return ["has no optimizer state"]
+    groups, state = optimizer["param_groups"], optimizer["state"]
+    if not (
+        isinstance(groups, list)
+        and len(groups) == 1
+        and isinstance(groups[0], dict)
+        and groups[0].get("params") == [0, 1]
+    ):
+        return ["has optimizer parameter groups other than one over the projector"]
+    if not isinstance(state, dict):
+        return ["has no optimizer state"]
+    if step == 0:
+        return ["has optimizer state before its first step"] if state else []
+    if set(state) != {0, 1}:
+        return ["has optimizer state that does not cover exactly the projector's two tensors"]
+    problems = []
+    for index, shape in enumerate(_PROJECTOR_SHAPES):
+        entry = state[index]
+        if not isinstance(entry, dict) or set(entry) != _ADAM_FIELDS:
+            problems.append(f"has optimizer state {index} with missing or extra fields")
+            continue
+        count = entry["step"]
+        if not (
+            isinstance(count, torch.Tensor)
+            and count.numel() == 1
+            and count.is_floating_point()
+            and float(count) == step
+        ):
+            problems.append(f"has optimizer state {index} whose step count is not {step}")
+        moments = (entry["exp_avg"], entry["exp_avg_sq"])
+        if not (
+            all(_dense_cpu(moment, torch.float32, shape) for moment in moments)
+            and all(bool(torch.isfinite(moment).all()) for moment in moments)
+            and bool((entry["exp_avg_sq"] >= 0).all())
+        ):
+            problems.append(f"has optimizer state {index} with malformed or non-finite moments")
+    return problems
+
+
+def _rng_problems(rng: object) -> list[str]:
+    """Return what is wrong with the RNG states :func:`capture_rng` saves."""
+    if not isinstance(rng, dict) or set(rng) != {"python", "numpy", "torch_cpu", "device"}:
+        return ["has no complete RNG state"]
+    problems = []
+    python = rng["python"]
+    if not (
+        isinstance(python, dict)
+        and set(python) == {"version", "internal", "gauss_next"}
+        and type(python["version"]) is int
+        and python["version"] == random.Random.VERSION
+        and _words(python["internal"], 625)
+        and (python["gauss_next"] is None or _finite_float_value(python["gauss_next"]))
+    ):
+        problems.append("has a malformed Python RNG state")
+    legacy = rng["numpy"]
+    if not (
+        isinstance(legacy, dict)
+        and set(legacy) == {"name", "keys", "pos", "has_gauss", "cached_gaussian"}
+        and type(legacy["name"]) is str
+        and legacy["name"] == "MT19937"
+        and _words(legacy["keys"], 624)
+        and type(legacy["pos"]) is int
+        and 0 <= legacy["pos"] <= 624
+        and type(legacy["has_gauss"]) is int
+        and legacy["has_gauss"] in (0, 1)
+        and _finite_float_value(legacy["cached_gaussian"])
+    ):
+        problems.append("has a malformed NumPy RNG state")
+    if not _dense_cpu(rng["torch_cpu"], torch.uint8, None):
+        problems.append("has a malformed torch CPU RNG state")
+    device = rng["device"]
+    if device is not None and not (
+        isinstance(device, dict)
+        and set(device) == {"type", "state"}
+        and type(device["type"]) is str
+        and device["type"] in ("cuda", "xpu")
+        and _dense_cpu(device["state"], torch.uint8, None)
+    ):
+        problems.append("has a malformed accelerator RNG state")
+    return problems
+
+
 def _payload_problems(
     payload: dict[str, Any],
     info: dict[str, Any],
@@ -1686,6 +1946,8 @@ def _payload_problems(
             payload.get(key) != record[key] for key in CONTEXT_FIELDS
         ):
             problems.append("binds a context that differs from its run record")
+    problems.extend(_optimizer_problems(payload.get("optimizer"), info["step"]))
+    problems.extend(_rng_problems(payload.get("rng")))
     projector = payload.get("projector")
     text = projector.get("manifest") if isinstance(projector, dict) else None
     try:
@@ -1965,9 +2227,8 @@ def verify_continuity(
                 "bitwise": all(torch.equal(a_state[key], b_state[key]) for key in b_state),
                 "relative_l2": relative,
                 "relative_update_l2": update,
-                "optimizer_bitwise": _same(
-                    got_payload.get("optimizer"), want_payload.get("optimizer")
-                ),
+                # Both optimizer states passed _optimizer_problems, so neither is missing.
+                "optimizer_bitwise": _same(got_payload["optimizer"], want_payload["optimizer"]),
             }
             checks["projector"] = relative is not None and update is not None
 

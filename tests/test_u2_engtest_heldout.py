@@ -634,6 +634,41 @@ def test_cli_heldout_problems_never_change_the_exit_code(cli, tmp_path, capsys):
     assert section["status"] == "plan_refused" and "at least 1" in section["error"]
 
 
+@pytest.mark.parametrize(
+    ("targets", "expected"),
+    [
+        # A refusal ends at once, so its time must not replace the first estimate.
+        (("run:3", "run:4"), [("run:3", "refused"), ("run:4", "skipped_deadline")]),
+        # A scored target's time does replace it.
+        (("run:4", "run:2"), [("run:4", "scored"), ("run:2", "scored")]),
+    ],
+    ids=("refused-first", "scored-first"),
+)
+def test_only_a_scored_target_replaces_the_first_heldout_estimate(
+    cli, tmp_path, capsys, monkeypatch, targets, expected
+):
+    # Found in review (PR 12): the near-zero time of a refused target replaced the
+    # first estimate, so the next target could start too close to the deadline.
+    features = write_features(tmp_path / "features", split="fit")
+    heldout = write_heldout(tmp_path / "heldout")
+    now = [time.time()]  # the injected clock stands still unless the test moves it
+    real_mark = cli.train_projector._Phases.mark
+    first_done = "heldout." + targets[0].replace(":", "-")
+
+    def mark(self, name):
+        real_mark(self, name)
+        if name == first_done:
+            now[0] += 2500.0  # leaves 1100 s: the 1000 s estimate plus 300 s margin is late
+
+    monkeypatch.setattr(cli.train_projector._Phases, "mark", mark)
+    late = ["--deadline-unix", str(now[0] + 3600), "--heldout-first-estimate-s", "1000"]
+    args = argv(tmp_path, features, "solo", *heldout_args(heldout, tmp_path / "d", *targets), *late)
+    args = at(args, "--run-dir", tmp_path / "run")
+    assert cli.train_projector.main(args, loader=toy_loader(cli, []), clock=lambda: now[0]) == 0
+    line = status(capsys)
+    assert [(t["target"], t["status"]) for t in line["diagnostics"]["heldout"]] == expected
+
+
 def test_cli_refuses_inconsistent_heldout_requests(cli, tmp_path, capsys):
     features = write_features(tmp_path / "features", split="fit")
     heldout = write_heldout(tmp_path / "heldout")
@@ -738,3 +773,12 @@ def test_runtime_record_carries_the_determinism_switches(cli):
     assert {k: v for k, v in inside.items() if k != "pbs_jobid"} != {
         k: v for k, v in outside.items() if k != "pbs_jobid"
     }
+
+
+def test_runtime_record_has_exactly_the_fields_the_checks_require(cli):
+    # Found in review (PR 12): the checks took any non-empty runtime record; now they
+    # require these fields, so the CLI must write all of them and nothing else.
+    record = cli.train_projector.runtime_record(torch.device("cpu"), "cpu")
+    assert tuple(record) == engtest.RUNTIME_FIELDS
+    assert tuple(record["package_versions"]) == engtest.RUNTIME_PACKAGES
+    assert engtest._runtime_problems(record) == []

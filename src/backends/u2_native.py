@@ -76,6 +76,7 @@ from ..modules.projector import (
     U2_HIDDEN_SIZE,
     U2_PROJECTOR_SCHEMA,
     U2ContinuousProjector,
+    autocast_off,
     check_u2_projector,
 )
 from ..objectives.masked_categorical import (
@@ -1232,10 +1233,13 @@ def _route(gate: _SourceModule, hidden: Tensor) -> tuple[Tensor, Tensor]:
 
     Only the integer top-k indices are taken from the routing branch, so no
     derivative passes through selection; the selected weights are gathered from
-    the live scores and keep their derivatives.
+    the live scores and keep their derivatives. Autocast is off for the gate,
+    which an enclosing autocast region would otherwise run in BF16 or FP16
+    before the top-k.
     """
     flat = hidden.view(-1, hidden.shape[-1])
-    logits = F.linear(flat.type(torch.float32), gate.weight.type(torch.float32))
+    with autocast_off(flat.device):
+        logits = F.linear(flat.type(torch.float32), gate.weight.type(torch.float32))
     scores = torch.sigmoid(logits.float()).type_as(logits)
     routing = scores + gate.expert_bias
     tokens = routing.shape[0]
@@ -1789,9 +1793,10 @@ class U2NativeForward:
             plan.embeddings.padding_idx,
         )
         embeds = embeds.index_copy(0, text_index.to(device), text)
-        if batch.prefix_rows.numel():
-            projected = projector(batch.prefix_features.to(device)).to(dtype)
-            embeds = embeds.index_copy(0, batch.prefix_rows.to(device), projected)
+        # Always project, even the [0, 768] features of a text-only batch: the loss
+        # then stays connected to the projector and backward() gives zero gradients.
+        projected = projector(batch.prefix_features.to(device)).to(dtype)
+        embeds = embeds.index_copy(0, batch.prefix_rows.to(device), projected)
         observe: list[Tensor] | None = [] if observe_routing else None
         hidden = _run_backbone(
             plan,
@@ -2081,9 +2086,11 @@ def _complete(check: Callable[..., None], exc: BaseException) -> None:
 
 
 def _project(projector: U2ContinuousProjector, features: Tensor) -> Tensor:
-    # U2ContinuousProjector.forward without module dispatch, so no hook can run.
+    # U2ContinuousProjector.forward without module dispatch, so no hook can run;
+    # autocast is off as there, so the output is FP32.
     linear = projector.linear
-    return F.linear(features.to(torch.float32), linear.weight, linear.bias)
+    with autocast_off(features.device):
+        return F.linear(features.to(torch.float32), linear.weight, linear.bias)
 
 
 class U2NativeAdapter:

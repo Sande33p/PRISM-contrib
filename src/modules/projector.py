@@ -8,8 +8,10 @@ embedding before or after that normalization. ``RMSNorm`` is the LLaMA/OLMo-styl
 normalization one of those modes selects.
 """
 
+import contextlib
 import logging
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -365,6 +367,18 @@ U2_PROJECTOR_PARAMETERS = U2_FEATURE_DIM * U2_HIDDEN_SIZE + U2_HIDDEN_SIZE
 U2_PROJECTOR_PARAMETER_CEILING = 20_000_000
 
 
+def autocast_off(device: torch.device) -> contextlib.AbstractContextManager[Any]:
+    """Return a context that turns autocast off on ``device``.
+
+    The U2 projector and the U2 router are FP32 islands: under an enclosing
+    autocast region their linear maps would run in BF16 or FP16. Devices without
+    autocast support (``meta``, for example) get a no-op context.
+    """
+    if torch.amp.is_autocast_available(device.type):
+        return torch.autocast(device_type=device.type, enabled=False)
+    return contextlib.nullcontext()
+
+
 class U2ContinuousProjector(nn.Module):
     """The only admitted native U2 prefix projector: one biased FP32 linear map.
 
@@ -373,6 +387,8 @@ class U2ContinuousProjector(nn.Module):
     normalization, activation, modality embedding, bottleneck, LoRA or
     resampler, and ``ModalityProjector`` is unrelated. Parameters stay FP32;
     callers cast the FP32 output to the backbone dtype, which keeps autograd.
+    The output is FP32 even inside an autocast region, which is switched off
+    for the projection.
     """
 
     def __init__(self) -> None:
@@ -389,7 +405,8 @@ class U2ContinuousProjector(nn.Module):
             or not features.is_floating_point()
         ):
             raise ValueError("U2 projector input must be floating [N, 768]")
-        return self.linear(features.to(torch.float32))
+        with autocast_off(features.device):
+            return self.linear(features.to(torch.float32))
 
 
 def check_u2_projector(projector: nn.Module, *, trainable: bool | None = None) -> None:

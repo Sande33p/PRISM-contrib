@@ -24,6 +24,7 @@ from src.backends.u2_native import (
     load_projector_checkpoint,
     projector_manifest,
 )
+from src.modules.projector import U2ContinuousProjector
 from src.training import u2_projector_engtest as engtest
 
 from test_u2_native_contract import CONTRACT, FEATURES, PROMPT_VOCAB, SYNTHETIC, bind, build_toy
@@ -37,6 +38,26 @@ CAPTIONS = (
     "Noisy flux with a broad bump.",
     "Flat spectrum, no clear lines.",
 )
+# The runtime identity train_projector.runtime_record() writes, in its order, with
+# synthetic values.
+SYNTHETIC_RUNTIME = {
+    "python_version": "3.12.12",
+    "platform": "synthetic-platform",
+    "package_versions": {
+        "torch": "2.9.1",
+        "transformers": "4.57.3",
+        "safetensors": "0.6.2",
+        "numpy": "2.2.6",
+        "intel-extension-for-pytorch": None,
+    },
+    "device": "cpu",
+    "device_identity": "cpu",
+    "deterministic_algorithms": False,
+    "deterministic_warn_only": False,
+    "mkldnn_deterministic": False,
+    "fill_uninitialized_memory": True,
+    "pbs_jobid": None,
+}
 # The identities the training CLI records, with synthetic values.
 SYNTHETIC_IDENTITIES = {
     "u2_provenance_sha256": "1" * 64,
@@ -53,7 +74,7 @@ SYNTHETIC_IDENTITIES = {
     "renderer_revision": "synthetic-renderer-v1",
     "tokenizer_artifact_sha256s": {"tokenizer.json": "8" * 64},
     "special_token_ids": {"mask": 5},
-    "runtime": {"device": "cpu", "pbs_jobid": None},
+    "runtime": SYNTHETIC_RUNTIME,
 }
 # The protocol of the resumed_runs fixture, and the CLI's engineering tolerances.
 PROTOCOL = {"expected_steps": 4, "expected_stop_step": 2, "expected_grad_accum": 2}
@@ -352,6 +373,55 @@ def test_training_steps_are_finite_and_only_the_projector_moves(tmp_path):
     assert set(payload["optimizer"]["state"]) == {0, 1}
 
 
+def test_global_policy_refuses_gradient_accumulation(tmp_path):
+    # Found in review (PR 12): accumulated GLOBAL micro-steps averaged per-micro-step
+    # means; with weights 1 and 3 and losses 2 and 4 that is 3, not the weighted 3.5.
+    with pytest.raises(engtest.EngtestRefused, match="needs grad_accum 1"):
+        engtest.TrainConfig(steps=1, objective_policy=engtest.GLOBAL_POLICY)
+    with pytest.raises(engtest.EngtestRefused, match="needs grad_accum 1"):
+        engtest.TrainConfig(steps=1, grad_accum=2, objective_policy=engtest.GLOBAL_POLICY)
+    config = engtest.TrainConfig(
+        steps=1, grad_accum=1, lr=1e-3, block_size=4, objective_policy=engtest.GLOBAL_POLICY
+    )
+    features = engtest.load_feature_set(write_features(tmp_path / "f"))
+    control = engtest.RunControl(final_full_verify=False)
+    result = run(
+        fresh_forward(), features, tmp_path / "run", "solo", config=config, control=control
+    )
+    assert result["status"] == "completed" and result["end_step"] == 1
+    assert result["train_config"]["objective_policy"] == engtest.GLOBAL_POLICY
+
+
+def test_initial_projector_seeds_only_the_cpu_generator(monkeypatch):
+    # Found in review (PR 12): torch.manual_seed also reseeds every accelerator
+    # generator, which fork_rng(devices=[]) does not restore, so scoring reference:0
+    # changed the device RNG state before evaluate_projector() captured it.
+    with torch.random.fork_rng(devices=[]):
+        torch.manual_seed(7)
+        expected = U2ContinuousProjector().state_dict()
+    calls = []
+
+    def recorder(label):
+        return lambda *args, **kwargs: calls.append(label)
+
+    for module, name in (
+        (torch, "manual_seed"),
+        (torch.random, "manual_seed"),
+        (torch.cuda, "manual_seed"),
+        (torch.cuda, "manual_seed_all"),
+        (torch.xpu, "manual_seed"),
+        (torch.xpu, "manual_seed_all"),
+        (torch.mps, "manual_seed"),
+    ):
+        monkeypatch.setattr(module, name, recorder(f"{module.__name__}.{name}"), raising=False)
+    before = torch.get_rng_state()
+    state = engtest.initial_projector(7).state_dict()
+    assert calls == []
+    assert torch.equal(torch.get_rng_state(), before)
+    assert set(state) == set(expected)
+    assert all(torch.equal(state[key], expected[key]) for key in expected)
+
+
 def test_checkpoint_round_trip_under_weights_only(resumed_runs):
     payload, info = engtest.read_state(resumed_runs.base / "split")
     assert info["step"] == 4 and payload["cursor"] == 8
@@ -411,6 +481,16 @@ def test_run_identity_fields_are_the_ones_the_training_cli_records():
     assert tuple(SYNTHETIC_IDENTITIES) == engtest.RUN_IDENTITY_FIELDS
 
 
+def test_the_synthetic_runtime_has_every_field_the_check_requires():
+    # The CLI side of this pin is in test_u2_engtest_heldout.py.
+    assert tuple(SYNTHETIC_RUNTIME) == engtest.RUNTIME_FIELDS
+    assert tuple(SYNTHETIC_RUNTIME["package_versions"]) == engtest.RUNTIME_PACKAGES
+    assert tuple(engtest.determinism_state()) == engtest.DETERMINISM_SWITCHES
+    assert engtest._runtime_problems(SYNTHETIC_RUNTIME) == []
+    for job in ("101.pbs-server.example", None):
+        assert engtest._runtime_problems({**SYNTHETIC_RUNTIME, "pbs_jobid": job}) == []
+
+
 def copy_run(source, target):
     target.mkdir()
     for path in source.iterdir():
@@ -460,26 +540,41 @@ def inject_loss(path, step, token):
     path.write_text("\n".join(lines) + "\n")
 
 
+def rewrite_payload(run_dir, label, step, change, *, rebind=True):
+    """Save the checkpoint of ``step`` again after ``change`` edits its payload in place.
+
+    The new file gets its own sidecar and ``latest.json``, so only the payload
+    checks can reject it; ``rebind`` also points the run record at it.
+    """
+    payload, _ = engtest.read_state(run_dir, step=step)
+    change(payload)
+    for name in (f"state-step{step:06d}.pt", f"state-step{step:06d}.pt.json"):
+        (run_dir / "checkpoints" / name).unlink()
+    info = engtest.save_state(run_dir, payload)
+    if rebind:
+        rewrite_json(run_dir / f"run-{label}.json", lambda record: record.update(checkpoint=info))
+
+
 def forge_final(run_dir, label, step, state_of, *, rebind=True):
     """Replace a run's final checkpoint with a projector state that ``state_of`` builds.
 
     The forged state gets a matching state digest, so only the check's own
     validation can reject it; ``rebind`` also points the run record at it.
     """
-    payload, _ = engtest.read_state(run_dir, step=step)
-    text = payload["projector"]["manifest"]
-    state = state_of({key: value.clone() for key, value in payload["projector"]["state"].items()})
-    payload["projector"] = {
-        "schema": payload["projector"]["schema"],
-        "manifest": text,
-        "state": state,
-        "state_digest": u2_native._state_digest(text, state),
-    }
-    for name in (f"state-step{step:06d}.pt", f"state-step{step:06d}.pt.json"):
-        (run_dir / "checkpoints" / name).unlink()
-    info = engtest.save_state(run_dir, payload)
-    if rebind:
-        rewrite_json(run_dir / f"run-{label}.json", lambda record: record.update(checkpoint=info))
+
+    def forge(payload):
+        text = payload["projector"]["manifest"]
+        state = state_of(
+            {key: value.clone() for key, value in payload["projector"]["state"].items()}
+        )
+        payload["projector"] = {
+            "schema": payload["projector"]["schema"],
+            "manifest": text,
+            "state": state,
+            "state_digest": u2_native._state_digest(text, state),
+        }
+
+    rewrite_payload(run_dir, label, step, forge, rebind=rebind)
 
 
 def test_continuity_fails_on_a_changed_loss(resumed_runs, tmp_path):
@@ -597,6 +692,81 @@ def test_continuity_fails_on_a_checkpoint_its_run_record_does_not_name(resumed_r
     assert not report["passed"] and not report["checks"]["checkpoints"]
 
 
+def adam(payload, index):
+    return payload["optimizer"]["state"][index]
+
+
+def negative_second_moment(payload):
+    adam(payload, 0)["exp_avg_sq"].view(-1)[0] = -1.0
+
+
+# Each defect edits a checkpoint payload in place; the message is the check's.
+PAYLOAD_DEFECTS = {
+    "no-optimizer": (lambda p: p.pop("optimizer"), "has no optimizer state"),
+    "cleared-optimizer-state": (
+        lambda p: p["optimizer"]["state"].clear(),
+        "has optimizer state that does not cover exactly the projector's two tensors",
+    ),
+    "foreign-optimizer-state": (
+        lambda p: p["optimizer"]["state"].update({2: {}}),
+        "has optimizer state that does not cover exactly the projector's two tensors",
+    ),
+    "extra-adam-field": (
+        lambda p: adam(p, 0).update(max_exp_avg_sq=adam(p, 0)["exp_avg_sq"].clone()),
+        "has optimizer state 0 with missing or extra fields",
+    ),
+    "step-count": (
+        lambda p: adam(p, 1)["step"].add_(1),
+        "has optimizer state 1 whose step count is not {step}",
+    ),
+    "non-finite-moment": (
+        lambda p: adam(p, 1)["exp_avg"].fill_(float("nan")),
+        "has optimizer state 1 with malformed or non-finite moments",
+    ),
+    "negative-second-moment": (
+        negative_second_moment,
+        "has optimizer state 0 with malformed or non-finite moments",
+    ),
+    "no-rng": (lambda p: p.pop("rng"), "has no complete RNG state"),
+    "python-rng": (
+        lambda p: p["rng"]["python"].update(internal=torch.zeros(624, dtype=torch.int64)),
+        "has a malformed Python RNG state",
+    ),
+    "numpy-rng": (
+        lambda p: p["rng"]["numpy"].update(pos=625),
+        "has a malformed NumPy RNG state",
+    ),
+    "torch-rng": (
+        lambda p: p["rng"].update(torch_cpu=p["rng"]["torch_cpu"].to(torch.int64)),
+        "has a malformed torch CPU RNG state",
+    ),
+    "device-rng": (
+        lambda p: p["rng"].update(device={"type": "cpu", "state": p["rng"]["torch_cpu"]}),
+        "has a malformed accelerator RNG state",
+    ),
+}
+
+
+@pytest.mark.parametrize("defect", tuple(PAYLOAD_DEFECTS))
+def test_continuity_fails_on_the_same_incomplete_checkpoints_in_both_runs(
+    resumed_runs, tmp_path, defect
+):
+    # Found in review (PR 12): two final checkpoints without optimizer or RNG state
+    # passed, and their absent optimizer states even compared bitwise equal.
+    change, message = PAYLOAD_DEFECTS[defect]
+    split, reference = copy_runs(resumed_runs, tmp_path)
+    rewrite_payload(split, "part-b", 4, change)
+    rewrite_payload(reference, "reference", 4, change)
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    message = message.format(step=4)
+    assert report["failures"] == [
+        f"part-b checkpoint at step 4 {message}",
+        f"reference checkpoint at step 4 {message}",
+    ]
+    assert not report["passed"] and not report["checks"]["checkpoints"]
+    assert not report["checks"]["projector"]
+
+
 @pytest.mark.parametrize(
     ("field", "expected"),
     [
@@ -620,6 +790,54 @@ def test_continuity_fails_on_a_field_missing_from_all_three_records(
 
     for path in all_records(split, reference):
         rewrite_json(path, drop)
+    report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
+    assert not report["passed"] and not report["checks"]["records"]
+    for path in all_records(split, reference):
+        assert f"{path.name}: {expected}" in report["failures"]
+
+
+@pytest.mark.parametrize(
+    ("change", "expected"),
+    [
+        (
+            lambda identities: identities["runtime"].pop("package_versions"),
+            "identity runtime lacks package_versions",
+        ),
+        (
+            lambda identities: identities["runtime"].update(environment="x"),
+            "identity runtime has unexpected environment",
+        ),
+        (
+            lambda identities: identities["runtime"].update(deterministic_algorithms=0),
+            "identity runtime has malformed deterministic_algorithms",
+        ),
+        (
+            lambda identities: identities["runtime"].update(package_versions={"torch": "2.9.1"}),
+            "identity runtime has malformed package_versions",
+        ),
+        (
+            lambda identities: identities["runtime"].update(device_identity=""),
+            "identity runtime has malformed device_identity",
+        ),
+        (
+            lambda identities: identities["runtime"].update(pbs_jobid=101),
+            "identity runtime has malformed pbs_jobid",
+        ),
+        (
+            lambda identities: identities.update(runtime=[]),
+            "identity runtime is empty or malformed",
+        ),
+    ],
+    ids=["missing", "unexpected", "switch", "packages", "device", "job", "not-a-record"],
+)
+def test_continuity_fails_on_the_same_incomplete_runtime_in_all_three_records(
+    resumed_runs, tmp_path, change, expected
+):
+    # Found in review (PR 12): any non-empty runtime record passed, so the same
+    # incomplete one in all three records compared equal.
+    split, reference = copy_runs(resumed_runs, tmp_path)
+    for path in all_records(split, reference):
+        rewrite_json(path, lambda record: change(record["identities"]))
     report = engtest.verify_continuity(split, reference, **PROTOCOL, **LOOSE)
     assert not report["passed"] and not report["checks"]["records"]
     for path in all_records(split, reference):
@@ -651,14 +869,12 @@ def test_cross_job_identities_drop_only_the_job_id_and_the_device_uuid():
     record = {"identities": identities}
     on_job(101, "00000000-0000-0000-0aa1-0000000000b2", python_version="3.12.12")(record)
     kept = engtest._cross_job_identities(identities)
-    assert kept["runtime"] == {
-        "device": "cpu",
-        "device_identity": (
-            "_XpuDeviceProperties(name='toy', device_id=0xBD6, uuid=*, "
-            "driver_version='1.6.0', total_memory=65536MB)"
-        ),
-        "python_version": "3.12.12",
-    }
+    expected = {key: value for key, value in SYNTHETIC_RUNTIME.items() if key != "pbs_jobid"}
+    expected["device_identity"] = (
+        "_XpuDeviceProperties(name='toy', device_id=0xBD6, uuid=*, "
+        "driver_version='1.6.0', total_memory=65536MB)"
+    )
+    assert kept["runtime"] == expected
     assert {k: v for k, v in kept.items() if k != "runtime"} == {
         k: v for k, v in identities.items() if k != "runtime"
     }
@@ -705,7 +921,16 @@ RESUMED = "part-b differs from part-a in identities other than its PBS job id an
         # part-b may differ only in its job id and device uuid.
         ("part-b", on_job(202, "bbbb-2", python_version="3.12.13"), RESUMED),
         ("part-b", on_job(202, "bbbb-2", driver="1.6.1"), RESUMED),
-        ("part-b", on_job(202, "bbbb-2", package_versions={"torch": "other"}), RESUMED),
+        (
+            "part-b",
+            on_job(
+                202,
+                "bbbb-2",
+                package_versions={**SYNTHETIC_RUNTIME["package_versions"], "torch": "other"},
+            ),
+            RESUMED,
+        ),
+        ("part-b", on_job(202, "bbbb-2", mkldnn_deterministic=True), RESUMED),
         ("part-b", on_job(202, "bbbb-2", device="xpu:1"), RESUMED),
         ("part-b", lambda record: record["identities"].update(checkpoint_revision="x"), RESUMED),
     ],
@@ -863,6 +1088,210 @@ def test_resume_fails_closed(tmp_path, change):
     with pytest.raises(engtest.EngtestRefused):
         run(forward, features, tmp_path / "run", label, resume=True, config=config)
     assert sorted(path.name for path in checkpoints.glob("*.pt")) == ["state-step000001.pt"]
+
+
+SHORT = engtest.TrainConfig(steps=2, grad_accum=1, lr=1e-3, block_size=4)
+QUICK = engtest.RunControl(final_full_verify=False)
+
+
+def job_identities(number, uuid, **runtime):
+    """SYNTHETIC_IDENTITIES as a run in PBS job ``number`` on the device ``uuid`` records them."""
+    record = {"identities": json.loads(json.dumps(SYNTHETIC_IDENTITIES))}
+    on_job(number, uuid, **runtime)(record)
+    return record["identities"]
+
+
+def stopped_after_one_step(tmp_path, *, identities=SYNTHETIC_IDENTITIES):
+    """Run part-a of a 2-step run to its forced stop after step 1; return the features."""
+    features = engtest.load_feature_set(write_features(tmp_path / "f"))
+    stop = engtest.RunControl(stop_after_step=1, final_full_verify=False)
+    run(
+        fresh_forward(),
+        features,
+        tmp_path / "run",
+        "part-a",
+        config=SHORT,
+        control=stop,
+        identities=identities,
+    )
+    return features
+
+
+@pytest.mark.parametrize(
+    "change",
+    ["python", "driver", "packages", "determinism", "device", "revision", "absent"],
+)
+def test_resume_refuses_identities_other_than_a_new_job_and_device(tmp_path, change):
+    # Found in review (PR 12): resume compared the binding and the data context but not
+    # the identities, so part-b could continue under another software or device stack.
+    features = stopped_after_one_step(tmp_path, identities=job_identities(101, "aaaa-1"))
+    identities = {
+        "python": lambda: job_identities(202, "bbbb-2", python_version="3.12.13"),
+        "driver": lambda: job_identities(202, "bbbb-2", driver="1.6.1"),
+        "packages": lambda: job_identities(
+            202,
+            "bbbb-2",
+            package_versions={**SYNTHETIC_RUNTIME["package_versions"], "torch": "other"},
+        ),
+        "determinism": lambda: job_identities(202, "bbbb-2", mkldnn_deterministic=True),
+        "device": lambda: job_identities(202, "bbbb-2", device="xpu:1"),
+        "revision": lambda: {**job_identities(202, "bbbb-2"), "checkpoint_revision": "x"},
+        "absent": lambda: job_identities(202, "bbbb-2"),
+    }[change]()
+    if change == "absent":  # a checkpoint written before checkpoints held identities
+        rewrite_payload(tmp_path / "run", "part-a", 1, lambda p: p.pop("identities"))
+    with pytest.raises(engtest.EngtestRefused, match="identities differ from the checkpoint"):
+        run(
+            fresh_forward(),
+            features,
+            tmp_path / "run",
+            "part-b",
+            resume=True,
+            config=SHORT,
+            control=QUICK,
+            identities=identities,
+        )
+    assert not (tmp_path / "run" / "steps-part-b.jsonl").exists()
+
+
+def test_resume_may_change_only_the_job_and_the_device_uuid(tmp_path):
+    first = job_identities(101, "aaaa-1")
+    features = stopped_after_one_step(tmp_path, identities=first)
+    payload, _ = engtest.read_state(tmp_path / "run")
+    assert payload["identities"] == first
+    second = job_identities(202, "bbbb-2")
+    result = run(
+        fresh_forward(),
+        features,
+        tmp_path / "run",
+        "part-b",
+        resume=True,
+        config=SHORT,
+        control=QUICK,
+        identities=second,
+    )
+    assert result["status"] == "completed" and result["end_step"] == 2
+    assert result["identities"] == second and result["set_aside_checkpoints"] == []
+    payload, _ = engtest.read_state(tmp_path / "run")
+    assert payload["identities"] == second
+
+
+@pytest.mark.parametrize("defect", tuple(PAYLOAD_DEFECTS))
+def test_resume_refuses_a_checkpoint_without_complete_optimizer_and_rng_state(tmp_path, defect):
+    # Found in review (PR 12): resume loaded whatever optimizer and RNG state it found,
+    # so a cleared optimizer state restarted AdamW's moments without an error.
+    change, message = PAYLOAD_DEFECTS[defect]
+    features = stopped_after_one_step(tmp_path)
+    rewrite_payload(tmp_path / "run", "part-a", 1, change)
+    with pytest.raises(engtest.EngtestRefused) as refused:
+        run(
+            fresh_forward(),
+            features,
+            tmp_path / "run",
+            "part-b",
+            resume=True,
+            config=SHORT,
+            control=QUICK,
+        )
+    assert str(refused.value) == "resume refused: the checkpoint " + message.format(step=1)
+    assert not (tmp_path / "run" / "steps-part-b.jsonl").exists()
+
+
+def test_resume_sets_aside_a_checkpoint_whose_commit_was_interrupted(tmp_path, monkeypatch):
+    # Found in review (PR 12): a save interrupted after the checkpoint file but before
+    # latest.json left files that made the resumed run's save of the same step fail.
+    features = stopped_after_one_step(tmp_path)
+    run(fresh_forward(), features, tmp_path / "straight", "solo", config=SHORT, control=QUICK)
+    real = engtest.write_json
+
+    def interrupted(path, value, **kwargs):
+        if Path(path).name == "latest.json" and value["step"] == 2:
+            raise OSError("simulated crash before the commit")
+        real(path, value, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(engtest, "write_json", interrupted)
+        with pytest.raises(OSError, match="simulated crash"):
+            run(
+                fresh_forward(),
+                features,
+                tmp_path / "run",
+                "part-b",
+                resume=True,
+                config=SHORT,
+                control=QUICK,
+            )
+    checkpoints = tmp_path / "run" / "checkpoints"
+    names = ("state-step000002.pt", "state-step000002.pt.json")
+    orphans = {name: (checkpoints / name).read_bytes() for name in names}
+    assert json.loads((checkpoints / "latest.json").read_text())["step"] == 1
+    result = run(
+        fresh_forward(),
+        features,
+        tmp_path / "run",
+        "part-c",
+        resume=True,
+        config=SHORT,
+        control=QUICK,
+    )
+    assert result["status"] == "completed" and result["end_step"] == 2
+    assert result["set_aside_checkpoints"] == [f"uncommitted/{name}" for name in names]
+    for name, data in orphans.items():
+        assert (checkpoints / "uncommitted" / name).read_bytes() == data
+    assert json.loads((checkpoints / "latest.json").read_text())["step"] == 2
+    resumed, _ = engtest.read_state(tmp_path / "run")
+    straight, _ = engtest.read_state(tmp_path / "straight")
+    for key, value in straight["projector"]["state"].items():
+        assert torch.equal(resumed["projector"]["state"][key], value)
+
+
+def test_set_aside_moves_only_later_checkpoint_files_and_never_overwrites(tmp_path):
+    checkpoints = tmp_path / "checkpoints"
+    (checkpoints / "uncommitted").mkdir(parents=True)
+    kept = (
+        "latest.json",
+        "notes.txt",
+        "state-step000001.pt",
+        "state-step000001.pt.json",
+        ".state-step000002.pt.tmp-123",
+    )
+    for name in (*kept, "state-step000002.pt", "state-step000003.pt.json"):
+        (checkpoints / name).write_text(name)
+    (checkpoints / "uncommitted" / "state-step000002.pt").write_text("set aside before")
+    moved = engtest.set_aside_uncommitted(tmp_path, 1)
+    assert moved == ["uncommitted/state-step000002.pt.1", "uncommitted/state-step000003.pt.json"]
+    assert sorted(path.name for path in checkpoints.iterdir()) == sorted((*kept, "uncommitted"))
+    aside = checkpoints / "uncommitted"
+    assert (aside / "state-step000002.pt").read_text() == "set aside before"
+    assert (aside / "state-step000002.pt.1").read_text() == "state-step000002.pt"
+    assert (aside / "state-step000003.pt.json").read_text() == "state-step000003.pt.json"
+    assert engtest.set_aside_uncommitted(tmp_path, 1) == []
+    fresh = tmp_path / "fresh"
+    (fresh / "checkpoints").mkdir(parents=True)
+    (fresh / "checkpoints" / "state-step000001.pt").write_text("committed")
+    assert engtest.set_aside_uncommitted(fresh, 1) == []
+    assert not (fresh / "checkpoints" / "uncommitted").exists()
+
+
+def test_set_aside_refuses_links_and_a_foreign_uncommitted_entry(tmp_path):
+    checkpoints = tmp_path / "checkpoints"
+    checkpoints.mkdir()
+    (tmp_path / "elsewhere.pt").write_text("not a checkpoint")
+    (checkpoints / "state-step000002.pt").symlink_to(tmp_path / "elsewhere.pt")
+    with pytest.raises(engtest.EngtestRefused, match="is not a regular file"):
+        engtest.set_aside_uncommitted(tmp_path, 1)
+    (checkpoints / "state-step000002.pt").unlink()
+    (checkpoints / "state-step000002.pt").write_text("orphan")
+    (checkpoints / "uncommitted").write_text("a file, not a directory")
+    with pytest.raises(engtest.EngtestRefused, match="uncommitted is not a directory"):
+        engtest.set_aside_uncommitted(tmp_path, 1)
+    (checkpoints / "uncommitted").unlink()
+    (tmp_path / "other").mkdir()
+    (checkpoints / "uncommitted").symlink_to(tmp_path / "other", target_is_directory=True)
+    with pytest.raises(engtest.EngtestRefused, match="uncommitted is not a directory"):
+        engtest.set_aside_uncommitted(tmp_path, 1)
+    assert (checkpoints / "state-step000002.pt").read_text() == "orphan"
+    assert not any((tmp_path / "other").iterdir())
 
 
 def test_fresh_run_refuses_an_existing_directory(tmp_path):

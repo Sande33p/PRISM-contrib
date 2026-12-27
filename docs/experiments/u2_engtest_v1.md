@@ -4,7 +4,8 @@
 40dfcf5, in deterministic mode, and both exited 0. The unchanged continuity check
 passed with every difference exactly zero, and the resumed run's checkpoints hold the
 same projector, optimizer and RNG bytes as the uninterrupted reference's (see **Results
-of v4**).
+of v4**). Review fixes made after those jobs are listed in **Changes after review**;
+the v4 results remain those of 40dfcf5.
 
 Before that, the two-job layout ran as jobs 9260742 (part 1, exit 0) and 9262160 (part
 2, exit 1) with deterministic mode off. Training, the forced stop, the resume in a new
@@ -53,9 +54,11 @@ them (see **Diagnostics (v4)**).
 Job 2 names job 1 by `ENGTEST_RESUME_JOB` and refuses (status 2) before anything runs
 unless job 1 was a part-1 job that ended with status 0, at the same commit and with a
 byte-identical env file, and left a checkpoint, a reference record and a feature
-manifest. Job 2 only reads job 1's directory: the resume runs on a copy that is
-compared with the original before training. The resumed process therefore runs in a
-different PBS job, perhaps on another node.
+manifest. Both jobs must also have run on a clean tracked tree, an empty
+`git status --porcelain --untracked-files=no`, because only then does the commit name
+the code that ran; untracked files are allowed. Job 2 only reads job 1's directory:
+the resume runs on a copy that is compared with the original before training. The
+resumed process therefore runs in a different PBS job, perhaps on another node.
 
 Each training process verifies the source and asset manifests and strict-loads U2
 once, in BF16 on `xpu:0`, through the existing loader, exactly as the parity runner
@@ -146,9 +149,14 @@ separately and refuses a swapped or unpinned manifest before anything loads.
 | Objective policy | `reference` |
 | `--min-admitted` | 64, the number of samples one 16-step run draws |
 
+The global policy, `prism_global_weighted_masked_ce_v1`, is refused with more than one
+micro-step per step: accumulating micro-steps would average their means instead of
+taking its one weighted mean.
+
 The sample order is a seeded SHA256 permutation of the admitted samples for each
 epoch. The compile seed of each micro-step is also a SHA256 function of the seed and
-the micro-step index. The initial projector comes from the seed inside a forked RNG.
+the micro-step index. The initial projector comes from the seed on the CPU generator
+inside a forked RNG, which seeds no other generator and leaves the CPU one as it was.
 None of the numbers depends on global RNG state, so a resumed run recomputes exactly
 the schedule an uninterrupted run would.
 
@@ -163,15 +171,19 @@ Captions are never truncated. A sample is excluded, and the reason recorded in
 
 Checkpoint files:
 
-- `checkpoints/state-stepNNNNNN.pt` holds PR4's `save_projector_checkpoint` payload, the AdamW state, the step, the data cursor, every RNG state and the identity context. The context covers the train, native-config, data-plan, feature-manifest and projector-manifest digests, the caption codec identity and the full `U2NativeForward.binding`.
-- A sidecar `.pt.json` records the file's SHA256 and size. `latest.json` points to the newest checkpoint.
+- `checkpoints/state-stepNNNNNN.pt` holds PR4's `save_projector_checkpoint` payload, the AdamW state, the step, the data cursor, every RNG state, the identity context and the run identities. The context covers the train, native-config, data-plan, feature-manifest and projector-manifest digests, the caption codec identity and the full `U2NativeForward.binding`. The run identities are the U2 provenance and manifest digests, the checkpoint and tokenizer identities and the runtime record.
+- A sidecar `.pt.json` records the file's SHA256 and size. `latest.json` points to the newest checkpoint, and only a checkpoint it names is committed.
 - Every file is written to a temporary name, fsynced and renamed. Checkpoints are never overwritten.
+- A process stopped between writing a checkpoint and updating `latest.json` leaves files of a later step behind. A resume moves them to `checkpoints/uncommitted/`, under a numbered name if one is taken, so that step can be saved again, and lists them in its run record under `set_aside_checkpoints`. Nothing is deleted, and a link or any other non-regular file there refuses the resume.
 - Every training process also saves a checkpoint at the forced-stop step (`--checkpoint-every 8`), so the reference keeps its step-8 state beside part-a's. The continuity check does not read the setting.
 
 Resume reads the checkpoint with `weights_only=True`. It refuses any difference in the
-context, step or cursor, then restores the projector, the optimizer and every RNG
-state. Run directories, step logs and run records are exclusive, so a label cannot be
-reused.
+context, step or cursor, and any difference in the run identities beyond the PBS job id
+and the device `uuid=`, so a resume cannot change the software, the device model or
+the deterministic switches. It also refuses a checkpoint without a complete optimizer
+and RNG state (the same structural checks as the continuity check, below). It then
+restores the projector, the optimizer and every RNG state. Run directories, step logs
+and run records are exclusive, so a label cannot be reused.
 
 Each process stops cleanly when the next step would cross the deadline (its job's start
 plus 58 minutes, less a 300 s margin). The margin is for the final checkpoint and the
@@ -202,7 +214,14 @@ The check trusts nothing it reads:
 - Every run record and step-log line is parsed strictly. `NaN`, `Infinity` and
   out-of-range numbers are rejected.
 - Every record is validated for schema, fields and types before any comparison.
-- Malformed, non-finite or incomplete evidence is a listed failure, never a skip.
+  Each runtime identity must hold exactly its fields (Python, platform, package
+  versions, device, device identity, the four deterministic switches and the PBS job
+  id), each well formed.
+- Each checkpoint must hold one AdamW parameter group over the projector's two
+  tensors, each tensor's state at the checkpoint's step with finite moments of its
+  shape, and well-formed Python, NumPy, torch CPU and device RNG states.
+- Malformed, non-finite or incomplete evidence is a listed failure, never a skip. The
+  same defect in all three runs fails; it is not a match.
 
 These must match exactly:
 
@@ -387,6 +406,49 @@ Round 4 of the native path (07ad030), merged after these jobs, changes
 manifest. Resuming from or scoring a v4 checkpoint is therefore refused under the
 merged tree, and rerunning or extending the v4 jobs needs commit 40dfcf5.
 
+## Changes after review
+
+Review of this change (PR 12) found twelve defects, fixed after the v4 jobs. Each fix
+has a test that fails without it. The v4 results above stay those of 40dfcf5; none of
+the defects arose in those jobs, as each item says:
+
+- **Global policy with accumulation.** Averaging per-micro-step means is not the global
+  policy's one weighted mean, so the global policy is now refused with more than one
+  micro-step per step. v4 used the reference policy.
+- **FP32 islands under autocast.** An enclosing autocast region ran the projector and
+  the router's gate logits in BF16 or FP16. Both now switch autocast off on their
+  device. Nothing in v4 enabled autocast.
+- **Text-only batches.** A batch without prefix rows skipped the projector, so its loss
+  had no graph and `backward()` failed. The forward now projects every batch. Every v4
+  sample had its 273 feature rows.
+- **Initial projector.** `torch.manual_seed` inside the forked RNG also reseeded the
+  accelerator generators, which the fork did not restore. Only the CPU generator is
+  seeded now. Training draws no device random numbers.
+- **Interrupted commits.** A checkpoint left behind by a stop before `latest.json` named
+  it blocked saving that step again after a resume. A resume now sets such files aside
+  (see **Checkpoints, resume and stopping**). No v4 process stopped there.
+- **Resume identities.** A resume compared only the context, step and cursor, so it
+  accepted a change of software, device model or deterministic switches that only the
+  continuity check would catch. Checkpoints now carry the run identities, and a resume
+  refuses any change beyond the job id and the device `uuid=`. In v4 the continuity
+  check found the recorded identities equal apart from those two.
+- **Incomplete runtime identities.** A nonempty runtime record passed even with fields
+  missing from all three runs. Every field is now required and checked.
+- **Incomplete checkpoints.** A checkpoint without optimizer or RNG state passed, and
+  two missing optimizer states compared equal. Both are now required and checked.
+- **Module setup.** A failed `module purge` let the step load its modules over the
+  inherited ones and launch. It now stops the step with status 4.
+- **Tracked changes.** Job 2 compared only the two commits. Both jobs must now have run
+  on a clean tracked tree (see **What runs**).
+- **Held-out estimate.** A refused held-out score, which takes seconds, replaced the
+  first-score estimate, so a later score could start too close to the deadline. Only a
+  scored target replaces it now.
+
+These fixes edit `u2_native.py` and `projector.py`, so the implementation digest changes
+again, and v4's checkpoints carry no run identities: under this tree a v4 checkpoint
+cannot be resumed or scored, as under round 4. The v4 records and checkpoints have not
+been re-checked against the stricter runtime and checkpoint checks.
+
 ## Deviations from the requested design, and why
 
 1. **The extractor is standalone.** It mirrors the 935d2ba spectrum path, because that code is not on the PR4 branch and this change adds files only.
@@ -448,7 +510,7 @@ flare. Job 2 reads job 1's directory and never writes to it:
 | 2 | `run/`: a copy of job 1's `run/`, then part-b's step log, record and checkpoint | about 40 MB |
 | 2 | `continuity.json` | small |
 | both | `diagnostics/diagnostics-<label>.json`: the deterministic switches, alert counts and held-out scores | small |
-| both | `steps.tsv`, and a copy of the env file, the part, the determinism setting, the held-out extraction status, repository HEAD and module lists under `inputs/` and `logs/` | small |
+| both | `steps.tsv`, and a copy of the env file, the part, the determinism setting, the held-out extraction status, repository HEAD and tracked-change status, and module lists under `inputs/` and `logs/` | small |
 
 Total: about 0.55 GB. Nothing is published.
 
@@ -461,7 +523,7 @@ It must hold paths only, never tokens or secrets.
 
 | Variable | Meaning |
 |---|---|
-| `ENGTEST_REPO` | PRISM checkout at the engineering-test commit. Optionally set `ENGTEST_EXPECTED_COMMIT`. |
+| `ENGTEST_REPO` | PRISM checkout at the engineering-test commit, with no tracked change (job 2 refuses otherwise). Optionally set `ENGTEST_EXPECTED_COMMIT`. |
 | `ENGTEST_OUTPUT_ROOT` | Existing parent directory on flare |
 | `ENGTEST_DATASET_ROOT` | AstroPRISM release root (77c5775…) |
 | `ENGTEST_AION_MODULES`, `ENGTEST_AION_PYTHON` | Modules and Python with polymathic-aion 0.0.2 |
@@ -476,7 +538,7 @@ It must hold paths only, never tokens or secrets.
 Read-only checks that confirm them:
 
 ```bash
-git -C <repo> rev-parse HEAD; git -C <repo> status --porcelain
+git -C <repo> rev-parse HEAD; git -C <repo> status --porcelain --untracked-files=no
 cd <dataset-root> && sha256sum SHA256SUMS && sha256sum -c --quiet SHA256SUMS
 cd <repo> && for split in fit development; do
   <aion-python> tools/u2_engtest/extract_aion_spectrum_features.py --check-inputs \

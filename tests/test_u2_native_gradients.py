@@ -7,6 +7,7 @@ reproduce, and it is the negative control here. Tolerances are toy wiring
 tolerances, not model parity thresholds.
 """
 
+import contextlib
 import copy
 import dataclasses
 
@@ -26,7 +27,7 @@ from src.backends.u2_native import (
     save_projector_checkpoint,
 )
 from src.data.diffusion_batch import IGNORE_INDEX, compile_text_batch
-from src.modules.projector import U2_PROJECTOR_PARAMETERS, U2_PROJECTOR_SCHEMA
+from src.modules.projector import U2_PROJECTOR_PARAMETERS, U2_PROJECTOR_SCHEMA, autocast_off
 from src.objectives.masked_categorical import GLOBAL_POLICY, REFERENCE_POLICY
 
 from test_u2_native_contract import (
@@ -282,6 +283,53 @@ def test_zero_supervised_weight_is_a_finite_connected_skip(policy):
         native_objective(object(), policy=policy)
     with pytest.raises(ValueError, match="unknown masked-categorical reduction policy"):
         native_objective(output, policy="mean")
+
+
+@pytest.mark.parametrize("policy", (REFERENCE_POLICY, GLOBAL_POLICY))
+def test_a_text_only_batch_keeps_the_projector_connected(policy):
+    # Found in review (PR 12): a batch without prefix rows skipped the projection, so its
+    # loss had no autograd graph and backward() raised instead of giving zero gradients.
+    forward, model = native()
+    head = projector()
+    text = compile_text_batch(
+        (sample(0), sample(1, context=(3,), answer=(8, 9, 10, 11, EOA))),
+        contract=CONTRACT,
+        seed=3,
+        block_size=2,
+    )
+    batch = prepare_native_batch(text, {}, SYNTHETIC)
+    assert batch.prefix_rows.numel() == 0
+    output = forward.forward(batch, head)
+    result = native_objective(output, policy=policy)
+    assert not result.supervised_skip and float(result.loss.detach()) > 0
+    result.loss.backward()
+    for parameter in head.parameters():
+        assert parameter.grad is not None and parameter.grad.dtype == torch.float32
+        assert not bool(parameter.grad.any())
+    assert all(p.grad is None for p in model.parameters())
+    forward.verify_frozen(full=True)
+
+
+def test_projector_and_router_stay_fp32_under_autocast():
+    # Found in review (PR 12): an enclosing autocast region ran the projector, its hook-free
+    # inference twin and the router gate in BF16, the gate before the top-k selection.
+    head = projector()
+    features = prefix(0, 5, seed=6).features
+    with torch.no_grad():
+        plain = head(features)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            inside, hook_free = head(features), u2_native._project(head, features)
+    assert inside.dtype == hook_free.dtype == torch.float32
+    assert torch.equal(inside, plain) and torch.equal(hook_free, plain)
+    forward, _ = native(torch.float32)
+    gate = next(item for item in forward._plan.layers if item.moe).module.mlp.gate
+    hidden = torch.randn((1, 16, 2048), generator=torch.Generator().manual_seed(8))
+    selection, weights = u2_native._route(gate, hidden)
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        cast_selection, cast_weights = u2_native._route(gate, hidden)
+    assert cast_weights.dtype == torch.float32
+    assert torch.equal(cast_selection, selection) and torch.equal(cast_weights, weights)
+    assert isinstance(autocast_off(torch.device("meta")), contextlib.nullcontext)
 
 
 def test_frozen_checks_catch_gradients_flags_and_bytes():

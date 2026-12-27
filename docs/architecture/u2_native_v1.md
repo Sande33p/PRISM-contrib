@@ -126,7 +126,10 @@ else fails at construction. It sets `requires_grad=False` on the bound
 parameters, which is the only change it makes, and records names, shapes,
 dtypes, flags and byte digests. `verify_frozen()` checks the binding, the flags
 and that no frozen parameter holds a gradient; `full=True` re-hashes every
-byte. The forward refuses inference mode and disabled gradients.
+byte. The forward refuses inference mode and disabled gradients. It applies
+the projector to every batch, so a text-only batch projects `[0, 768]` features:
+its loss stays connected to the projector, and `backward()` leaves zero
+projector gradients instead of failing.
 
 The forward never calls the bound modules' `forward`, never switches them to
 training mode, installs no hooks and replaces no modules. Each step is a
@@ -180,7 +183,9 @@ under `torch.no_grad()`, as described above.
 1,574,912 parameters, with no normalization, activation, modality embedding,
 bottleneck, LoRA or resampler. `check_u2_projector` rejects any other class,
 shape, dtype, buffer or submodule. The FP32 output is cast to the backbone
-dtype with autograd intact.
+dtype with autograd intact. The projection and the router's gate logits in
+`route` are FP32 islands: `autocast_off` switches autocast off on their device,
+so an enclosing autocast region cannot run them in BF16 or FP16.
 
 ```python
 from src.backends.u2_native import (
@@ -396,9 +401,11 @@ python -B -m pytest -q -p no:cacheprovider \
   checks gradients. The functional routed block matches a dense differentiable
   oracle, including the routing-weight derivative. Projector gradients agree
   with central differences away from routing ties, while the source eval
-  branch and a detached-routing-weight shortcut both fail that check. Frozen
-  flags and bytes stay identical, and projector checkpoints load only under
-  their exact manifest.
+  branch and a detached-routing-weight shortcut both fail that check. A
+  text-only batch keeps the projector connected with zero gradients, and the
+  projector and router outputs stay FP32 and unchanged under BF16 autocast.
+  Frozen flags and bytes stay identical, and projector checkpoints load only
+  under their exact manifest.
 - [`tests/test_block_diffusion.py`](../../tests/test_block_diffusion.py)
   checks the sampler against the frozen text runtime, call for call.
 

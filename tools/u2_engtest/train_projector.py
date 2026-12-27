@@ -365,16 +365,7 @@ def runtime_record(device: torch.device, device_identity: str) -> dict[str, Any]
     return {
         "python_version": platform.python_version(),
         "platform": platform.platform(),
-        "package_versions": {
-            name: _version(name)
-            for name in (
-                "torch",
-                "transformers",
-                "safetensors",
-                "numpy",
-                "intel-extension-for-pytorch",
-            )
-        },
+        "package_versions": {name: _version(name) for name in engtest.RUNTIME_PACKAGES},
         "device": str(device),
         "device_identity": device_identity,
         # The four torch determinism switches, so two jobs in different modes never pass
@@ -582,7 +573,8 @@ def _score_heldout(
 ) -> None:
     """Score each requested target that the deadline leaves time for; record every outcome."""
     section = diagnostics.record["heldout"]
-    durations: list[float] = []
+    durations: list[float] = []  # every target's time, whatever its outcome
+    scored = False
 
     def late(estimate: float) -> bool:
         return (
@@ -617,7 +609,10 @@ def _score_heldout(
     for name, step in args.heldout_eval:
         target: dict[str, Any] = {"target": f"{name}:{step}"}
         section["targets"].append(target)
-        if late(max(durations, default=args.heldout_first_estimate_s)):
+        # A refusal or failure can end in a moment, so until one target has been scored
+        # the first estimate stays in; a slow target of any outcome can still raise it.
+        estimate = max(durations) if scored else max([args.heldout_first_estimate_s, *durations])
+        if late(estimate):
             target["status"] = "skipped_deadline"
             diagnostics.save()
             continue
@@ -646,6 +641,7 @@ def _score_heldout(
             target.update(status="failed", error=f"{type(exc).__name__}: {exc}")
         target["seconds"] = round(clock() - began, 3)
         durations.append(target["seconds"])
+        scored = scored or target["status"] == "scored"
         phases.mark(f"heldout.{name}-{step}")
         diagnostics.save()
     statuses = {target["status"] for target in section["targets"]}

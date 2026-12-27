@@ -40,10 +40,11 @@
 #     tools/u2_engtest/pbs/engtest_debug.pbs
 #
 # Part 2 refuses unless part 1 ended with status 0 at the same commit with the same
-# env file and determinism setting. Exit status: 0 all steps passed; otherwise the
-# status of the first failing step (2 refused, 1 failed, 3 deadline stop, 4 module or
-# directory setup failed); extract-heldout is the one step that cannot fail the job.
-# steps.tsv records every step.
+# env file and determinism setting, and both jobs ran with no tracked change (a
+# commit names the code only on a clean tree). Exit status: 0 all steps passed;
+# otherwise the status of the first failing step (2 refused, 1 failed, 3 deadline
+# stop, 4 module or directory setup failed); extract-heldout is the one step that
+# cannot fail the job. steps.tsv records every step.
 
 set -euo pipefail
 umask 077
@@ -147,7 +148,7 @@ run_step() {
   # setup command that matters is checked explicitly (status 4).
   (
     set +u
-    module purge
+    module purge || exit 4
     if [[ -n "${ENGTEST_MODULE_USE:-}" ]]; then
       module use "${ENGTEST_MODULE_USE}" || exit 4
     fi
@@ -207,8 +208,8 @@ else
     fi
   done
   for path in run/checkpoints/latest.json reference/run-reference.json \
-    features/manifest.json inputs/part.txt inputs/repo-head.txt inputs/engtest.env \
-    inputs/deterministic.txt steps.tsv; do
+    features/manifest.json inputs/part.txt inputs/repo-head.txt inputs/repo-status.txt \
+    inputs/engtest.env inputs/deterministic.txt steps.tsv; do
     if [[ -L "${first}/${path}" || ! -f "${first}/${path}" ]]; then
       refuse_part2 "the part-1 job has no ${path}"
     fi
@@ -225,6 +226,13 @@ else
   fi
   if [[ "${head}" == unknown || "$(cat -- "${first}/inputs/repo-head.txt")" != "${head}" ]]; then
     refuse_part2 "job ${resume_job} ran another commit"
+  fi
+  # repo-status.txt is empty only for a clean tracked tree; a failed git status writes to it.
+  if [[ -s "${first}/inputs/repo-status.txt" ]]; then
+    refuse_part2 "job ${resume_job} ran with tracked changes or without a git status"
+  fi
+  if [[ -s "${out}/inputs/repo-status.txt" ]]; then
+    refuse_part2 "this job has tracked changes or no git status"
   fi
   if ! cmp -s -- "${first}/inputs/engtest.env" "${ENGTEST_ENV}"; then
     refuse_part2 "job ${resume_job} used another env file"
