@@ -403,6 +403,11 @@ def test_compiler_stays_on_cpu_under_ambient_meta_device(contract, ambient_devic
     inputs = [sample(TextTurn((10,), "context"), TextTurn((11,), "answer"))]
     expected = compile_text_batch(inputs, contract=contract, block_size=4, pad_to_length=10)
     previous_device = torch.get_default_device()
+    # set_default_device keeps its DeviceContext in this thread-local. Passing a device back
+    # would leave a DeviceContext mode active for every later test, and set_default_device(None)
+    # alone leaves get_default_device() raising, so the finally restores the state exactly.
+    had_global_default = hasattr(torch._GLOBAL_DEVICE_CONTEXT, "device_context")
+    previous_context = getattr(torch._GLOBAL_DEVICE_CONTEXT, "device_context", None)
     try:
         if ambient_device_mode == "global_default":
             torch.set_default_device("meta")
@@ -418,7 +423,9 @@ def test_compiler_stays_on_cpu_under_ambient_meta_device(contract, ambient_devic
             assert torch.equal(visibility, expected.attention_allowed())
     finally:
         if ambient_device_mode == "global_default":
-            torch.set_default_device(previous_device)
+            torch.set_default_device(None if previous_context is None else previous_context.device)
+            if not had_global_default:
+                del torch._GLOBAL_DEVICE_CONTEXT.device_context
     assert torch.get_default_device() == previous_device
 
 
