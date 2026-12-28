@@ -82,7 +82,7 @@ def tiny_model():
             self.model.layers[0].mlp = torch.nn.Module()
             self.model.layers[0].mlp.experts = torch.nn.ModuleList([torch.nn.Module()])
             self.model.layers[0].mlp.experts[0].gate_proj = torch.nn.Linear(3, 2, bias=False)
-            self.bias = torch.nn.Parameter(torch.empty(2))
+            self.bias = torch.nn.Parameter(torch.zeros(2))
             self.config = SimpleNamespace(to_dict=lambda: {"synthetic": True})
 
     return Model()

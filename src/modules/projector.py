@@ -8,8 +8,10 @@ embedding before or after that normalization. ``RMSNorm`` is the LLaMA/OLMo-styl
 normalization one of those modes selects.
 """
 
+import contextlib
 import logging
 import math
+from typing import Any
 
 import torch
 import torch.nn as nn
@@ -356,3 +358,76 @@ class ModalityProjector(nn.Module):
                 "elem_std": x.std().item(),
                 "scale": self.output_scale.item() if self.output_scale is not None else None,
             }
+
+
+U2_PROJECTOR_SCHEMA = "prism_u2_projector_v1"
+U2_FEATURE_DIM = 768
+U2_HIDDEN_SIZE = 2048
+U2_PROJECTOR_PARAMETERS = U2_FEATURE_DIM * U2_HIDDEN_SIZE + U2_HIDDEN_SIZE
+U2_PROJECTOR_PARAMETER_CEILING = 20_000_000
+
+
+def autocast_off(device: torch.device) -> contextlib.AbstractContextManager[Any]:
+    """Return a context that turns autocast off on ``device``.
+
+    The U2 projector and the U2 router are FP32 islands: under an enclosing
+    autocast region their linear maps would run in BF16 or FP16. Devices without
+    autocast support (``meta``, for example) get a no-op context.
+    """
+    if torch.amp.is_autocast_available(device.type):
+        return torch.autocast(device_type=device.type, enabled=False)
+    return contextlib.nullcontext()
+
+
+class U2ContinuousProjector(nn.Module):
+    """The only admitted native U2 prefix projector: one biased FP32 linear map.
+
+    Frozen 768-wide encoder features become 2048-wide U2 input embeddings, one
+    projected token per valid feature token and in the same order. There is no
+    normalization, activation, modality embedding, bottleneck, LoRA or
+    resampler, and ``ModalityProjector`` is unrelated. Parameters stay FP32;
+    callers cast the FP32 output to the backbone dtype, which keeps autograd.
+    The output is FP32 even inside an autocast region, which is switched off
+    for the projection.
+    """
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.linear = nn.Linear(U2_FEATURE_DIM, U2_HIDDEN_SIZE, bias=True, dtype=torch.float32)
+        check_u2_projector(self)
+
+    def forward(self, features: torch.Tensor) -> torch.Tensor:
+        """Project ``[N, 768]`` floating features to FP32 ``[N, 2048]``."""
+        if (
+            not isinstance(features, torch.Tensor)
+            or features.dim() != 2
+            or features.shape[1] != U2_FEATURE_DIM
+            or not features.is_floating_point()
+        ):
+            raise ValueError("U2 projector input must be floating [N, 768]")
+        with autocast_off(features.device):
+            return self.linear(features.to(torch.float32))
+
+
+def check_u2_projector(projector: nn.Module, *, trainable: bool | None = None) -> None:
+    """Reject any projector other than the exact admitted v1 parameter set."""
+    if type(projector) is not U2ContinuousProjector:
+        raise ValueError("native U2 conditioning requires U2ContinuousProjector")
+    parameters = dict(projector.named_parameters())
+    expected = {
+        "linear.weight": (U2_HIDDEN_SIZE, U2_FEATURE_DIM),
+        "linear.bias": (U2_HIDDEN_SIZE,),
+    }
+    count = sum(p.numel() for p in parameters.values())
+    if (
+        {name: tuple(p.shape) for name, p in parameters.items()} != expected
+        or any(p.dtype != torch.float32 for p in parameters.values())
+        or count != U2_PROJECTOR_PARAMETERS
+        or count > U2_PROJECTOR_PARAMETER_CEILING
+        or dict(projector.named_buffers())
+        or [name for name, _ in projector.named_modules()] != ["", "linear"]
+        or type(projector.linear) is not nn.Linear
+    ):
+        raise ValueError("U2 projector must be exactly Linear(768, 2048, bias=True) in FP32")
+    if trainable is not None and any(p.requires_grad is not trainable for p in parameters.values()):
+        raise ValueError("U2 projector trainability flags differ from the requested mode")
