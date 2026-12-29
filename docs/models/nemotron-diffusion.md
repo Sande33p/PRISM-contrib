@@ -168,7 +168,8 @@ off:
 
 The layout tests read the pinned `chat_template.jinja` from
 `PRISM_NEMOTRON_CODE_DIR` and compare the layout with the template's own
-rendering. When the file is missing, they skip with `BLOCKED:`.
+rendering. When the file is missing, they skip with `BLOCKED:` by default
+and fail when `PRISM_REQUIRE_NEMOTRON_NATIVE=1`.
 
 ## Building the backend
 
@@ -221,8 +222,10 @@ python -m pytest -q tests/test_nemotron_code.py tests/test_nemotron_modes.py \
   tests/test_nemotron_env_lock.py
 ```
 
-These tests need only the pinned code folder, never the weights. In the
-default environment the model-backed tests skip with a reason that starts
-with `BLOCKED:`. The option, preset and overlay tests run in both
-environments, except the check of the installed versions against the
-overlay, which runs only in the transformers-5 environment.
+These tests need only the pinned code folder, never the weights. A test
+whose prerequisite is missing skips with a reason that starts with
+`BLOCKED:` by default, and fails when `PRISM_REQUIRE_NEMOTRON_NATIVE=1`, so a
+native run cannot pass by skipping. In the default environment the
+model-backed tests are blocked this way. The option, preset and overlay
+tests run in both environments, except the check of the installed versions
+against the overlay, which runs only in the transformers-5 environment.

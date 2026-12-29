@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import asyncio
+import gc
 import threading
-from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
+import weakref
+from contextlib import AsyncExitStack, ExitStack, aclosing, asynccontextmanager, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -12,6 +14,7 @@ from src.backends import nemotron_modes
 from src.backends.nemotron_modes import attention_mode, current_modes, model_lock
 
 TIMEOUT = 10.0  # bounds every wait and join; a passing run never gets close
+TURNS = 10  # bounds the event-loop turns a test waits for a deferred close
 SUSPENDED = "suspended generator or coroutine"
 
 
@@ -533,6 +536,244 @@ def test_interleaved_async_streams_are_refused():
 
     asyncio.run(main())
     assert current_modes(model) == (True, False)
+    assert _free_elsewhere(model, wait=True) is True
+
+
+# The test_documented_limit_* tests pin the limits that the module docstring
+# states, as they behave on Python 3.10 and 3.12 alike. A change that lifts or
+# alters a limit fails one of them: update the docstring together with it.
+
+
+def test_documented_limit_an_escaped_inner_generator_runs_with_a_newer_scope():
+    # Ownership is inferred, not enforced: only contextlib may resume a wrapper's
+    # inner generator. One that escapes is not refused when other code resumes it
+    # inside a newer scope, and its body sees that scope's flags, not its own.
+    model = _Model(True, False)
+    escaped, seen = [], []
+
+    def body():
+        with attention_mode(model, diffusion_lm=False):
+            yield
+            seen.append(current_modes(model))
+            yield
+
+    @contextmanager
+    def causal():
+        inner = body()
+        escaped.append(inner)  # the wrapper lets its inner generator escape
+        yield from inner
+
+    with causal():
+        assert current_modes(model) == (False, False)
+        with attention_mode(model, diffusion_lm=True):  # accepted, as in plain nesting
+            next(escaped[0])  # resumed by this code, not by contextlib
+        assert current_modes(model) == (False, False)
+    assert seen == [(True, True)]  # the newer scope's flags, not the inner (False, False)
+    assert current_modes(model) == (True, False)
+    assert _free_elsewhere(model, wait=True) is True
+
+
+def test_documented_limit_a_finished_generator_helper_keeps_owning_its_entry():
+    # Unlike a plain helper (test_exit_stack_entries_nest) or an awaited coroutine
+    # (test_a_finished_coroutine_helper_leaves_its_entry_to_the_request), a
+    # generator that leaves an entry on its caller's stack still owns it after it
+    # has finished: even the same request's next entry is refused until the stack
+    # closes.
+    model, writes = _logged_model(True, False)
+
+    def enter_causal(stack):
+        stack.enter_context(attention_mode(model, diffusion_lm=False))
+        yield
+
+    with ExitStack() as stack:
+        helper = enter_causal(stack)
+        assert list(helper) == [None] and helper.gi_frame is None  # it has finished
+        assert current_modes(model) == (False, False)
+        writes.clear()
+        with pytest.raises(RuntimeError, match=SUSPENDED):
+            with attention_mode(model, diffusion_lm=True):  # nested in the same request
+                pass
+        assert writes == []  # refused before any flag changed
+        assert current_modes(model) == (False, False)
+    assert current_modes(model) == (True, False)  # closing the stack restores the flags
+    assert _free_elsewhere(model, wait=True) is True
+
+
+@contextmanager
+def _collection_paused():
+    """Keep the cyclic garbage collector from running inside the block.
+
+    Whether a collection finalizes the abandoned owner of an open scope differs
+    by version: never under Python 3.10 (the registry's frames keep it alive),
+    possibly in any collection under 3.12. With the collector paused, the tests
+    below assert only what holds on both.
+    """
+    enabled = gc.isenabled()
+    gc.disable()
+    try:
+        yield
+    finally:
+        if enabled:
+            gc.enable()
+
+
+def test_documented_limit_an_abandoned_task_keeps_its_scope_until_cancelled():
+    # Garbage collection is not a cleanup path: dropping the last reference to a
+    # task that waits inside a scope closes nothing (the future's callbacks hold
+    # the task), so the scope keeps the flags and the lock until it is cancelled.
+    # No gc.collect() here: under 3.10 it changes nothing, but under 3.12 it may
+    # finalize the task, so this test asserts neither.
+    model = _Model(True, False)
+
+    async def holder(entered):
+        with attention_mode(model, diffusion_lm=False):
+            entered.set()
+            await asyncio.get_running_loop().create_future()  # nothing else refers to it
+
+    async def main():
+        entered = asyncio.Event()
+        task = asyncio.create_task(holder(entered))
+        handle = weakref.ref(task)
+        try:
+            await asyncio.wait_for(entered.wait(), TIMEOUT)
+            (scope,) = nemotron_modes._SCOPES[model]
+            assert scope.owner is task.get_coro().cr_frame
+            with _collection_paused():
+                del task  # the last reference the application had
+                assert handle() is not None and not handle().done()
+                assert nemotron_modes._SCOPES[model] == [scope]  # with the task's frame
+                assert scope.owner is handle().get_coro().cr_frame
+                assert current_modes(model) == (False, False)
+                assert _free_elsewhere(model, wait=False) is False
+                handle().cancel()  # the explicit cleanup, on the thread that opened it
+                with pytest.raises(asyncio.CancelledError):
+                    await handle()
+            assert nemotron_modes._SCOPES[model] == []
+            assert (scope.owner, scope.inner) == (None, ())  # the frames are released
+            assert current_modes(model) == (True, False)
+            assert _free_elsewhere(model, wait=True) is True
+        finally:
+            leftover = handle()
+            if leftover is not None:
+                leftover.cancel()
+                await asyncio.gather(leftover, return_exceptions=True)
+
+    asyncio.run(main())
+    assert current_modes(model) == (True, False)
+
+
+def test_documented_limit_an_abandoned_generator_keeps_its_scope_until_closed():
+    # As for the task above: a generator that refers to itself is not closed when
+    # the last outside reference goes, so its scope keeps the flags and the lock
+    # until the generator is closed explicitly. The collector stays paused for the
+    # same reason.
+    model = _Model(True, False)
+
+    def stream():
+        with attention_mode(model, diffusion_lm=False):
+            itself = yield
+            yield itself
+
+    gen = stream()
+    handle = weakref.ref(gen)
+    try:
+        next(gen)
+        assert gen.send(gen) is gen  # it now refers to itself
+        (scope,) = nemotron_modes._SCOPES[model]
+        assert scope.owner is gen.gi_frame and scope.inner == ()
+        with _collection_paused():
+            del gen  # the last reference the application had
+            assert handle() is not None
+            assert nemotron_modes._SCOPES[model] == [scope]  # with the generator's frame
+            assert scope.owner is handle().gi_frame
+            assert current_modes(model) == (False, False)
+            assert _free_elsewhere(model, wait=False) is False
+            handle().close()  # the explicit cleanup, on the thread that opened it
+        assert nemotron_modes._SCOPES[model] == []
+        assert (scope.owner, scope.inner) == (None, ())  # the frames are released
+        assert current_modes(model) == (True, False)
+        assert _free_elsewhere(model, wait=True) is True
+    finally:
+        leftover = handle()
+        if leftover is not None:
+            leftover.close()
+
+
+async def _delegated_request(model, *, closing, ending):
+    """Run a request through an ``@asynccontextmanager`` that delegates with ``async for``.
+
+    The request fails (``ending="error"``) or is cancelled inside the wrapper.
+    Returns the modes inside the wrapper and right after it has exited, and the
+    event-loop turns that passed before the flags were back (at most ``TURNS``).
+    """
+    seen = []
+
+    async def body():
+        with attention_mode(model, diffusion_lm=False):
+            yield
+
+    @asynccontextmanager
+    async def causal():
+        if closing:
+            async with aclosing(body()) as inner:  # closes body inside the wrapper
+                async for _ in inner:
+                    yield
+        else:
+            async for _ in body():  # leaves an abandoned body to the loop's finalizer
+                yield
+
+    async def request(entered):
+        try:
+            async with causal():
+                seen.append(current_modes(model))
+                if ending == "error":
+                    raise KeyError("mid-request")
+                entered.set()
+                await asyncio.get_running_loop().create_future()  # until cancelled
+        finally:
+            seen.append(current_modes(model))  # right after the wrapper has exited
+
+    entered = asyncio.Event()
+    task = asyncio.create_task(request(entered))
+    try:
+        if ending == "cancellation":
+            await asyncio.wait_for(entered.wait(), TIMEOUT)
+            task.cancel()
+        with pytest.raises(KeyError if ending == "error" else asyncio.CancelledError):
+            await task
+        turns = 0
+        while current_modes(model) != (True, False):
+            assert turns < TURNS, f"the flags were not back after {TURNS} loop turns"
+            await asyncio.sleep(0)  # exactly one loop turn, no timer
+            turns += 1
+        return seen, turns
+    finally:
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+
+@pytest.mark.parametrize("ending", ["error", "cancellation"])
+def test_aclosing_delegation_restores_before_the_wrapper_exits(ending):
+    # The usage rule for async delegation: contextlib.aclosing closes the inner
+    # generator inside the wrapper, so the flags are back before it exits.
+    model = _Model(True, False)
+    seen, turns = asyncio.run(_delegated_request(model, closing=True, ending=ending))
+    assert seen == [(False, False), (True, False)]
+    assert turns == 0
+    assert _free_elsewhere(model, wait=True) is True
+
+
+@pytest.mark.parametrize("ending", ["error", "cancellation"])
+def test_documented_limit_bare_async_for_delegation_restores_after_the_wrapper_exits(ending):
+    # With bare ``async for``, the event loop's async-generator finalizer closes the
+    # abandoned inner generator on a later loop turn, after the wrapper has exited
+    # (test_async_context_manager_wrappers_nest covers the normal exit, which
+    # restores at once). Measured: one turn after the request's task is done, under
+    # 3.10 and 3.12 alike; the test allows up to TURNS.
+    model = _Model(True, False)
+    seen, turns = asyncio.run(_delegated_request(model, closing=False, ending=ending))
+    assert seen == [(False, False), (False, False)]  # still causal after the wrapper
+    assert 0 < turns <= TURNS  # back later, without an explicit close
     assert _free_elsewhere(model, wait=True) is True
 
 

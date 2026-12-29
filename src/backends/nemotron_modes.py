@@ -4,31 +4,73 @@ The released attention layers read a mutable ``self_attn.diffusion_lm`` flag:
 ``True`` runs the bidirectional diffusion branch, ``False`` the causal branch.
 The released samplers flip these flags in place. :func:`attention_mode` is
 the one way PRISM code changes them. It serializes every user of a model
-behind one re-entrant lock, sets the flags for the duration of the block and
-restores the previous values on normal exit, on cancellation and on failure,
-so a later request never inherits another request's mode.
+behind one re-entrant lock and sets the flags while its block runs. When the
+block exits, normally, on cancellation or on failure, it restores the
+previous values, so a later request never inherits another request's mode.
+A block that never exits keeps the flags and the lock (see the limits).
+
+This docstring is the contract that ``tests/test_nemotron_modes.py`` pins.
+Each limit below has a ``test_documented_limit_*`` test of what holds on
+Python 3.10 and 3.12 alike, so a change of behaviour must update this text.
 
 Scopes nest along one call stack: a prefill or block step inside a request,
 a ``contextlib.ExitStack`` entry or a ``@contextmanager`` (or
 ``@asynccontextmanager``) wrapper runs inside the outer scope and gives the
 outer mode back when it closes. A wrapper may delegate to an inner generator
-(``yield from`` or a loop), and a helper function or awaited coroutine may
-return with its entry still open on its caller's stack. A scope that
-closes before a newer one passes its saved flags on to that newer scope, so
-the flags from before the first scope come back once all of them are closed.
+(``yield from`` or a loop) as long as only ``contextlib`` resumes it. A plain
+helper function, or a coroutine that the request awaits, may return with its
+entry still open on the caller's ``ExitStack``; a generator helper may not
+(see the limits). A scope that closes before a newer one passes its saved
+flags on to that newer scope, so the flags from before the first scope come
+back once all of them are closed.
 
-Limits: the lock separates threads, not requests that take turns on one
-thread. Never hold a scope open across a ``yield`` or ``await`` while other
-requests may use the model.
+The lock separates threads, not requests that take turns on one thread.
+Never hold a scope open across a ``yield`` or ``await`` while other requests
+may use the model. While a generator, an async generator or a task (with
+every coroutine it awaits) is suspended inside a scope, entering another
+scope on the same model from that thread raises ``RuntimeError`` before any
+flag changes, instead of letting two requests share flags. The one exception
+is a wrapper's inner generator: it stays suspended inside its scope while
+the wrapper's ``with`` block runs, and that block may open scopes. A
+``@contextmanager`` chain that runs while a generator it started is
+suspended inside a scope is refused as well. A suspended scope keeps the
+lock, so other threads wait until it closes.
 
-* While a generator, an async generator or a task (with every coroutine it
-  awaits) is suspended inside a scope, entering another scope on the same
-  model from that thread raises ``RuntimeError`` before any flag changes,
-  instead of letting two requests share flags. So does a ``@contextmanager``
-  chain that runs while a generator it started is suspended inside a scope.
-* A suspended scope keeps the lock, so other threads wait until it closes.
-  Close such a generator explicitly instead of leaving it to the garbage
-  collector.
+Limits:
+
+* Ownership is inferred from the call stack, not enforced: that only
+  ``contextlib`` resumes a wrapper's inner generator is the caller's
+  obligation. If the wrapper lets the inner generator escape and other code
+  resumes it inside a newer scope, nothing is refused, and the inner body
+  runs with the newer scope's flags instead of its own.
+* A synchronous generator that finishes with a scope still open, such as an
+  entry it made on its caller's ``ExitStack``, keeps owning that scope.
+  Until the scope closes (closing the stack restores the flags), every later
+  entry on the model from that thread is refused before any flag changes,
+  even one nested in the same request.
+* Garbage collection is not a cleanup path. A registry holds every open
+  scope, with the frames it was opened in, until its block exits. An
+  abandoned owner in a reference cycle, such as a pending task awaiting an
+  otherwise unowned future (whose callbacks hold the task) or a generator
+  that refers to itself, closes its scope only if the collector finalizes
+  it. Under Python 3.10 that never happens, because the held frames keep
+  their locals, and through them the owner, alive: the flags and the lock
+  stay held for good. Python 3.12 may instead finalize such an owner in any
+  collection, on whichever thread runs it; from another thread the flags
+  come back but the lock stays held.
+* With bare ``async for`` delegation, an ``@asynccontextmanager`` wrapper
+  restores at once when its block ends normally. After an error or a
+  cancellation in the block, the event loop's async-generator finalizer
+  closes the abandoned inner generator only on a later loop turn, so the
+  flags are still set when the wrapper exits.
+
+Hence keep a handle to every task and generator that may hold a scope, and
+clean up explicitly on the thread that opened the scope: cancel and await
+tasks, and ``close()`` or ``aclose()`` generators. (The lock is a
+``threading.RLock``: a close from another thread restores the flags but
+raises ``RuntimeError`` and leaves the lock held.) To have the flags back
+before a wrapper exits, delegate through ``contextlib.aclosing``, which
+closes the inner async generator inside the wrapper.
 """
 
 from __future__ import annotations
@@ -60,7 +102,8 @@ class _Scope:
     scope opened in that only ``contextlib`` resumes, innermost first. The
     frames are held, not their ``id``s, so a finished frame's ``id`` can never
     be reused by a new frame while the scope is open; :func:`_close` drops
-    them.
+    them. Until then they are strong references, and under Python 3.10 a held
+    frame keeps its locals alive even while it is suspended (see the limits).
     """
 
     __slots__ = ("inner", "owner", "saved")
@@ -77,7 +120,9 @@ class _Scope:
 
 
 # Open scopes of each model, oldest first. Only the thread holding the
-# model's lock reads or changes its list, so every scope listed is its own.
+# model's lock reads or changes its list (scopes must close on the thread
+# that opened them), so every scope listed is its own. The keys are weak, the
+# values strong: a scope stays listed, frames included, until its block exits.
 _SCOPES: weakref.WeakKeyDictionary[Any, list[_Scope]] = weakref.WeakKeyDictionary()
 
 
@@ -123,12 +168,15 @@ def _ownership(frame: FrameType | None) -> tuple[FrameType | None, tuple[FrameTy
 
     Walking out from ``frame``, relay and plain frames are skipped: they cannot
     stop while the scope stays open. A run of generator frames (sync or async)
-    called one by another is left alone only by ``contextlib``, which resumes
-    a ``@contextmanager`` chain (``yield from`` or a loop over an inner
-    generator) for its ``with`` statement: the run joins ``inner`` and the walk
-    goes on. A run that any other caller consumes can stop on its own, so its
-    innermost frame owns the scope. A coroutine stops only together with its
-    awaiter, so the outermost coroutine of an await chain (the task, or an
+    called one by another and consumed by ``contextlib`` is a
+    ``@contextmanager`` chain (``yield from`` or a loop over an inner
+    generator) that ``contextlib`` resumes only for its ``with`` statement: the
+    run joins ``inner`` and the walk goes on. That nothing else resumes such a
+    chain is the caller's promise, not checked: an inner generator that
+    escapes and is resumed elsewhere goes unnoticed. A run that any other
+    caller consumes can stop on its own, so its innermost frame owns the
+    scope, even after it has finished. A coroutine stops only together with
+    its awaiter, so the outermost coroutine of an await chain (the task, or an
     async generator's step) owns the scope, also after a helper it awaited has
     returned.
     """
@@ -206,7 +254,8 @@ def attention_mode(model: Any, *, diffusion_lm: bool) -> Iterator[None]:
     Nested use along the same call stack is allowed (the released samplers
     switch modes between causal and bidirectional steps). Other threads wait.
     Entering while a suspended generator or coroutine on this thread holds a
-    scope on ``model`` raises ``RuntimeError`` and changes no flag.
+    scope on ``model`` raises ``RuntimeError`` and changes no flag. The flags
+    come back when the block exits, and only then: see the module's limits.
     """
     if not isinstance(diffusion_lm, bool):
         raise TypeError("diffusion_lm must be a bool")
