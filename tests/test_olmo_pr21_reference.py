@@ -18,9 +18,12 @@ import dataclasses
 import hashlib
 import json
 import os
+import re
+import shutil
 import subprocess
 import sys
 import textwrap
+import types
 from itertools import product
 from pathlib import Path
 from unittest import mock
@@ -40,11 +43,24 @@ CATALOG = "experiments/omnimodal_part1.yaml"
 REPORT_MODULE = "src.benchmark.olmo_reference"
 SNAPSHOT_ENV = "PRISM_OLMO_SNAPSHOT"
 BASELINE_ENV = "PRISM_OLMO_BASELINE_DIR"
+# The PR #21 commit the OLMo baseline checkout must be at.
+BASELINE_REVISION = "392444b86a4df301836d880d1e9e1fc7797e6cd2"
+BINDING_KEY = "model.backbone_snapshot"
+# Checkpoint statuses. A check that skips the shard digests is planning
+# evidence only; only an admission (every file hashed, the load bound) runs.
+PLANNING_ONLY = (
+    "PLANNING ONLY: sizes, git blob IDs and safetensors headers match the pins, but the "
+    "weight shards were not hashed; this is incomplete evidence and admits no reference run"
+)
+VERIFIED = "verified: every pinned file, weight shards included, matches its digest"
+ADMITTED = "admitted: every pinned file hashed; every backbone load bound to it"
+SNAPSHOT_PLACEHOLDER = f"<{SNAPSHOT_ENV}>"
 
 SELECTOR = "olmo_pr21_ar"
 THREE_ARM_SELECTOR = "pr21_three_arm"
 MODEL_ID = "allenai/OLMo-1B-0724-hf"
 REVISION = "d7cbab742d80589e714b1a2d7f838dcd21cbe143"
+REPO_DIR = "models--allenai--OLMo-1B-0724-hf"
 TOKENIZER_DIR = "tokenizers/prism-olmo-1b-omnimodal"
 EXPERIMENT = "PRISM-OMNIMODAL-1B"
 VARIANT = "PRISM-OMNIMODAL-1B-FROZEN"
@@ -290,6 +306,15 @@ def _sha256(path: Path) -> str:
     return hashlib.sha256(path.read_bytes()).hexdigest()
 
 
+def _sha256_stream(path: Path) -> str:
+    """sha256 of a large file, read in 16 MiB chunks."""
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 24), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
 def _offline_env(scratch: Path) -> dict[str, str]:
     """Child environment: offline, CPU only, and an empty Hugging Face cache."""
     env = {
@@ -511,17 +536,181 @@ def test_checkpoint_is_blocked_without_a_snapshot(resolution):
     assert SNAPSHOT_ENV in resolution.checkpoint_status
 
 
-def test_resolution_record_is_plain_data_without_local_paths(resolution):
-    record = resolution.to_record()
+def test_the_private_record_is_the_exact_resolution(resolution):
+    record = resolution.private_record()
     text = json.dumps(record, sort_keys=True)
     assert json.loads(text) == record
     assert str(REPO) not in text
     assert record["selector"] == SELECTOR
+    # Exact: the executable CLI and config as composed, site defaults included.
+    assert record["launcher_cli"] == list(resolution.launcher_cli)
     assert record["hydra_cli"] == list(resolution.hydra_cli)
+    assert record["composed_config_json"] == resolution.composed_config_json
     assert (
         record["composed_config_sha256"]
         == hashlib.sha256(resolution.composed_config_json.encode("utf-8")).hexdigest()
     )
+
+
+# A path start, as the test sees it: '/' or '~/' at the start or after a separator,
+# not part of '//' (a URL).
+LOOKS_ABSOLUTE = re.compile(r"(?:^|[\s=,:;'\"(\[{])~?/(?!/)")
+
+
+def _site_defaults(cli) -> dict[str, str]:
+    """The absolute ``${oc.env:VAR,<default>}`` defaults of the launcher's site items."""
+    defaults = {}
+    for item in cli:
+        key, value = item.split("=", 1)
+        if key in SITE_ROOT_ITEMS:
+            prefix = f"${{oc.env:{SITE_ROOT_ITEMS[key]},"
+            assert value.startswith(prefix) and value.endswith("}"), item
+            defaults[key] = value[len(prefix) : -1]
+    return defaults
+
+
+def _dig(config: dict, dotted: str):
+    node = config
+    for part in dotted.split("."):
+        node = node[part]
+    return node
+
+
+def _leaves(node, path=()):
+    if isinstance(node, dict):
+        for key, value in node.items():
+            yield from _leaves(value, (*path, key))
+    elif isinstance(node, list):
+        for index, value in enumerate(node):
+            yield from _leaves(value, (*path, index))
+    else:
+        yield path, node
+
+
+def test_the_public_record_redacts_every_site_path(tmp_path):
+    run_dir = tmp_path / "run"
+    extras = ("wandb.project=prism-bench", f"hydra.run.dir={run_dir}")
+    resolved = _resolve(extra_overrides=extras)
+    private = resolved.private_record()
+    public = resolved.public_record()
+
+    defaults = _site_defaults(resolved.launcher_cli)
+    assert set(defaults) == set(SITE_ROOT_ITEMS)
+    assert all(LOOKS_ABSOLUTE.match(value) for value in defaults.values())
+
+    def published(item: str) -> str:
+        key = item.split("=", 1)[0]
+        if key in SITE_ROOT_ITEMS:
+            return f"{key}=${{oc.env:{SITE_ROOT_ITEMS[key]},<site-default>}}"
+        if key == "hydra.run.dir":
+            return "hydra.run.dir=<private-path>"
+        return item
+
+    assert public["launcher_cli"] == [published(item) for item in resolved.launcher_cli]
+    assert public["hydra_cli"] == [published(item) for item in resolved.hydra_cli]
+    assert public["extra_overrides"] == [
+        "wandb.project=prism-bench",
+        "hydra.run.dir=<private-path>",
+    ]
+    # The exact config is not published; its redacted copy and both digests are.
+    assert set(private) - set(public) == {"composed_config_json", "composed_config_sha256"}
+    assert set(public) - set(private) == {
+        "public_config_json",
+        "public_config_sha256",
+        "private_config_sha256",
+    }
+    shown = public["public_config_json"]
+    assert public["public_config_sha256"] == hashlib.sha256(shown.encode("utf-8")).hexdigest()
+    assert (
+        public["private_config_sha256"]
+        == hashlib.sha256(resolved.composed_config_json.encode("utf-8")).hexdigest()
+    )
+    assert public["public_config_sha256"] != public["private_config_sha256"]
+
+    exact, redacted = json.loads(resolved.composed_config_json), json.loads(shown)
+    for key, env in SITE_ROOT_ITEMS.items():
+        assert _dig(exact, key) == f"${{oc.env:{env},{defaults[key]}}}"
+        assert _dig(redacted, key) == f"${{oc.env:{env},<site-default>}}"
+    exact_leaves, redacted_leaves = dict(_leaves(exact)), dict(_leaves(redacted))
+    assert set(exact_leaves) == set(redacted_leaves)
+    for path, value in redacted_leaves.items():
+        if value != exact_leaves[path]:
+            assert isinstance(value, str), path
+            assert "<site-default>" in value or "<private-path>" in value, path
+        assert not (isinstance(value, str) and LOOKS_ABSOLUTE.search(value)), path
+
+    text = json.dumps(public)
+    for secret in (*defaults.values(), str(run_dir), str(tmp_path), str(REPO), str(Path.home())):
+        assert secret not in text
+    # Redaction is for the export only: the exact record is unchanged.
+    assert f"hydra.run.dir={run_dir}" in private["hydra_cli"]
+    assert resolved.private_record() == private
+
+
+def test_json_held_in_a_config_string_is_redacted_leaf_by_leaf(resolution):
+    # Parsed, redacted and serialized again, so the published string is still
+    # JSON. Text substitution would also eat the escaped quote that ends the
+    # path in the JSON inside it.
+    inner = json.dumps({"dir": "/site/inner"})
+    note = {"dir": "/site/run", "env": ["${oc.env:PRISM_X,/site/x}"], "inner": inner, "n": 1}
+    exact = json.dumps({**json.loads(resolution.composed_config_json), "note": json.dumps(note)})
+    held = dataclasses.replace(
+        resolution,
+        composed_config_json=exact,
+        composed_config_sha256=hashlib.sha256(exact.encode("utf-8")).hexdigest(),
+    )
+    published = json.loads(json.loads(held.public_record()["public_config_json"])["note"])
+    assert json.loads(published.pop("inner")) == {"dir": "<private-path>"}
+    assert published == {
+        "dir": "<private-path>",
+        "env": ["${oc.env:PRISM_X,<site-default>}"],
+        "n": 1,
+    }
+    assert held.private_record()["composed_config_json"] == exact
+
+
+@pytest.mark.parametrize(
+    ("record", "where"),
+    [
+        ({"config": json.dumps({"a": {"b": "/site/x"}})}, r"\$\.config<json>\.a\.b"),
+        ({"extra_overrides": ["hydra.run.dir=/site/run"]}, r"\$\.extra_overrides\[0\]"),
+        ({"cli": ["data.alm_root=${oc.env:PRISM_ALM_ROOT,/site/alm}"]}, r"\$\.cli\[0\]"),
+        ({"note": "see ~/runs"}, r"\$\.note"),
+        ({"/site/key": 1}, r"\$\.<key 0>"),
+        ({"a": [{"b": "x=/site/y"}]}, r"\$\.a\[0\]\.b"),
+    ],
+)
+def test_the_publication_gate_finds_a_private_path_anywhere(record, where):
+    with pytest.raises(ref.OlmoPr21PublicationError, match=where) as caught:
+        ref.check_publishable(record)
+    assert "/site" not in str(caught.value) and "~/" not in str(caught.value)
+
+
+def test_the_publication_gate_finds_private_roots_inside_tokens():
+    with pytest.raises(ref.OlmoPr21PublicationError, match=r"\$\.a"):
+        ref.check_publishable({"a": "abc/site/data/x"}, private_roots={"/site/data"})
+    ref.check_publishable({"a": "abc/site/data/x"})
+    for root in (REPO, Path.home()):
+        with pytest.raises(ref.OlmoPr21PublicationError, match=r"\$\.a"):
+            ref.check_publishable({"a": f"x{root}"})
+
+
+def test_the_publication_gate_passes_public_values():
+    ref.check_publishable(
+        {
+            "relative": ["outputs/olmo", "src/conf/data/omnimodal_part1.yaml"],
+            "site": "${oc.env:HF_HOME,<site-default>}/intern-s2-preview-397b-timeseries",
+            "url": "https://huggingface.co/allenai/OLMo-1B-0724-hf",
+            "placeholders": ["<private-path>", SNAPSHOT_PLACEHOLDER],
+            "plain": [1, 2.5, None, True],
+        }
+    )
+
+
+def test_an_unredacted_record_is_not_published(monkeypatch, resolution):
+    monkeypatch.setattr(ref, "_redact_text", lambda text, named: text)
+    with pytest.raises(ref.OlmoPr21PublicationError, match=r"\$\.launcher_cli\["):
+        resolution.public_record()
 
 
 def _compose(overrides) -> dict:
@@ -669,6 +858,10 @@ ARM_CHANGE_MESSAGE = "would change the pinned arm"
         (["model.backbone_id=allenai/OLMo-1B-hf"], ARM_CHANGE_MESSAGE),
         (["model.tokenizer_id=tokenizers/prism-olmo-1b-interleaved"], ARM_CHANGE_MESSAGE),
         (["+model.backend_options={}"], ARM_CHANGE_MESSAGE),
+        # Only admit_olmo_pr21_ar binds the backbone, after hashing the snapshot.
+        ([f"+{BINDING_KEY}=/x/hub/{REPO_DIR}/snapshots/{REVISION}"], ARM_CHANGE_MESSAGE),
+        ([f"{BINDING_KEY}=snap"], ARM_CHANGE_MESSAGE),
+        ([f"++{BINDING_KEY}=snap"], ARM_CHANGE_MESSAGE),
         (["exp=defaults"], ARM_CHANGE_MESSAGE),
         (["~training.lora_enabled"], ARM_CHANGE_MESSAGE),
         (["training.max_steps=10"], ARM_CHANGE_MESSAGE),
@@ -684,6 +877,15 @@ ARM_CHANGE_MESSAGE = "would change the pinned arm"
 def test_extra_overrides_cannot_change_the_arm(extras, message):
     with pytest.raises(ref.OlmoPr21PinError, match=message):
         _resolve(extra_overrides=extras)
+
+
+def test_a_planned_config_never_binds_the_backbone(monkeypatch):
+    # Defense in depth: with the extras check out of the way, the composed
+    # planning config still refuses the binding key.
+    monkeypatch.setattr(ref, "_check_extra_overrides", lambda extras: tuple(extras))
+    snapshot = f"/x/hub/{REPO_DIR}/snapshots/{REVISION}"
+    with pytest.raises(ref.OlmoPr21PinError, match="only admit_olmo_pr21_ar binds the backbone"):
+        _resolve(extra_overrides=[f"+{BINDING_KEY}={snapshot}"])
 
 
 @pytest.mark.parametrize(
@@ -779,6 +981,7 @@ def _rename_experiment(experiment) -> None:
         ),
         (_set_frozen("model.backend", "hf_ar"), "the reviewed PR #21 catalog does not"),
         (_set_frozen("model.backend_options", {"x": 1}), "the reviewed PR #21 catalog does not"),
+        (_set_frozen(BINDING_KEY, "snap"), "the reviewed PR #21 catalog does not"),
         (_drop_frozen, "has no variant for regime 'maximal_frozen'"),
         (_rename_experiment, "belongs to 'PRISM-OMNIMODAL-7B'"),
     ],
@@ -878,7 +1081,6 @@ def test_the_vocabulary_must_match_every_pin(change, message):
 SHARD_1 = "model-00001-of-00002.safetensors"
 SHARD_2 = "model-00002-of-00002.safetensors"
 SMALL_FILES = ("config.json", "generation_config.json", "model.safetensors.index.json")
-REPO_DIR = "models--allenai--OLMo-1B-0724-hf"
 TABLE_ROWS = 4
 CHECKPOINT_CONFIG = {
     "architectures": ["OlmoForCausalLM"],
@@ -894,11 +1096,16 @@ CHECKPOINT_CONFIG = {
 }
 
 
-def _write_table(path: Path, name: str, width: int) -> None:
+def _write_table(
+    path: Path, name: str, width: int, *, rows: int = TABLE_ROWS, fill: float | None = None
+) -> None:
     import numpy as np
     from safetensors.numpy import save_file
 
-    table = np.arange(TABLE_ROWS * width, dtype=np.float32).reshape(TABLE_ROWS, width)
+    if fill is None:
+        table = np.arange(rows * width, dtype=np.float32).reshape(rows, width)
+    else:
+        table = np.full((rows, width), fill, dtype=np.float32)
     save_file({name: table}, str(path))
 
 
@@ -910,6 +1117,8 @@ def _fake_snapshot(
     revision: str = REVISION,
     refs_main: str | None = REVISION,
     repo_dir: str = REPO_DIR,
+    rows: int = TABLE_ROWS,
+    fill: float | None = None,
 ) -> Path:
     """Write a Hub cache snapshot with the pinned layout and tiny tables."""
     snapshot = root / "hub" / repo_dir / "snapshots" / revision
@@ -922,12 +1131,12 @@ def _fake_snapshot(
     generation = {"eos_token_id": 50279, "pad_token_id": 1}
     (snapshot / "generation_config.json").write_text(json.dumps(generation), encoding="utf-8")
     index = {
-        "metadata": {"total_size": 2 * TABLE_ROWS * width * 4},
+        "metadata": {"total_size": 2 * rows * width * 4},
         "weight_map": {"model.embed_tokens.weight": SHARD_1, "lm_head.weight": SHARD_2},
     }
     (snapshot / "model.safetensors.index.json").write_text(json.dumps(index), encoding="utf-8")
-    _write_table(snapshot / SHARD_1, "model.embed_tokens.weight", width)
-    _write_table(snapshot / SHARD_2, "lm_head.weight", width)
+    _write_table(snapshot / SHARD_1, "model.embed_tokens.weight", width, rows=rows, fill=fill)
+    _write_table(snapshot / SHARD_2, "lm_head.weight", width, rows=rows, fill=fill)
     return snapshot
 
 
@@ -1005,14 +1214,17 @@ def test_the_resolver_records_a_verified_snapshot_from_the_environment(tmp_path)
     _clear_hydra()
     with mock.patch.dict(os.environ, {SNAPSHOT_ENV: str(snapshot)}):
         resolved = ref.resolve_olmo_pr21_ar(pin=arm)
-    assert resolved.checkpoint_status == "verified (weight shards not hashed)"
+    # Without the shard digests the check is labelled planning evidence.
+    assert resolved.checkpoint_status == PLANNING_ONLY
     assert resolved.checkpoint is not None
+    assert resolved.checkpoint.weights_hashed is False
     assert resolved.checkpoint.snapshot == f"<{SNAPSHOT_ENV}>"
     _clear_hydra()
     hashed = ref.resolve_olmo_pr21_ar(pin=arm, snapshot_dir=snapshot, hash_weights=True)
-    assert hashed.checkpoint_status == "verified"
-    text = json.dumps(hashed.to_record())
-    assert str(tmp_path) not in text and str(snapshot) not in text
+    assert hashed.checkpoint_status == VERIFIED
+    for record in (hashed.private_record(), hashed.public_record()):
+        text = json.dumps(record)
+        assert str(tmp_path) not in text and str(snapshot) not in text
 
 
 def test_a_tied_checkpoint_checks_only_the_input_table(tmp_path):
@@ -1031,6 +1243,15 @@ def _inconsistent_shard(path: Path) -> None:
         {"lm_head.weight": {"dtype": "F32", "shape": [4, WIDTH], "data_offsets": [0, 16]}}
     ).encode("utf-8")
     path.write_bytes(len(header).to_bytes(8, "little") + header + bytes(16))
+
+
+def _plant(name: str):
+    return lambda snap: (snap / name).write_bytes(b"{}")
+
+
+def _plant_revision_ref(snap: Path) -> None:
+    # refs/<revision> would send a load of that revision to the snapshot it names.
+    (snap.parent.parent / "refs" / REVISION).write_text("0" * 40, encoding="utf-8")
 
 
 @pytest.mark.parametrize(
@@ -1075,6 +1296,11 @@ def _inconsistent_shard(path: Path) -> None:
             lambda snap: _inconsistent_shard(snap / SHARD_2),
             "lm_head.weight has inconsistent dtype or data offsets",
         ),
+        # Files from_pretrained would read instead of, or on top of, the pinned shards.
+        ({}, _plant("model.safetensors"), r"unpinned weight or adapter files \['model\.safet"),
+        ({}, _plant("adapter_config.json"), r"unpinned weight or adapter files \['adapter_con"),
+        ({}, _plant("pytorch_model.bin"), r"unpinned weight or adapter files \['pytorch_mod"),
+        ({}, _plant_revision_ref, f"refs/{REVISION} exists; it would redirect a load"),
     ],
 )
 def test_a_snapshot_that_differs_from_the_pin_is_refused(tmp_path, build, mutate, message):
@@ -1110,6 +1336,149 @@ def test_snapshot_files_must_match_their_pinned_size_and_digests(tmp_path):
         ref.verify_checkpoint_snapshot(snapshot, pin=pin)
     with pytest.raises(ref.OlmoPr21PinError, match="is not a directory"):
         ref.verify_checkpoint_snapshot(tmp_path / "absent", pin=pin)
+
+
+def test_files_from_pretrained_never_reads_may_sit_in_the_snapshot(tmp_path):
+    snapshot = _fake_snapshot(tmp_path)
+    for name in ("README.md", ".gitattributes", "tokenizer.json", "special_tokens_map.json"):
+        (snapshot / name).write_text("{}", encoding="utf-8")
+    record = ref.verify_checkpoint_snapshot(snapshot, pin=_pin_for(snapshot), hash_weights=True)
+    assert record.weights_hashed is True
+
+
+def test_a_full_check_needs_a_digest_for_every_pinned_file(tmp_path):
+    snapshot = _fake_snapshot(tmp_path)
+    pin = _pin_for(snapshot)
+    files = dict(pin.files)
+    files[SHARD_2] = ref.PinnedFile(size=files[SHARD_2].size)
+    undigested = dataclasses.replace(pin, files=files)
+    assert ref.verify_checkpoint_snapshot(snapshot, pin=undigested).weights_hashed is False
+    with pytest.raises(ref.OlmoPr21PinError, match=f"the pin gives checkpoint file {SHARD_2} no"):
+        ref.verify_checkpoint_snapshot(snapshot, pin=undigested, hash_weights=True)
+
+
+def _admit(**kwargs):
+    """Admit offline: no snapshot from the environment and a clean Hydra."""
+    _clear_hydra()
+    with mock.patch.dict(os.environ):
+        os.environ.pop(SNAPSHOT_ENV, None)
+        return ref.admit_olmo_pr21_ar(**kwargs)
+
+
+def _change_shard_data(path: Path) -> None:
+    """Flip one data byte after the safetensors header: same size, same header."""
+    data = bytearray(path.read_bytes())
+    start = 8 + int.from_bytes(data[:8], "little")  # u64 header length, header, data
+    assert start < len(data)
+    data[start] ^= 0xFF
+    path.write_bytes(bytes(data))
+
+
+def test_a_same_size_change_in_shard_data_is_caught_only_by_hashing(tmp_path):
+    snapshot = _fake_snapshot(tmp_path)
+    pin = _pin_for(snapshot)
+    arm = dataclasses.replace(ref.OLMO_PR21_ARM, checkpoint=pin)
+    _change_shard_data(snapshot / SHARD_1)
+    assert (snapshot / SHARD_1).stat().st_size == pin.files[SHARD_1].size
+    # Sizes, blob IDs and headers all match: the planning check cannot see it
+    # and says so.
+    assert ref.verify_checkpoint_snapshot(snapshot, pin=pin).weights_hashed is False
+    assert _resolve(pin=arm, snapshot_dir=snapshot).checkpoint_status == PLANNING_ONLY
+    with pytest.raises(ref.OlmoPr21PinError, match=f"checkpoint file {SHARD_1} has sha256"):
+        ref.verify_checkpoint_snapshot(snapshot, pin=pin, hash_weights=True)
+    with pytest.raises(ref.OlmoPr21PinError, match=f"checkpoint file {SHARD_1} has sha256"):
+        _admit(snapshot_dir=snapshot, pin=arm)
+
+
+@pytest.fixture(scope="module")
+def admitted(tmp_path_factory):
+    snapshot = _fake_snapshot(tmp_path_factory.mktemp("admitted"))
+    arm = dataclasses.replace(ref.OLMO_PR21_ARM, checkpoint=_pin_for(snapshot))
+    return snapshot, arm, _admit(snapshot_dir=snapshot, pin=arm)
+
+
+def test_an_admission_hashes_the_snapshot_and_binds_the_backbone(admitted, resolution):
+    snapshot, _, admission = admitted
+    binding = f"+{BINDING_KEY}={snapshot}"
+    assert admission.status == ADMITTED
+    assert admission.snapshot == str(snapshot)
+    assert admission.binding_overrides == (binding,)
+    assert admission.executable_cli == (*resolution.hydra_cli, binding)
+    planned = admission.resolution
+    assert planned.hydra_cli == resolution.hydra_cli
+    assert planned.checkpoint_status == VERIFIED
+    assert planned.checkpoint is not None and planned.checkpoint.weights_hashed is True
+    for shard in (SHARD_1, SHARD_2):
+        assert planned.checkpoint.files[shard]["sha256"] == _sha256(snapshot / shard)
+    # The executable config is Hydra's composition of the executable CLI, and it
+    # differs from the planned config in the binding alone.
+    executable = _compose(admission.executable_cli)
+    assert json.loads(admission.executable_config_json) == json.loads(
+        json.dumps(executable, default=str)
+    )
+    assert (
+        admission.executable_config_sha256
+        == hashlib.sha256(admission.executable_config_json.encode("utf-8")).hexdigest()
+    )
+    assert executable["model"].pop("backbone_snapshot") == str(snapshot)
+    assert executable == _compose(resolution.hydra_cli)
+
+
+def test_an_admission_needs_a_snapshot():
+    with pytest.raises(ref.OlmoPr21PinError, match=f"^BLOCKED: {SNAPSHOT_ENV} is not set"):
+        _admit()
+
+
+def test_an_admission_binds_the_absolute_snapshot_path(admitted, monkeypatch):
+    snapshot, arm, _ = admitted
+    root = snapshot.parents[3]
+    monkeypatch.chdir(root)
+    admission = _admit(snapshot_dir=Path(os.path.relpath(snapshot, root)), pin=arm)
+    assert admission.snapshot == str(snapshot)
+    assert admission.binding_overrides == (f"+{BINDING_KEY}={snapshot}",)
+
+
+@pytest.mark.parametrize("parent", ["two words", "x${oc.env:HOME}", "a,b", "q'uote"])
+def test_an_admission_refuses_a_path_hydra_would_parse_differently(tmp_path, parent):
+    snapshot = _fake_snapshot(tmp_path / parent)
+    arm = dataclasses.replace(ref.OLMO_PR21_ARM, checkpoint=_pin_for(snapshot))
+    with pytest.raises(ref.OlmoPr21PinError, match="may hold only letters, digits and"):
+        _admit(snapshot_dir=snapshot, pin=arm)
+
+
+def test_the_admission_public_record_names_the_snapshot_by_its_variable(admitted):
+    snapshot, _, admission = admitted
+    binding = f"+{BINDING_KEY}={SNAPSHOT_PLACEHOLDER}"
+    public = admission.public_record()
+    assert public["snapshot"] == SNAPSHOT_PLACEHOLDER
+    assert public["binding_overrides"] == [binding]
+    assert public["executable_cli"][-1] == binding
+    config = json.loads(public["public_config_json"])
+    assert config["model"]["backbone_snapshot"] == SNAPSHOT_PLACEHOLDER
+    assert public["private_config_sha256"] == admission.executable_config_sha256
+    assert public["resolution"] == admission.resolution.public_record()
+    assert not any(key.startswith("executable_config_") for key in public)
+    text = json.dumps(public)
+    assert str(snapshot) not in text and str(snapshot.parents[3]) not in text
+    private = admission.private_record()
+    assert private["snapshot"] == str(snapshot)
+    assert private["executable_cli"] == list(admission.executable_cli)
+    assert private["executable_config_json"] == admission.executable_config_json
+
+
+def test_the_runner_executes_only_an_admitted_run(admitted, resolution):
+    _, _, admission = admitted
+    unadmitted = ref.OlmoPr21ReferenceRunner(ref.ReferenceRunInputs(resolution=resolution))
+    with pytest.raises(ref.OlmoPr21PinError, match="^BLOCKED: the reference run has no exec"):
+        unadmitted.executable_cli()
+    runner = ref.OlmoPr21ReferenceRunner(
+        ref.ReferenceRunInputs(resolution=admission.resolution, admission=admission)
+    )
+    assert runner.executable_cli() == admission.executable_cli
+    with pytest.raises(ref.OlmoPr21PinError, match="the admission belongs to another resolution"):
+        ref.OlmoPr21ReferenceRunner(
+            ref.ReferenceRunInputs(resolution=resolution, admission=admission)
+        )
 
 
 def test_git_blob_ids_match_git_hash_object(tmp_path):
@@ -1151,12 +1520,29 @@ def test_the_staged_checkpoint_matches_the_pins():
     with safe_open(str(snapshot / SHARD_2), framework="np") as shard:
         assert shard.get_slice("lm_head.weight").get_shape() == [50304, WIDTH]
 
+    # The shards' bytes, hashed here with hashlib against the Hub's LFS sha256
+    # (the literals of test_checkpoint_pins_are_the_hub_metadata_of_the_pinned_revision).
+    hub_sha256 = {
+        SHARD_1: "0c3e846f50db22b38cd06e3628b0bfe10f814e01217a5ac837dd2aa39ae18121",
+        SHARD_2: "0b45bdac8c7291f3b566d201ba39560d7d1696bbe43a6a0b50666c052c5b42a1",
+    }
+    for shard, digest in hub_sha256.items():
+        assert _sha256_stream(snapshot / shard) == digest, shard
+
+    # Planning evidence: the cheap check, labelled incomplete.
     record = ref.verify_checkpoint_snapshot(snapshot)
+    assert record.weights_hashed is False
     assert record.embeddings["model.embed_tokens.weight"]["shape"] == [50304, WIDTH]
     assert record.embeddings["lm_head.weight"]["shape"] == [50304, WIDTH]
-    _clear_hydra()
-    resolved = ref.resolve_olmo_pr21_ar(snapshot_dir=snapshot)
-    assert resolved.checkpoint_status == "verified (weight shards not hashed)"
+    assert _resolve(snapshot_dir=snapshot).checkpoint_status == PLANNING_ONLY
+    # Acceptance: the admission hashes every pinned file and binds the load.
+    admission = _admit(snapshot_dir=snapshot)
+    assert admission.status == ADMITTED
+    checkpoint = admission.resolution.checkpoint
+    assert checkpoint is not None and checkpoint.weights_hashed is True
+    assert admission.resolution.checkpoint_status == VERIFIED
+    assert {shard: checkpoint.files[shard]["sha256"] for shard in hub_sha256} == hub_sha256
+    assert admission.snapshot == os.path.abspath(snapshot)
 
 
 # ---------------------------------------------------------- three-model harness
@@ -1450,9 +1836,9 @@ def _names(summary: dict, prefix: str) -> list[str]:
 
 def test_the_backbone_and_tokenizer_load_once_from_local_files(selector_probe):
     summary, _ = selector_probe
-    # No revision reaches the loader: a launch loads whatever snapshot refs/main names
-    # in the local cache. This difference from the pin stays visible here, and it is
-    # why verify_checkpoint_snapshot requires refs/main to name the pinned revision.
+    # Unbound, as in PR #21, no revision reaches the loader: the planning CLI loads
+    # whatever snapshot refs/main names in the default cache. Only an admitted CLI
+    # binds the load (see the loader-call tests below).
     assert summary["backbone_calls"] == [_expected_backbone_call()]
     assert summary["tokenizer_calls"] == [
         {"args": [TOKENIZER_DIR], "kwargs": {"local_files_only": True, "trust_remote_code": True}}
@@ -1740,6 +2126,255 @@ def test_a_missing_checkpoint_fails_construction_without_a_fallback(missing_prob
     assert missing_probe["model_config"]["backend"] == "hf_ar"
 
 
+# ---------------------------------------------------------- backbone load binding
+
+
+def _loader_probe(scratch: Path, cases, *, repo=REPO, real=False) -> dict:
+    """Run the probe's loader-call mode in ``scratch`` and return its cases.
+
+    ``scratch`` is the child's working directory, and ``<scratch>/hf_home/hub``
+    its default Hugging Face cache.
+    """
+    out = scratch / "out"
+    cases_json = json.dumps({name: list(overrides) for name, overrides in cases.items()})
+    cmd = [sys.executable, "-I", "-B", str(PROBE), "--repo", str(repo), "--out", str(out)]
+    cmd += ["--loader-calls", cases_json] + (["--real-loader"] if real else [])
+    result = _run(cmd, cwd=scratch)
+    assert result.returncode == 0, result.stderr[-4000:]
+    return json.loads((out / "probe.json").read_text(encoding="utf-8"))["cases"]
+
+
+def _expected_paths(call: dict, **outcome) -> dict:
+    """The three backbone load paths of PR #21's UnifiedTransformer, every load failing.
+
+    Read from the PR #21 source: one process loads once, and the loader's error
+    surfaces wrapped in a RuntimeError. In an initialized process group local
+    rank 0 loads before the first barrier and every other rank after it; both
+    barriers run, and the failed load becomes a RuntimeError, wrapped again.
+    """
+
+    def path(barriers_before: int, barriers: int, cause: str) -> dict:
+        return {
+            "calls": [{**call, **outcome, "barriers_before": barriers_before}],
+            "barriers": barriers,
+            "error": "RuntimeError",
+            "cause": cause,
+        }
+
+    return {
+        "single": path(0, 0, "OSError"),
+        "rank0": path(0, 2, "RuntimeError"),
+        "rank1": path(1, 2, "RuntimeError"),
+    }
+
+
+def _bound_call(snapshot: Path, revision: str = REVISION) -> dict:
+    """PR #21's backbone call plus the binding: that revision, from that snapshot's cache."""
+    call = _expected_backbone_call()
+    call["kwargs"].update(revision=revision, cache_dir=str(snapshot.parents[2]))
+    return call
+
+
+def _loaded(*, rows: int, row0: list[float], eos: int) -> dict:
+    return {
+        "shape": [rows, WIDTH],
+        "dtype": _expected_backbone_call()["kwargs"]["torch_dtype"],
+        "row0": row0,
+        "config_vocab_size": rows,
+        "generation_eos_token_id": eos,
+    }
+
+
+@pytest.fixture(scope="module")
+def unbound_loads(tmp_path_factory, resolution):
+    cases = {"selector": resolution.hydra_cli, "launcher": resolution.launcher_cli}
+    return _loader_probe(tmp_path_factory.mktemp("unbound_loads"), cases)
+
+
+def test_an_unbound_run_calls_the_loader_exactly_as_pr21_does(unbound_loads):
+    # Every path gets PR #21's arguments and nothing else: no revision and no
+    # cache_dir, not even as None.
+    expected = _expected_paths(_expected_backbone_call())
+    for name in ("selector", "launcher"):
+        assert unbound_loads[name]["model_config"]["llm_backbone_snapshot"] is None, name
+        assert unbound_loads[name]["paths"] == expected, name
+
+
+OTHER_REVISION = "1" * 40
+# Loadable with the pinned layout: no decoder layers, and an input table and an
+# untied head of TABLE_ROWS x 2048 in the two pinned shards.
+LOADABLE_CONFIG = {
+    **CHECKPOINT_CONFIG,
+    "num_hidden_layers": 0,
+    "intermediate_size": 8,
+    "vocab_size": TABLE_ROWS,
+    "pad_token_id": 1,
+    "bos_token_id": None,
+    "eos_token_id": 3,
+}
+VERIFIED_LOAD = {"rows": TABLE_ROWS, "row0": [0.0, 1.0, 2.0, 3.0], "eos": 50279}
+OTHER_LOAD = {"rows": TABLE_ROWS + 1, "row0": [7.0] * 4, "eos": 2}
+
+
+def _other_default_checkpoint(scratch: Path) -> None:
+    """Another checkpoint in the child's default cache, which its refs/main names."""
+    rows = OTHER_LOAD["rows"]
+    snapshot = _fake_snapshot(
+        scratch / "hf_home",
+        config={**LOADABLE_CONFIG, "vocab_size": rows},
+        revision=OTHER_REVISION,
+        refs_main=OTHER_REVISION,
+        rows=rows,
+        fill=OTHER_LOAD["row0"][0],
+    )
+    generation = {"eos_token_id": OTHER_LOAD["eos"], "pad_token_id": 1}
+    (snapshot / "generation_config.json").write_text(json.dumps(generation), encoding="utf-8")
+
+
+def _tree(root: Path) -> dict[str, str]:
+    return {
+        str(path.relative_to(root)): _sha256(path) if path.is_file() else "<dir>"
+        for path in sorted(root.rglob("*"))
+    }
+
+
+@pytest.fixture(scope="module")
+def split_cache_loads(tmp_path_factory):
+    """Snapshot A, verified and admitted, and a default cache B with another checkpoint."""
+    scratch = tmp_path_factory.mktemp("split_cache")
+    verified = _fake_snapshot(scratch / "verified", config=LOADABLE_CONFIG)
+    _other_default_checkpoint(scratch)
+    arm = dataclasses.replace(ref.OLMO_PR21_ARM, checkpoint=_pin_for(verified))
+    admission = _admit(snapshot_dir=verified, pin=arm)
+    planning = admission.resolution.hydra_cli
+    cases = {
+        "admitted": admission.executable_cli,
+        "planning": planning,
+        # Bound to a revision only the default cache holds.
+        "absent": (*planning, f"+{BINDING_KEY}={verified.parent / OTHER_REVISION}"),
+    }
+    before = _tree(scratch / "verified")
+    loads = _loader_probe(scratch, cases, real=True)
+    # The loads read the verified cache and wrote nothing into it.
+    assert _tree(scratch / "verified") == before
+    return verified, loads
+
+
+def test_an_admitted_run_loads_the_verified_snapshot_not_the_default_cache(split_cache_loads):
+    verified, loads = split_cache_loads
+    assert loads["admitted"]["model_config"]["llm_backbone_snapshot"] == str(verified)
+    expected = _expected_paths(_bound_call(verified), loaded=_loaded(**VERIFIED_LOAD))
+    assert loads["admitted"]["paths"] == expected
+
+
+def test_an_unbound_load_reads_whatever_the_default_cache_names(split_cache_loads):
+    # The hazard the binding removes: the planning CLI loads by id, and the
+    # default cache's refs/main names another checkpoint.
+    _, loads = split_cache_loads
+    expected = _expected_paths(_expected_backbone_call(), loaded=_loaded(**OTHER_LOAD))
+    assert loads["planning"]["paths"] == expected
+
+
+def test_a_bound_revision_missing_from_its_cache_never_falls_back(split_cache_loads):
+    verified, loads = split_cache_loads
+    call = _bound_call(verified, OTHER_REVISION)
+    assert loads["absent"]["paths"] == _expected_paths(call, load_error="OSError")
+
+
+def test_a_verified_snapshot_in_the_default_cache_loads_bound_or_not(tmp_path_factory):
+    scratch = tmp_path_factory.mktemp("matching_cache")
+    verified = _fake_snapshot(scratch / "hf_home", config=LOADABLE_CONFIG)
+    arm = dataclasses.replace(ref.OLMO_PR21_ARM, checkpoint=_pin_for(verified))
+    admission = _admit(snapshot_dir=verified, pin=arm)
+    cases = {"admitted": admission.executable_cli, "planning": admission.resolution.hydra_cli}
+    loads = _loader_probe(scratch, cases, real=True)
+    loaded = _loaded(**VERIFIED_LOAD)
+    assert loads["admitted"]["paths"] == _expected_paths(_bound_call(verified), loaded=loaded)
+    assert loads["planning"]["paths"] == _expected_paths(_expected_backbone_call(), loaded=loaded)
+
+
+BOUND_SNAPSHOT = f"/x/hub/{REPO_DIR}/snapshots/{REVISION}"
+NOT_A_SNAPSHOT = "llm_backbone_snapshot must be the absolute, normalized path"
+
+
+def _binding_config(**fields) -> types.SimpleNamespace:
+    values = {
+        "llm_backbone_snapshot": BOUND_SNAPSHOT,
+        "llm_backbone_id": MODEL_ID,
+        "llm_tokenizer_id": TOKENIZER_DIR,
+    }
+    return types.SimpleNamespace(**{**values, **fields})
+
+
+def test_the_binding_arguments_name_the_revision_and_its_cache(tmp_path, monkeypatch):
+    from src.model import _backbone_snapshot_load_kwargs as load_kwargs
+
+    monkeypatch.chdir(tmp_path)
+    for backend in ("hf_ar", "local_ar", "u2_native", "nemotron_diffusion"):
+        assert load_kwargs(_binding_config(llm_backbone_snapshot=None), backend) == {}
+    assert load_kwargs(_binding_config(), "hf_ar") == {"revision": REVISION, "cache_dir": "/x/hub"}
+    # An id that names a directory here would be loaded from it instead.
+    (tmp_path / MODEL_ID).mkdir(parents=True)
+    with pytest.raises(ValueError, match="names a local directory"):
+        load_kwargs(_binding_config(), "hf_ar")
+
+
+@pytest.mark.parametrize(
+    ("fields", "backend", "message"),
+    [
+        ({}, "u2_native", "backend 'u2_native' takes none"),
+        ({}, "local_ar", "backend 'local_ar' takes none"),
+        ({"llm_backbone_snapshot": BOUND_SNAPSHOT[1:]}, "hf_ar", NOT_A_SNAPSHOT),
+        ({"llm_backbone_snapshot": f"{BOUND_SNAPSHOT}/"}, "hf_ar", NOT_A_SNAPSHOT),
+        (
+            {"llm_backbone_snapshot": f"/x/hub/../hub/{REPO_DIR}/snapshots/{REVISION}"},
+            "hf_ar",
+            NOT_A_SNAPSHOT,
+        ),
+        (
+            {"llm_backbone_snapshot": f"/x/hub/models--allenai--OLMo-1B-hf/snapshots/{REVISION}"},
+            "hf_ar",
+            NOT_A_SNAPSHOT,
+        ),
+        (
+            {"llm_backbone_snapshot": f"/x/hub/{REPO_DIR}/snapshot/{REVISION}"},
+            "hf_ar",
+            NOT_A_SNAPSHOT,
+        ),
+        (
+            {"llm_backbone_snapshot": f"/x/hub/{REPO_DIR}/snapshots/{REVISION.upper()}"},
+            "hf_ar",
+            NOT_A_SNAPSHOT,
+        ),
+        (
+            {"llm_backbone_snapshot": f"/x/hub/{REPO_DIR}/snapshots/{REVISION[:39]}"},
+            "hf_ar",
+            NOT_A_SNAPSHOT,
+        ),
+        ({"llm_backbone_snapshot": f"/x/hub/{REPO_DIR}/snapshots/main"}, "hf_ar", NOT_A_SNAPSHOT),
+        ({"llm_backbone_snapshot": Path(BOUND_SNAPSHOT)}, "hf_ar", NOT_A_SNAPSHOT),
+        # The tokenizer would load by id from the default cache.
+        ({"llm_tokenizer_id": MODEL_ID}, "hf_ar", "needs its own llm_tokenizer_id"),
+        ({"llm_tokenizer_id": None}, "hf_ar", "needs its own llm_tokenizer_id"),
+        ({"llm_tokenizer_id": ""}, "hf_ar", "needs its own llm_tokenizer_id"),
+    ],
+)
+def test_a_binding_that_could_load_something_else_is_refused(fields, backend, message):
+    from src.model import _backbone_snapshot_load_kwargs as load_kwargs
+
+    with pytest.raises(ValueError, match=message):
+        load_kwargs(_binding_config(**fields), backend)
+
+
+def test_no_config_or_catalog_binds_the_backbone():
+    paths = [*sorted(CONF.rglob("*.yaml")), REPO / CATALOG]
+    assert [
+        str(path.relative_to(REPO))
+        for path in paths
+        if "backbone_snapshot" in path.read_text(encoding="utf-8")
+    ] == []
+
+
 # ------------------------------------------------- the original PR #21 checkout
 
 # Files that define the OLMo arm and that this branch must not change.
@@ -1761,24 +2396,173 @@ BASELINE_SAME_FILES = (
 )
 
 
+def _git_env() -> dict[str, str]:
+    # No GIT_DIR, GIT_WORK_TREE or GIT_INDEX_FILE from the caller can redirect a check.
+    return {key: value for key, value in os.environ.items() if not key.startswith("GIT_")}
+
+
 def _git(repo: Path, *args: str) -> str:
     result = subprocess.run(
-        ["git", "-C", str(repo), *args], capture_output=True, text=True, check=True
+        ["git", "-C", str(repo), *args],
+        capture_output=True,
+        text=True,
+        check=True,
+        env=_git_env(),
     )
     return result.stdout
 
 
-@pytest.fixture(scope="module")
-def baseline() -> Path:
-    value = os.environ.get(BASELINE_ENV, "").strip()
+def _baseline_problem(path: Path, *, revision: str = BASELINE_REVISION) -> str | None:
+    """Why ``path`` is not a clean, unaugmented checkout at ``revision``; None if it is."""
+    if not path.is_dir():
+        return f"{BASELINE_ENV} does not name a directory"
+    try:
+        top = _git(path, "rev-parse", "--show-toplevel").strip()
+        head = _git(path, "rev-parse", "--verify", "HEAD").strip()
+    except subprocess.CalledProcessError:
+        return f"{BASELINE_ENV} does not name a git checkout"
+    if Path(top).resolve() != path.resolve():
+        return f"{BASELINE_ENV} names a directory inside a checkout, not its top level"
+    if head != revision:
+        return f"{BASELINE_ENV} is at {head}; the PR #21 baseline is {revision}"
+    if _git(path, "status", "--porcelain", "--untracked-files=no"):
+        return f"{BASELINE_ENV} has tracked changes"
+    # Lowercase tags are assume-unchanged files and S skip-worktree ones: git
+    # status does not report changes to either.
+    hidden = [line for line in _git(path, "ls-files", "-v").splitlines() if line[:2] != "H "]
+    if hidden:
+        return (
+            f"{BASELINE_ENV} hides {len(hidden)} tracked files from git status "
+            "(assume-unchanged or skip-worktree)"
+        )
+    # Without --exclude-standard, ignored files are listed too.
+    others = [name for name in _git(path, "ls-files", "--others", "-z").split("\0") if name]
+    if others:
+        return (
+            f"{BASELINE_ENV} holds {len(others)} untracked or ignored files, which the probe "
+            f"could import, such as {others[0]}"
+        )
+    if not (path / LAUNCHER).is_file():
+        return f"{BASELINE_ENV} has no {LAUNCHER}"
+    return None
+
+
+def _baseline_checkout(environ, *, revision: str = BASELINE_REVISION) -> Path:
+    value = environ.get(BASELINE_ENV, "").strip()
     if not value:
         pytest.skip(
             f"BLOCKED: {BASELINE_ENV} is not set; it names a clean checkout of the PR #21 "
-            "OLMo baseline"
+            f"OLMo baseline at {revision}"
         )
     path = Path(value)
-    assert (path / LAUNCHER).is_file(), f"{BASELINE_ENV} does not name a PRISM checkout"
+    problem = _baseline_problem(path, revision=revision)
+    if problem is not None:
+        pytest.fail(problem, pytrace=False)
     return path
+
+
+@pytest.fixture(scope="module")
+def baseline() -> Path:
+    # Checked before anything imports from or runs in the checkout.
+    return _baseline_checkout(os.environ)
+
+
+def _git_write(repo: Path, *args: str) -> None:
+    """Run git in a throwaway repository, with no system or global configuration."""
+    env = {**_git_env(), "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull}
+    identity = ("-c", "user.name=probe", "-c", "user.email=probe@localhost")
+    subprocess.run(
+        ["git", "-C", str(repo), "-c", "init.defaultBranch=main", *identity, *args],
+        capture_output=True,
+        check=True,
+        env=env,
+    )
+
+
+def _throwaway_checkout(root: Path) -> tuple[Path, str]:
+    """A clean checkout of the files the baseline shares with this branch, and its HEAD."""
+    for name in BASELINE_SAME_FILES:
+        target = root / name
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(REPO / name, target)
+    (root / ".gitignore").write_text("*.log\n__pycache__/\n", encoding="utf-8")
+    _git_write(root, "init", "-q")
+    _git_write(root, "add", "-A")
+    _git_write(root, "-c", "commit.gpgsign=false", "commit", "-q", "-m", "probe")
+    return root, _git(root, "rev-parse", "HEAD").strip()
+
+
+def test_the_baseline_check_accepts_a_clean_checkout_at_its_revision(tmp_path):
+    checkout, head = _throwaway_checkout(tmp_path / "checkout")
+    assert _baseline_problem(checkout, revision=head) is None
+    assert _baseline_checkout({BASELINE_ENV: str(checkout)}, revision=head) == checkout
+    with pytest.raises(pytest.skip.Exception, match=f"^BLOCKED: {BASELINE_ENV} is not set"):
+        _baseline_checkout({BASELINE_ENV: " "})
+
+
+def test_a_clean_baseline_at_another_revision_fails_first(tmp_path):
+    checkout, head = _throwaway_checkout(tmp_path / "checkout")
+    assert head != BASELINE_REVISION
+    with pytest.raises(pytest.fail.Exception) as failed:
+        _baseline_checkout({BASELINE_ENV: str(checkout)})
+    assert (
+        str(failed.value)
+        == f"{BASELINE_ENV} is at {head}; the PR #21 baseline is {BASELINE_REVISION}"
+    )
+
+
+def _add(relative: str, text: str = "x = 1\n"):
+    def overlay(repo: Path) -> None:
+        path = repo / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    return overlay
+
+
+def _edit_hidden(flag: str | None):
+    def overlay(repo: Path) -> None:
+        if flag is not None:
+            _git_write(repo, "update-index", flag, "src/data/chatml.py")
+        with (repo / "src/data/chatml.py").open("a", encoding="utf-8") as handle:
+            handle.write("CHANGED = True\n")
+
+    return overlay
+
+
+UNTRACKED = "holds 1 untracked or ignored files, which the probe could import"
+
+
+@pytest.mark.parametrize(
+    ("overlay", "message"),
+    [
+        (_add("src/extra.py"), f"{UNTRACKED}, such as src/extra.py"),
+        (_add("torch.py"), f"{UNTRACKED}, such as torch.py"),
+        (_add("src/data/sitecustomize.py"), UNTRACKED),
+        (_add("src/conf/exp/extra.yaml", "id: extra\n"), UNTRACKED),
+        (_add("tokenizers/prism-olmo-1b-omnimodal/added_tokens.json", "{}\n"), UNTRACKED),
+        # Ignored files count too.
+        (_add("run.log", "log\n"), f"{UNTRACKED}, such as run.log"),
+        (_add("src/data/__pycache__/chatml.cpython-312.pyc", "pyc\n"), UNTRACKED),
+        (_edit_hidden(None), "has tracked changes"),
+        (_edit_hidden("--assume-unchanged"), "hides 1 tracked files from git status"),
+        (_edit_hidden("--skip-worktree"), "hides 1 tracked files from git status"),
+    ],
+)
+def test_a_baseline_with_anything_the_probe_could_import_is_refused(tmp_path, overlay, message):
+    checkout, head = _throwaway_checkout(tmp_path / "checkout")
+    overlay(checkout)
+    problem = _baseline_problem(checkout, revision=head)
+    assert problem is not None and problem.startswith(BASELINE_ENV)
+    assert message in problem
+
+
+def test_the_baseline_must_be_the_top_of_a_checkout(tmp_path):
+    checkout, head = _throwaway_checkout(tmp_path / "checkout")
+    assert "inside a checkout" in _baseline_problem(checkout / "src", revision=head)
+    (tmp_path / "plain").mkdir()
+    assert _baseline_problem(tmp_path / "plain", revision=head) is not None
+    assert "does not name a directory" in _baseline_problem(tmp_path / "absent", revision=head)
 
 
 def test_the_original_pr21_checkout_gives_the_same_run(
@@ -1807,6 +2591,26 @@ def test_the_original_pr21_checkout_gives_the_same_run(
     expected["model_config"].update(backend="<absent>", backend_contract_version="<absent>")
     expected["report"] = None
     assert summary == expected
+
+
+def test_the_original_pr21_checkout_calls_the_loader_the_same_way(
+    baseline, resolution, unbound_loads, tmp_path_factory
+):
+    state = ("status", "--porcelain", "--ignored=matching", "--untracked-files=all")
+    before = (_git(baseline, "rev-parse", "HEAD"), _git(baseline, *state))
+    # PR #21 has no selector preset; its run is the launcher CLI.
+    scratch = tmp_path_factory.mktemp("baseline_loads")
+    loads = _loader_probe(scratch, {"launcher": resolution.launcher_cli}, repo=baseline)
+    assert (_git(baseline, "rev-parse", "HEAD"), _git(baseline, *state)) == before
+
+    original = loads["launcher"]
+    assert original["paths"] == unbound_loads["launcher"]["paths"]
+    assert original["paths"] == unbound_loads["selector"]["paths"]
+    # The baseline predates the backend fields and the binding; all else is equal.
+    expected = _copy(unbound_loads["launcher"]["model_config"])
+    fields = ("backend", "backend_contract_version", "llm_backbone_snapshot")
+    expected.update(dict.fromkeys(fields, "<absent>"))
+    assert original["model_config"] == expected
 
 
 # ---------------------------------------------------------------- reference runner

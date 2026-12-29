@@ -10,6 +10,18 @@ It does not change the generic backend resolver or the generic AR controls; the
 only override it adds besides the labels is an explicit ``model.backend=hf_ar``,
 so a run can never fall back to another backend.
 
+Planning and execution are separate. ``resolve_olmo_pr21_ar`` and
+``resolve_pr21_three_arm`` read metadata only; a snapshot check there without
+shard hashes is labelled planning evidence. ``admit_olmo_pr21_ar`` is the
+executable admission: it needs the checkpoint snapshot, hashes every pinned file
+in it, shards included, and adds one more override,
+``+model.backbone_snapshot=<snapshot>``, which binds every backbone load of the
+run to that snapshot's revision and cache.
+
+Records leave this module through ``private_record`` (exact, site paths
+included) or ``public_record`` (site paths redacted, then checked by
+``check_publishable``).
+
 The three-model harness has its own selector, ``pr21_three_arm``. It plans the
 OLMo, U2 and Nemotron arms without constructing or importing the diffusion
 adapters, and it never gives a diffusion arm a 1B launch label.
@@ -25,9 +37,9 @@ an unknown active count as ``unavailable``.
 Nothing here imports torch or transformers, and nothing downloads. Hydra and the
 launcher are imported lazily. The checkpoint pins are the Hub metadata for the
 pinned revision; they are checked against bytes only when a local snapshot is
-supplied through ``PRISM_OLMO_SNAPSHOT``. The reference runner records what can
-be derived offline and raises ``NotImplementedError`` for every output that
-needs the Phase 0 six-route OLMo probe on real assets.
+supplied (``PRISM_OLMO_SNAPSHOT`` or ``snapshot_dir``). The reference runner
+records what can be derived offline and raises ``NotImplementedError`` for
+every output that needs the Phase 0 six-route OLMo probe on real assets.
 """
 
 from __future__ import annotations
@@ -56,6 +68,20 @@ REPO_ROOT: Final = Path(__file__).resolve().parents[2]
 OLMO_PR21_AR: Final = "olmo_pr21_ar"
 PR21_THREE_ARM: Final = "pr21_three_arm"
 SNAPSHOT_ENV: Final = "PRISM_OLMO_SNAPSHOT"
+# Binds every backbone load of a run to one verified snapshot (see
+# ``admit_olmo_pr21_ar``). Only executable admission adds it; the presets, the
+# catalog, the selector and planning never set it.
+BINDING_KEY: Final = "model.backbone_snapshot"
+
+PLANNING_STATUS: Final = (
+    "PLANNING ONLY: sizes, git blob IDs and safetensors headers match the pins, but the "
+    "weight shards were not hashed; this is incomplete evidence and admits no reference run"
+)
+VERIFIED_STATUS: Final = "verified: every pinned file, weight shards included, matches its digest"
+ADMITTED_STATUS: Final = "admitted: every pinned file hashed; every backbone load bound to it"
+SITE_DEFAULT: Final = "<site-default>"
+PRIVATE_PATH: Final = "<private-path>"
+SNAPSHOT_PLACEHOLDER: Final = f"<{SNAPSHOT_ENV}>"
 
 LAUNCHER_PATH: Final = "applications/omnimodal/launch_part1.py"
 LAUNCHER_MODULE: Final = "applications.omnimodal.launch_part1"
@@ -101,6 +127,18 @@ _SAFETENSORS_ITEMSIZE: Final = MappingProxyType(
     {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1}
 )
 _GROUPED_CHILDREN: Final = ("encoders", "projectors", "decoders")
+# An admitted snapshot path: no Hydra grammar, quoting or interpolation in it.
+_SNAPSHOT_PATH: Final = re.compile(r"/[A-Za-z0-9._/-]+")
+# Snapshot files ``from_pretrained`` may load as weights or apply as an adapter.
+_LOADER_SUFFIXES: Final = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".gguf", ".index.json")
+# ``${oc.env:VAR,default}``: the variable name is public; an absolute default is
+# a site path.
+_ENV_DEFAULT: Final = re.compile(r"\$\{oc\.env:([A-Za-z_][A-Za-z0-9_]*),([^{}]*)\}")
+# An absolute or home-relative path that starts a string or follows a separator,
+# up to the next separator. ``//`` (a URL's authority) does not start one.
+_ABSOLUTE_PATH: Final = re.compile(
+    r"(?:^|(?<=[\s=,:;'\"(\[{]))~?/[^\s,;'\"(){}\[\]/][^\s,;'\"(){}\[\]]*"
+)
 
 PHASE0_PROBE: Final = (
     "the passing Phase 0 six-route OLMo probe (alm_core, alm_edit, scits_qa, "
@@ -111,6 +149,10 @@ PHASE0_PROBE: Final = (
 
 class OlmoPr21PinError(ValueError):
     """The request or the checkout does not match the pinned PR #21 OLMo arm."""
+
+
+class OlmoPr21PublicationError(OlmoPr21PinError):
+    """A record meant for publication still holds a private path."""
 
 
 @dataclass(frozen=True)
@@ -336,10 +378,88 @@ class OlmoPr21Resolution:
     checkpoint_status: str
     checkpoint: CheckpointRecord | None
 
-    def to_record(self) -> dict[str, Any]:
-        """Return the resolution as plain JSON-compatible data."""
+    def private_record(self) -> dict[str, Any]:
+        """Return the exact resolution as plain JSON-compatible data.
+
+        It holds the executable CLI and config as composed, site paths
+        included. Keep it with the run and publish ``public_record`` instead.
+        """
         record = _plain(self)
         assert isinstance(record, dict)
+        return record
+
+    def public_record(self) -> dict[str, Any]:
+        """Return the resolution for publication: site paths redacted, then gated.
+
+        Every override string and every leaf of the embedded config is
+        redacted: an absolute ``${oc.env:VAR,<path>}`` default becomes
+        ``<site-default>`` and any other absolute path ``<private-path>``. The
+        config is published as ``public_config_json`` with its own digest,
+        ``public_config_sha256``; ``private_config_sha256`` is the digest of the
+        exact config, which this record does not hold. Nothing executable is
+        changed.
+
+        Raises:
+            OlmoPr21PublicationError: a private path survived the redaction.
+        """
+        private = self.private_record()
+        record = _redact_plain(
+            {key: value for key, value in private.items() if not key.startswith("composed_")}, {}
+        )
+        record.update(_public_config(self.composed_config_json, self.composed_config_sha256, {}))
+        check_publishable(record, private_roots=_private_roots(private))
+        return record
+
+
+@dataclass(frozen=True)
+class OlmoPr21Admission:
+    """An executable admission of one ``olmo_pr21_ar`` run.
+
+    ``snapshot`` is the checkpoint snapshot every pinned file of which was
+    hashed, and ``executable_cli`` is the resolution's CLI plus
+    ``binding_overrides``, which bind every backbone load to that snapshot.
+    Both hold site paths: publish ``public_record`` only.
+    """
+
+    resolution: OlmoPr21Resolution
+    status: str
+    snapshot: str
+    binding_overrides: tuple[str, ...]
+    executable_cli: tuple[str, ...]
+    executable_config_json: str
+    executable_config_sha256: str
+
+    def private_record(self) -> dict[str, Any]:
+        """Return the exact admission, site paths included. Never publish it."""
+        record = _plain(self)
+        assert isinstance(record, dict)
+        record["resolution"] = self.resolution.private_record()
+        return record
+
+    def public_record(self) -> dict[str, Any]:
+        """Return the admission for publication: site paths redacted, then gated.
+
+        The snapshot path becomes ``<PRISM_OLMO_SNAPSHOT>``; the rest is
+        redacted as ``OlmoPr21Resolution.public_record`` describes.
+
+        Raises:
+            OlmoPr21PublicationError: a private path survived the redaction.
+        """
+        private = self.private_record()
+        named = {self.snapshot: SNAPSHOT_PLACEHOLDER}
+        record = _redact_plain(
+            {
+                key: value
+                for key, value in private.items()
+                if not key.startswith("executable_config_") and key != "resolution"
+            },
+            named,
+        )
+        record.update(
+            _public_config(self.executable_config_json, self.executable_config_sha256, named)
+        )
+        record["resolution"] = self.resolution.public_record()
+        check_publishable(record, private_roots=_private_roots(private))
         return record
 
 
@@ -510,11 +630,17 @@ def verify_checkpoint_snapshot(
     """Verify a local Hugging Face cache snapshot of the pinned checkpoint.
 
     The snapshot must sit in the cache layout
-    ``models--<org>--<name>/snapshots/<revision>`` and ``refs/main`` must name the
-    pinned revision, because training loads the model by id through ``refs/main``.
+    ``models--<org>--<name>/snapshots/<revision>``. ``refs/main`` must name the
+    pinned revision too: an unbound load by id resolves through it, and a bound
+    run (see ``admit_olmo_pr21_ar``) keeps the check as a second guard. The
+    snapshot may hold no weight or adapter file besides the pinned ones, since
+    ``from_pretrained`` would prefer some of them, and ``refs/<revision>`` may not
+    exist, since it would redirect a load by revision.
+
     Sizes and git blob IDs are always checked; the shards' sha256 only when
-    ``hash_weights`` is True (it reads about 5 GB). The embedding widths come
-    from the safetensors headers. Nothing is downloaded.
+    ``hash_weights`` is True (it reads about 5 GB). Without it the record says
+    ``weights_hashed=False``: planning evidence only, which admits no run. The
+    embedding widths come from the safetensors headers. Nothing is downloaded.
 
     Raises:
         OlmoPr21PinError: anything differs from the pin.
@@ -544,6 +670,21 @@ def verify_checkpoint_snapshot(
             f"{repo_dir}/refs/main points at {ref}, not the pinned revision {pin.revision}; "
             "training would load a different checkpoint"
         )
+    if (snapshot.parent.parent / "refs" / pin.revision).exists():
+        raise OlmoPr21PinError(
+            f"{repo_dir}/refs/{pin.revision} exists; it would redirect a load of the pinned "
+            "revision to another snapshot"
+        )
+    unpinned = sorted(
+        path.name
+        for path in snapshot.iterdir()
+        if path.name not in pin.files and _is_loader_file(path.name)
+    )
+    if unpinned:
+        raise OlmoPr21PinError(
+            f"checkpoint snapshot holds unpinned weight or adapter files {unpinned}; "
+            "from_pretrained could load them instead of the pinned shards"
+        )
 
     files: dict[str, dict[str, Any]] = {}
     for name, expected in pin.files.items():
@@ -554,6 +695,10 @@ def verify_checkpoint_snapshot(
         if size != expected.size:
             raise OlmoPr21PinError(
                 f"checkpoint file {name} has {size} bytes; the pin has {expected.size}"
+            )
+        if hash_weights and expected.git_blob_sha1 is None and expected.sha256 is None:
+            raise OlmoPr21PinError(
+                f"the pin gives checkpoint file {name} no digest; a full check needs one"
             )
         entry: dict[str, Any] = {"size": size}
         if expected.git_blob_sha1 is not None:
@@ -611,6 +756,9 @@ def resolve_olmo_pr21_ar(
 ) -> OlmoPr21Resolution:
     """Resolve the ``olmo_pr21_ar`` selector to the pinned PR #21 OLMo arm.
 
+    This is planning: its ``hydra_cli`` loads the backbone by id, unbound to any
+    snapshot, so it admits no reference run. ``admit_olmo_pr21_ar`` does.
+
     Args:
         preset: a PR #21 benchmark mixture preset.
         seed: 42 for reference replication, or a matched repeat seed (43, 44).
@@ -622,7 +770,8 @@ def resolve_olmo_pr21_ar(
         catalog_path: the catalog to read; defaults to the reviewed catalog.
         snapshot_dir: a local checkpoint snapshot; defaults to
             ``PRISM_OLMO_SNAPSHOT``. Without one the checkpoint check is BLOCKED.
-        hash_weights: also hash the weight shards of the snapshot.
+        hash_weights: also hash the weight shards of the snapshot. Without it
+            the status is ``PLANNING_STATUS``, incomplete evidence.
         pin: the arm's pins.
 
     Raises:
@@ -698,9 +847,9 @@ def resolve_olmo_pr21_ar(
         checkpoint = verify_checkpoint_snapshot(
             snapshot, pin=pin.checkpoint, hash_weights=hash_weights
         )
-        status = "verified" if hash_weights else "verified (weight shards not hashed)"
+        status = VERIFIED_STATUS if checkpoint.weights_hashed else PLANNING_STATUS
 
-    composed_json = json.dumps(run_config, sort_keys=True, separators=(",", ":"), default=str)
+    composed_json = _config_json(run_config)
     training_node = run_config["training"]
     training = {key: training_node[key] for key in pin.training}
     for key in ("scheduler_type", "warmup_steps", "min_lr_ratio"):
@@ -736,6 +885,99 @@ def resolve_olmo_pr21_ar(
         composed_config_sha256=hashlib.sha256(composed_json.encode("utf-8")).hexdigest(),
         checkpoint_status=status,
         checkpoint=checkpoint,
+    )
+
+
+def admit_olmo_pr21_ar(
+    *,
+    preset: str = DEFAULT_PRESET,
+    seed: int = REFERENCE_SEED,
+    regime: str = "maximal_frozen",
+    scale: str = "1b",
+    extra_overrides: Sequence[str] = (),
+    catalog_path: str | os.PathLike[str] | None = None,
+    snapshot_dir: str | os.PathLike[str] | None = None,
+    pin: OlmoArmPin = OLMO_PR21_ARM,
+) -> OlmoPr21Admission:
+    """Admit one ``olmo_pr21_ar`` run for execution.
+
+    Resolves the arm as ``resolve_olmo_pr21_ar`` does, but the snapshot is
+    required and every pinned file in it is hashed, weight shards included.
+    The executable CLI is the resolution's ``hydra_cli`` plus
+    ``+model.backbone_snapshot=<snapshot>``. Every backbone load of the run, in
+    one process or on any distributed rank, then reads that revision from that
+    snapshot's cache, never the process's default cache or ``refs/main``. The
+    composed run config must differ from the resolution's in that key alone.
+
+    The admission holds when it is made: the snapshot must stay unchanged
+    until the run has loaded it.
+
+    Args:
+        preset: as for ``resolve_olmo_pr21_ar``.
+        seed: as for ``resolve_olmo_pr21_ar``.
+        regime: as for ``resolve_olmo_pr21_ar``.
+        scale: as for ``resolve_olmo_pr21_ar``.
+        extra_overrides: as for ``resolve_olmo_pr21_ar``.
+        catalog_path: as for ``resolve_olmo_pr21_ar``.
+        snapshot_dir: the checkpoint snapshot the run loads; defaults to
+            ``PRISM_OLMO_SNAPSHOT``.
+        pin: the arm's pins.
+
+    Raises:
+        OlmoPr21PinError: there is no snapshot (BLOCKED), a file differs from
+            its pin, or the binding would change anything but the backbone load.
+    """
+    source = snapshot_dir if snapshot_dir is not None else checkpoint_snapshot_from_env()
+    if source is None:
+        raise OlmoPr21PinError(
+            f"BLOCKED: {SNAPSHOT_ENV} is not set; a reference run needs the checkpoint snapshot "
+            "it loads, hashed in full"
+        )
+    snapshot = os.path.abspath(os.fspath(source))
+    if not _SNAPSHOT_PATH.fullmatch(snapshot):
+        raise OlmoPr21PinError(
+            "the checkpoint snapshot path may hold only letters, digits and '._-/'; it is "
+            "passed as a Hydra override value, which must parse back unchanged"
+        )
+    resolution = resolve_olmo_pr21_ar(
+        preset=preset,
+        seed=seed,
+        regime=regime,
+        scale=scale,
+        extra_overrides=extra_overrides,
+        catalog_path=catalog_path,
+        snapshot_dir=snapshot,
+        hash_weights=True,
+        pin=pin,
+    )
+    if resolution.checkpoint is None or not resolution.checkpoint.weights_hashed:
+        raise OlmoPr21PinError(
+            "the checkpoint snapshot was not hashed in full; nothing is admitted"
+        )
+
+    binding = (f"+{BINDING_KEY}={snapshot}",)
+    executable_cli = (*resolution.hydra_cli, *binding)
+    config, choices = _compose(executable_cli)
+    executable_json = _config_json(config)
+    model = config.get("model")
+    bound = model.pop(BINDING_KEY.split(".", 1)[1], _MISSING) if isinstance(model, dict) else None
+    if (
+        bound != snapshot
+        or choices != dict(resolution.choices)
+        or _config_json(config) != resolution.composed_config_json
+    ):
+        raise OlmoPr21PinError(
+            f"+{BINDING_KEY} must set the snapshot path exactly and change nothing else; the "
+            "bound run would differ from the resolved arm"
+        )
+    return OlmoPr21Admission(
+        resolution=resolution,
+        status=ADMITTED_STATUS,
+        snapshot=snapshot,
+        binding_overrides=binding,
+        executable_cli=executable_cli,
+        executable_config_json=executable_json,
+        executable_config_sha256=hashlib.sha256(executable_json.encode("utf-8")).hexdigest(),
     )
 
 
@@ -793,7 +1035,8 @@ def resolve_pr21_three_arm(
 
     Resolves the OLMo arm once per seed through ``resolve_olmo_pr21_ar`` and
     checks the diffusion arms only against the backend registry. It never
-    constructs or imports a model or adapter.
+    constructs or imports a model or adapter. The plan is metadata only: each
+    OLMo run is admitted separately through ``admit_olmo_pr21_ar``.
 
     Raises:
         OlmoPr21PinError: an arm, seed, task or preset differs from the plan, or a
@@ -919,12 +1162,13 @@ class ReferenceRunInputs:
     """Inputs of one OLMo reference run.
 
     The same inputs, seeded weights and data draws are used at every milestone.
-    ``snapshot`` is the local checkpoint snapshot the probe loads.
+    ``admission`` is the executable admission of ``resolution``: its CLI binds
+    the checkpoint the probe loads. Without it nothing can be executed.
     """
 
     resolution: OlmoPr21Resolution
     routes: tuple[str, ...] = PHASE0_OLMO_ROUTES
-    snapshot: str | None = None
+    admission: OlmoPr21Admission | None = None
     weight_seed: int = REFERENCE_SEED
     draw_seed: int = REFERENCE_SEED
 
@@ -947,7 +1191,23 @@ class OlmoPr21ReferenceRunner:
     def __init__(self, inputs: ReferenceRunInputs) -> None:
         if tuple(inputs.routes) != PHASE0_OLMO_ROUTES:
             raise OlmoPr21PinError(f"the OLMo reference routes are {PHASE0_OLMO_ROUTES}")
+        if inputs.admission is not None and inputs.admission.resolution != inputs.resolution:
+            raise OlmoPr21PinError("the admission belongs to another resolution")
         self.inputs = inputs
+
+    def executable_cli(self) -> tuple[str, ...]:
+        """Return the admitted Hydra CLI, which binds every backbone load.
+
+        Raises:
+            OlmoPr21PinError: BLOCKED, the run was not admitted.
+        """
+        admission = self.inputs.admission
+        if admission is None:
+            raise OlmoPr21PinError(
+                "BLOCKED: the reference run has no executable admission; admit_olmo_pr21_ar "
+                "hashes the checkpoint snapshot and binds the backbone load to it"
+            )
+        return admission.executable_cli
 
     def output_status(self) -> dict[str, str]:
         """Return ``offline`` or the BLOCKED reason for every reference output."""
@@ -972,7 +1232,10 @@ class OlmoPr21ReferenceRunner:
         return run
 
     def resolved_config(self) -> dict[str, Any]:
-        """Return the composed Hydra config (interpolations unresolved)."""
+        """Return the composed Hydra config (interpolations unresolved).
+
+        It is exact and holds site paths; publish ``public_record`` instead.
+        """
         config = json.loads(self.inputs.resolution.composed_config_json)
         assert isinstance(config, dict)
         return config
@@ -1137,7 +1400,12 @@ def _load_launcher() -> Any:
 
 
 def _check_launcher_overrides(merged: Mapping[str, Any], pin: OlmoArmPin) -> None:
-    for key in ("model.backend", "model.backend_options", "model.backend_contract_version"):
+    for key in (
+        "model.backend",
+        "model.backend_options",
+        "model.backend_contract_version",
+        BINDING_KEY,
+    ):
         if key not in merged:
             continue
         value = merged[key]
@@ -1286,6 +1554,8 @@ def _check_composed(
             mismatches.append(f"{path} is {shown}, expected {value!r}")
     if _lookup(config, "model.backend_options") not in (_MISSING, None):
         mismatches.append("model.backend_options is set; the OLMo arm has none")
+    if _lookup(config, BINDING_KEY) is not _MISSING:
+        mismatches.append(f"{BINDING_KEY} is set; only admit_olmo_pr21_ar binds the backbone")
     if mismatches:
         raise OlmoPr21PinError(
             "the composed config does not match the pinned OLMo arm: " + "; ".join(mismatches)
@@ -1314,8 +1584,9 @@ def _check_arm(arm: BenchmarkArm) -> None:
 
 
 def _mixture_tasks(preset: str) -> tuple[tuple[str, ...], dict[str, str], dict[str, float]]:
-    # CI installs no PyYAML stubs; the other src modules that import yaml are under ignore_errors.
-    import yaml  # type: ignore[import-untyped]
+    # CI's mypy has the PyYAML stubs and a local env may not: the ignore is needed
+    # without them and unused (warn_unused_ignores) with them.
+    import yaml  # type: ignore[import-untyped,unused-ignore]
 
     from src.data.hierarchical_mixture import resolve_hierarchical_preset
 
@@ -1539,3 +1810,130 @@ def _plain(value: Any) -> Any:
     if isinstance(value, (list, tuple)):
         return [_plain(item) for item in value]
     return value
+
+
+def _config_json(config: Mapping[str, Any]) -> str:
+    return json.dumps(config, sort_keys=True, separators=(",", ":"), default=str)
+
+
+def _is_loader_file(name: str) -> bool:
+    return name.endswith(_LOADER_SUFFIXES) or name.startswith("adapter_")
+
+
+def check_publishable(record: Any, *, private_roots: Iterable[str] = ()) -> None:
+    """Reject a record meant for publication that still holds a private path.
+
+    Every key and string is checked, and a string that holds JSON is parsed and
+    checked too. An absolute or home-relative path is rejected, and so is any
+    occurrence of a private root: this checkout, the home directory and
+    ``private_roots``. The error names where the path is, never the path.
+
+    Raises:
+        OlmoPr21PublicationError: a private path is present.
+    """
+    roots = {str(REPO_ROOT), str(Path.home()), *private_roots}
+    problems: list[str] = []
+    _check_public(record, "$", tuple(root for root in roots if len(root) > 1), problems)
+    if problems:
+        shown = ", ".join(problems[:10]) + (
+            f" and {len(problems) - 10} more" if len(problems) > 10 else ""
+        )
+        raise OlmoPr21PublicationError(f"the record still holds a private path at {shown}")
+
+
+def _check_public(value: Any, where: str, roots: tuple[str, ...], problems: list[str]) -> None:
+    if isinstance(value, Mapping):
+        for index, (key, item) in enumerate(value.items()):
+            name = str(key)
+            if _is_private(name, roots):
+                problems.append(f"{where}.<key {index}>")
+                name = f"<key {index}>"
+            _check_public(item, f"{where}.{name}", roots, problems)
+    elif isinstance(value, (list, tuple)):
+        for index, item in enumerate(value):
+            _check_public(item, f"{where}[{index}]", roots, problems)
+    elif isinstance(value, str):
+        if _is_private(value, roots):
+            problems.append(where)
+        nested = _nested_json(value)
+        if nested is not _MISSING:
+            _check_public(nested, f"{where}<json>", roots, problems)
+
+
+def _is_private(text: str, roots: tuple[str, ...]) -> bool:
+    return _ABSOLUTE_PATH.search(text) is not None or any(root in text for root in roots)
+
+
+def _nested_json(text: str) -> Any:
+    if not text.lstrip().startswith(("{", "[")):
+        return _MISSING
+    try:
+        return json.loads(text)
+    except ValueError:
+        return _MISSING
+
+
+def _private_roots(record: Any) -> set[str]:
+    """Return every absolute path in ``record``, nested JSON included."""
+    roots: set[str] = set()
+    if isinstance(record, Mapping):
+        for key, item in record.items():
+            roots |= _private_roots(str(key)) | _private_roots(item)
+    elif isinstance(record, (list, tuple)):
+        for item in record:
+            roots |= _private_roots(item)
+    elif isinstance(record, str):
+        roots.update(match.group(0) for match in _ABSOLUTE_PATH.finditer(record))
+        nested = _nested_json(record)
+        if nested is not _MISSING:
+            roots |= _private_roots(nested)
+    return roots
+
+
+def _redact_text(text: str, named: Mapping[str, str]) -> str:
+    """Replace the private paths in one string, leaving the rest as it is.
+
+    ``named`` maps exact private values to their placeholders. An absolute
+    ``${oc.env:VAR,<path>}`` default becomes ``<site-default>``, keeping the
+    variable name, and any other absolute path becomes ``<private-path>``.
+    """
+    for value, placeholder in named.items():
+        text = text.replace(value, placeholder)
+    text = _ENV_DEFAULT.sub(_env_default_placeholder, text)
+    return _ABSOLUTE_PATH.sub(PRIVATE_PATH, text)
+
+
+def _env_default_placeholder(match: re.Match[str]) -> str:
+    if _ABSOLUTE_PATH.fullmatch(match.group(2).strip()) is None:
+        return match.group(0)
+    return f"${{oc.env:{match.group(1)},{SITE_DEFAULT}}}"
+
+
+def _redact_plain(value: Any, named: Mapping[str, str]) -> Any:
+    """Redact every string of plain data, JSON held in a string included.
+
+    Keys and non-string values are kept; the publication gate checks them.
+    """
+    if isinstance(value, Mapping):
+        return {key: _redact_plain(item, named) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_redact_plain(item, named) for item in value]
+    if isinstance(value, str):
+        nested = _nested_json(value)
+        if nested is _MISSING:
+            return _redact_text(value, named)
+        redacted = _redact_plain(nested, named)
+        return value if redacted == nested else _config_json(redacted)
+    return value
+
+
+def _public_config(
+    config_json: str, private_sha256: str, named: Mapping[str, str]
+) -> dict[str, str]:
+    """Return the redacted config with its digest and the exact config's digest."""
+    public = _config_json(_redact_plain(json.loads(config_json), named))
+    return {
+        "public_config_json": public,
+        "public_config_sha256": hashlib.sha256(public.encode("utf-8")).hexdigest(),
+        "private_config_sha256": private_sha256,
+    }
