@@ -30,6 +30,10 @@ from src.backends.execution import (
 )
 
 _U2 = capabilities._U2_NATIVE_CAPABILITIES
+P01 = {"rtol": 1e-5, "atol": 1e-6}  # the frozen CPU FP32 tolerances
+# A small expected value (a gradient of 3e-4) hides a 5e-7 error inside P01's
+# atol, so those checks also bound the relative error alone (stricter than P01).
+RELATIVE = {"rtol": 1e-5, "atol": 0.0}
 
 
 def _identity(**overrides):
@@ -129,9 +133,9 @@ def _term(name="t", rows=2, total=3.0, weight=2.0, coefficient=1.0):
 
 def test_loss_term_reduction_and_zero_rows():
     term, loss = _term(total=3.0, weight=2.0, coefficient=0.3)
-    torch.testing.assert_close(term.value(), torch.tensor(0.45))
+    torch.testing.assert_close(term.value(), torch.tensor(0.45), **P01)
     term.value().backward()
-    torch.testing.assert_close(loss.grad, torch.tensor(0.15))
+    torch.testing.assert_close(loss.grad, torch.tensor(0.15), **P01)
     empty, empty_loss = _term(rows=0, total=0.0, weight=0.0)
     value = empty.value()
     assert value.item() == 0.0 and value.requires_grad
@@ -155,10 +159,109 @@ def test_loss_term_reduction_and_zero_rows():
         )
 
 
+def _mixed_term(name, *, total, weight, loss_dtype, weight_dtype, coefficient=0.3):
+    loss = torch.tensor(total, dtype=loss_dtype, requires_grad=True)
+    term = LossTerm(
+        name,
+        loss_sum=loss,
+        effective_weight=torch.tensor(weight, dtype=weight_dtype),
+        coefficient=coefficient,
+        rows=torch.zeros(3, 2, dtype=torch.long),
+    )
+    return term, loss
+
+
+@pytest.mark.parametrize("weight_dtype", [torch.bfloat16, torch.float16, torch.float32])
+def test_loss_term_normalizes_in_at_least_fp32(weight_dtype):
+    # 1000 is exact in BF16 and FP16, so any error comes from the arithmetic.
+    term, loss = _mixed_term(
+        "t", total=1000.0, weight=1000.0, loss_dtype=torch.float32, weight_dtype=weight_dtype
+    )
+    value = term.value()
+    assert value.dtype == torch.float32
+    # Hand oracle: 0.3 * 1000 / 1000 and d/dloss = 0.3 / 1000.
+    torch.testing.assert_close(value, torch.tensor(0.3), **P01)
+    value.backward()
+    torch.testing.assert_close(loss.grad, torch.tensor(0.3 / 1000.0), **P01)
+    torch.testing.assert_close(loss.grad, torch.tensor(0.3 / 1000.0), **RELATIVE)
+
+
+def test_loss_term_keeps_fp64_and_a_consistent_zero():
+    term, loss = _mixed_term(
+        "t", total=1000.0, weight=1000.0, loss_dtype=torch.float64, weight_dtype=torch.bfloat16
+    )
+    value = term.value()
+    assert value.dtype == torch.float64
+    # An FP32 step anywhere would be off by about 1e-8 relative.
+    exact = {"rtol": 1e-12, "atol": 0.0}
+    torch.testing.assert_close(value, torch.tensor(0.3, dtype=torch.float64), **exact)
+    value.backward()
+    torch.testing.assert_close(loss.grad, torch.tensor(0.3 / 1000.0, dtype=torch.float64), **exact)
+    for loss_dtype, weight_dtype, want in (
+        (torch.float32, torch.bfloat16, torch.float32),
+        (torch.bfloat16, torch.float16, torch.float32),
+        (torch.float64, torch.float16, torch.float64),
+    ):
+        empty_loss = torch.tensor(0.0, dtype=loss_dtype, requires_grad=True)
+        empty = LossTerm(
+            "empty",
+            loss_sum=empty_loss,
+            effective_weight=torch.tensor(0.0, dtype=weight_dtype),
+            coefficient=0.3,
+            rows=torch.zeros(0, 2, dtype=torch.long),
+        )
+        zero = empty.value()
+        assert (zero.dtype, zero.item(), zero.requires_grad) == (want, 0.0, True)
+        zero.backward()
+        assert empty_loss.grad.item() == 0.0
+
+
+def test_combine_terms_over_mixed_dtypes():
+    ce, ce_loss = _mixed_term(
+        "causal_ce",
+        total=1000.0,
+        weight=1000.0,
+        loss_dtype=torch.float32,
+        weight_dtype=torch.bfloat16,
+        coefficient=1.0,
+    )
+    block, block_loss = _mixed_term(
+        "block_diffusion",
+        total=1000.0,
+        weight=1000.0,
+        loss_dtype=torch.float32,
+        weight_dtype=torch.float16,
+    )
+    total = combine_terms([ce, block])
+    assert total.dtype == torch.float32
+    torch.testing.assert_close(total, torch.tensor(1.0 + 0.3), **P01)
+    total.backward()
+    for leaf, want in ((ce_loss, 1.0 / 1000.0), (block_loss, 0.3 / 1000.0)):
+        torch.testing.assert_close(leaf.grad, torch.tensor(want), **P01)
+        torch.testing.assert_close(leaf.grad, torch.tensor(want), **RELATIVE)
+    # An FP64 term widens the whole sum; the FP32 term's gradient stays FP32.
+    wide, wide_loss = _mixed_term(
+        "wide", total=500.0, weight=250.0, loss_dtype=torch.float64, weight_dtype=torch.float32
+    )
+    ce_loss.grad = None
+    mixed = combine_terms([ce, wide])
+    assert mixed.dtype == torch.float64
+    torch.testing.assert_close(mixed, torch.tensor(1.0 + 0.6, dtype=torch.float64), **P01)
+    mixed.backward()
+    torch.testing.assert_close(ce_loss.grad, torch.tensor(1.0 / 1000.0), **RELATIVE)
+    wide_grad = torch.tensor(0.3 / 250.0, dtype=torch.float64)
+    torch.testing.assert_close(wide_loss.grad, wide_grad, **RELATIVE)
+
+
 def test_combine_terms_requires_distinct_names():
-    ce, _ = _term("causal_ce", total=2.0, weight=1.0)
-    block, _ = _term("block_diffusion", total=4.0, weight=2.0, coefficient=0.3)
-    torch.testing.assert_close(combine_terms([ce, block]), torch.tensor(2.6))
+    ce, ce_loss = _term("causal_ce", total=2.0, weight=1.0)
+    block, block_loss = _term("block_diffusion", total=4.0, weight=2.0, coefficient=0.3)
+    total = combine_terms([ce, block])
+    # Hand oracle: 1.0 * 2 / 1 + 0.3 * 4 / 2, with gradients 1 / 1 and 0.3 / 2.
+    torch.testing.assert_close(total, torch.tensor(2.6), **P01)
+    total.backward()
+    torch.testing.assert_close(ce_loss.grad, torch.tensor(1.0), **P01)
+    torch.testing.assert_close(block_loss.grad, torch.tensor(0.15), **P01)
     with pytest.raises(ValueError, match="distinct"):
         combine_terms([ce, ce])
     with pytest.raises(ValueError):
@@ -187,10 +290,12 @@ def test_clean_context_and_states_shapes():
     positions = torch.tensor([[0, 1, 0]])
     context = CleanContext(torch.zeros(1, 3, 8), valid, positions, visibility)
     assert context.embeds.shape == (1, 3, 8)
-    leaky = visibility.clone()
-    leaky[0, 0, 2] = True
-    with pytest.raises(ValueError, match="invalid rows"):
-        CleanContext(torch.zeros(1, 3, 8), valid, positions, leaky)
+    # Row 2 is invalid: it may be neither a visible key, nor a query that sees anything.
+    for query, key in ((0, 2), (2, 0), (2, 2)):
+        leaky = visibility.clone()
+        leaky[0, query, key] = True
+        with pytest.raises(ValueError, match="invalid rows"):
+            CleanContext(torch.zeros(1, 3, 8), valid, positions, leaky)
     with pytest.raises(ValueError, match="positions"):
         CleanContext(torch.zeros(1, 3, 8), valid, torch.tensor([[0, -1, 0]]), visibility)
     ContextStates(torch.zeros(1, 3, 8), valid, torch.tensor([[0, 1, -1]]))
@@ -229,7 +334,7 @@ def u2_available(monkeypatch):
     registry = dict(capabilities._BACKENDS)
     registry["u2_native"] = BackendDescriptor("u2_native", capabilities=_U2)
     monkeypatch.setattr(capabilities, "_BACKENDS", MappingProxyType(registry))
-    calls = {"parse": [], "create": []}
+    calls = {"parse": [], "parsed": [], "create": []}
     options_module = types.ModuleType("src.backends.u2_options")
 
     def parse_options(mapping):
@@ -237,7 +342,9 @@ def u2_available(monkeypatch):
         if unknown:
             raise ValueError(f"unknown u2_native option(s): {sorted(unknown)}")
         calls["parse"].append(dict(mapping))
-        return ("parsed", dict(mapping))
+        parsed = types.SimpleNamespace(source=dict(mapping))  # a fresh object per call
+        calls["parsed"].append(parsed)
+        return parsed
 
     options_module.parse_options = parse_options
     adapter_module = types.ModuleType("src.backends.u2_adapter")
@@ -269,10 +376,16 @@ def test_factory_builds_only_the_selected_adapter(u2_available):
     calls, _ = u2_available
     sys.modules.pop("src.backends.nemotron_adapter", None)
     sys.modules.pop("src.backends.nemotron_options", None)
-    built = factory.create_language_backend("u2_native", {"root": "/assets"}, preset="u2_native")
+    # Values that differ from every default, so a dropped or swapped argument shows.
+    device, dtype = torch.device("meta"), torch.float64
+    built = factory.create_language_backend(
+        "u2_native", {"root": "/assets"}, preset="u2_native", device=device, dtype=dtype
+    )
     assert isinstance(built, LanguageBackend)
     assert calls["parse"] == [{"root": "/assets"}]
-    assert calls["create"][0][1] == "u2_native"
+    (parsed,) = calls["parsed"]
+    assert calls["create"] == [(parsed, "u2_native", device, dtype)]
+    assert calls["create"][0][0] is parsed  # the parser's own object, not a copy
     assert "src.backends.nemotron_adapter" not in sys.modules
     assert "src.backends.nemotron_options" not in sys.modules
     with pytest.raises(ValueError, match="unknown u2_native option"):

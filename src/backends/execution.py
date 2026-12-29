@@ -276,7 +276,10 @@ class LossTerm:
     example the number of selected tokens). ``rows`` maps each supervised row
     to ``(example index, backend row index)``. ``value()`` is
     ``coefficient * loss_sum / effective_weight`` and an exact, still
-    differentiable zero when nothing is supervised.
+    differentiable zero when nothing is supervised. It is computed in the
+    widest of float32 and the two input dtypes, so a BF16 or FP16 weight never
+    rounds the scale and FP64 inputs stay FP64. The weight must already be
+    exact: BF16 cannot hold every count above 256, so count in FP32 or wider.
     """
 
     name: str
@@ -313,9 +316,13 @@ class LossTerm:
 
     def value(self) -> Tensor:
         """Return ``coefficient * loss_sum / effective_weight`` (zero when unsupervised)."""
+        dtype = torch.promote_types(
+            torch.promote_types(self.loss_sum.dtype, self.effective_weight.dtype), torch.float32
+        )
+        loss_sum = self.loss_sum.to(dtype)
         if bool(self.effective_weight == 0):
-            return self.loss_sum * 0.0
-        return self.loss_sum * (self.coefficient / self.effective_weight)
+            return loss_sum * 0.0
+        return loss_sum * (self.coefficient / self.effective_weight.to(dtype))
 
 
 def combine_terms(terms: Sequence[LossTerm]) -> Tensor:
