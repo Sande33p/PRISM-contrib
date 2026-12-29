@@ -396,6 +396,11 @@ class ModelConfig:
     # training policy, sampling, budgets). Parsed strictly by the selected
     # backend's options module; rejected for every other backend.
     backend_options: dict[str, Any] | None = None
+    # Preset id handed to an adapter-built backend's factory: the stem of
+    # src/conf/model/<stem>.yaml, carried there as ``model.preset``. Model
+    # construction requires it for those backends; every other backend
+    # rejects it.
+    backend_preset: str | None = None
 
     def __post_init__(self) -> None:
         # Coerce YAML / CLI / preset strings (and OmegaConf ListConfig elements)
@@ -433,9 +438,18 @@ class ModelConfig:
                 self.backend_options,
                 contract_version=self.backend_contract_version,
             )
+            if self.backend_preset is not None and (
+                not isinstance(self.backend_preset, str) or not self.backend_preset.strip()
+            ):
+                raise ValueError("backend_preset must be a nonempty string")
         elif self.backend_options is not None:
             raise ValueError(
                 f"backend_options are only accepted by adapter-built backends; "
+                f"backend {descriptor.name!r} takes none"
+            )
+        elif self.backend_preset is not None:
+            raise ValueError(
+                f"backend_preset is only accepted by adapter-built backends; "
                 f"backend {descriptor.name!r} takes none"
             )
 

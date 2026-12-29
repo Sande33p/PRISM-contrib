@@ -19,12 +19,12 @@ paths. Everything the module builds is driven by ``ModelConfig``
 import logging
 import os
 import random
-from collections.abc import Mapping
+from collections.abc import Mapping, Sequence
 
 import torch
 import torch.nn as nn
 
-from .backends import resolve_backend
+from .backends import has_execution_factory, resolve_backend
 from .config import ModelConfig
 from .decoders import (
     DECODERS,
@@ -43,6 +43,14 @@ from .modalities import Modality
 from .encoders.orb import CachedOrbV3Encoder, cached_orb_lengths
 
 logger = logging.getLogger(__name__)
+
+# Reserved input keys of the adapter-built backend path (see
+# ``UnifiedTransformer``). AR collators never emit them, so AR batches and
+# AR routing are unchanged.
+_BACKEND_EXAMPLES_KEY = "_examples"
+_BACKEND_PROMPTS_KEY = "_prompts"
+_BACKEND_RNG_KEY = "_rng"
+_BACKEND_LOSS_CAPABILITIES = ("masked_diffusion_loss", "joint_causal_diffusion_loss")
 
 
 def _check_token_bounds(name, ids, upper, ignore_index=None):
@@ -189,6 +197,32 @@ class UnifiedTransformer(nn.Module):
     ``DecoderResult``. ``generate`` delegates to ``backbone.generate`` on
     Path A.
 
+    **Adapter-built backends** (``has_execution_factory``: the diffusion
+    backends) are selected first, in Stage 0, and skip every AR-only step:
+    no HF load, tokenizer, vocabulary resize, external text encoder, local
+    stack or causal loss. ``src.backends.factory.create_language_backend``
+    builds the backend from ``config.backend_options`` and the preset id
+    ``config.backend_preset``; its ``module`` is registered once, as
+    ``self.language_backend``. The keyword-only constructor arguments
+    ``backend_device`` and ``backend_dtype`` go to that factory so the
+    backend can create its weights in place; ``None`` leaves placement and
+    precision to the backend, and the AR paths accept neither. Requests reach
+    the backend through reserved input keys, which AR batches never carry:
+
+    - ``forward({"_examples": examples, "_rng": generator})`` compiles the
+      ``Example`` objects with the backend, sums its named ``LossTerm`` values
+      with ``combine_terms`` and returns ``(None, loss)``; each term's
+      individually normalized value and effective weight land in
+      ``last_loss_components`` under the term name. The caller owns the
+      ``torch.Generator``; the global RNG is never drawn.
+    - ``generate({"_prompts": prompts, "_rng": generator}, max_new_tokens,
+      native=...)`` returns the backend's ``Completion`` objects.
+    - The structured route (``requested_outputs``) conditions decoders on
+      ``backend.encode_context`` instead of a causal-LM forward.
+
+    Each request needs the matching backend capability, and no failure
+    falls back to an AR path.
+
     Attributes:
         config: The ``ModelConfig`` the model was built from.
         backbone: The HF causal LM, or ``None`` on the custom path.
@@ -205,9 +239,23 @@ class UnifiedTransformer(nn.Module):
         global_step: Step counter the trainer writes onto the model.
             ``forward`` only reads it, to gate the ``% 100`` debug logs and
             to name the step in the NaN-loss report.
+        language_backend: The registered ``module`` of an adapter-built
+            backend. Absent on the AR paths.
     """
 
-    def __init__(self, config: ModelConfig):
+    # Runtime LanguageBackend of an adapter-built backend, or None on the AR
+    # paths. It is stored outside nn.Module registration because its
+    # parameters are registered once, through ``language_backend``. The class
+    # default keeps models assembled without __init__ on the AR paths.
+    _execution_backend = None
+
+    def __init__(
+        self,
+        config: ModelConfig,
+        *,
+        backend_device: torch.device | str | None = None,
+        backend_dtype: torch.dtype | None = None,
+    ):
         super().__init__()
         # Configs are mutable: revalidate the selected path before any model or
         # encoder is loaded, even when __post_init__ already validated it.
@@ -226,6 +274,25 @@ class UnifiedTransformer(nn.Module):
         self.backbone = None
         self.backbone_dim = config.d_model
         self.global_step = 0  # For logging purposes
+
+        if has_execution_factory(backend_descriptor.name):
+            # Selected before any AR-only step, which the stages below skip.
+            self._build_execution_backend(
+                backend_descriptor.name, device=backend_device, dtype=backend_dtype
+            )
+        elif (
+            getattr(config, "backend_options", None) is not None
+            or getattr(config, "backend_preset", None) is not None
+        ):
+            raise ValueError(
+                f"backend_options and backend_preset are only accepted by adapter-built "
+                f"backends; backend {backend_descriptor.name!r} takes neither"
+            )
+        elif backend_device is not None or backend_dtype is not None:
+            raise ValueError(
+                f"backend_device and backend_dtype are only accepted by adapter-built "
+                f"backends; backend {backend_descriptor.name!r} takes neither"
+            )
 
         if backend_descriptor.name == "hf_ar":
             logger.info(f"Initializing HF Backbone: {config.llm_backbone_id}...")
@@ -543,7 +610,12 @@ class UnifiedTransformer(nn.Module):
         # Text
         # Only load external text encoder (SmolLM/etc) if we DO NOT have a backbone.
         # If backbone exists, we use its native embedding layer (see _process_multimodal_embeddings).
-        if Modality.TEXT in config.modalities and self.backbone is None:
+        # An adapter-built backend embeds text with its own table (embed_tokens).
+        if (
+            Modality.TEXT in config.modalities
+            and self.backbone is None
+            and self._execution_backend is None
+        ):
             logger.info("Initializing External Text Encoder...")
             self.encoders["text"] = TextEncoder(d_text=config.d_text)
             self.projectors["text"] = make_projector("text", config.d_text)
@@ -795,7 +867,8 @@ class UnifiedTransformer(nn.Module):
         }
 
         # --- Stage 3: Unified Transformer (Legacy / Custom) ---
-        if self.backbone is None:
+        # Adapter-built backends own their transformer; no local stack.
+        if self.backbone is None and self._execution_backend is None:
             self.blocks = nn.ModuleList(
                 [TransformerBlock(config) for _ in range(config.num_layers)]
             )
@@ -809,6 +882,283 @@ class UnifiedTransformer(nn.Module):
             # --- Stage 4: Output Head ---
             self.head = CausalLMHead(config.d_model, config.vocab_size)
 
+    @property
+    def execution_backend(self):
+        """The adapter-built ``LanguageBackend``, or ``None`` on the AR paths."""
+        return self._execution_backend
+
+    def _build_execution_backend(self, name: str, *, device, dtype) -> None:
+        """Build an adapter-built backend and register its ``module`` once.
+
+        Settings that only the AR paths honour are rejected rather than
+        ignored. Adapter failures propagate unchanged, with no AR fallback.
+        ``device`` (normalized to a ``torch.device``) and ``dtype`` go to the
+        factory; ``None`` leaves placement and precision to the backend. The
+        registered module moves with the model like any other submodule.
+        """
+        config = self.config
+        if config.is_vla:
+            raise ValueError(f"Backend {name!r} has no VLA route; VLA mode requires the HF backbone")
+        preset = getattr(config, "backend_preset", None)
+        if not isinstance(preset, str) or not preset.strip():
+            raise ValueError(
+                f"Backend {name!r} requires a preset id: set model.preset to the stem of its "
+                f"src/conf/model/<stem>.yaml preset (ModelConfig.backend_preset)"
+            )
+        ar_only = {
+            "hf_model_id": bool(getattr(config, "hf_model_id", None)),
+            "llm_tokenizer_id": bool(config.llm_tokenizer_id),
+            "trainable_token_ids": bool(config.trainable_token_ids),
+            "text_dropout": bool(getattr(config, "text_dropout", 0.0)),
+        }
+        rejected = sorted(field for field, is_set in ar_only.items() if is_set)
+        if rejected:
+            raise ValueError(
+                f"Backend {name!r} owns its tokenizer, embeddings and weights; AR-only "
+                f"settings are not accepted: {', '.join(rejected)}"
+            )
+        if device is not None:
+            try:
+                device = torch.device(device)
+            except (RuntimeError, TypeError) as error:
+                raise ValueError(f"backend_device {device!r} is not a torch device") from error
+        if dtype is not None and not isinstance(dtype, torch.dtype):
+            raise TypeError(f"backend_dtype must be a torch.dtype; got {type(dtype).__name__}")
+
+        from .backends.factory import create_language_backend
+
+        backend = create_language_backend(
+            name,
+            config.backend_options,
+            preset=preset,
+            contract_version=config.backend_contract_version,
+            device=device,
+            dtype=dtype,
+        )
+        module = backend.module
+        if not isinstance(module, nn.Module):
+            raise TypeError(f"adapter for {name!r} must expose an nn.Module as backend.module")
+        if isinstance(backend, nn.Module) and backend is not module:
+            owned = {id(tensor) for tensor in [*module.parameters(), *module.buffers()]}
+            if any(id(t) not in owned for t in [*backend.parameters(), *backend.buffers()]):
+                raise TypeError(
+                    f"adapter for {name!r} holds parameters or buffers outside backend.module"
+                )
+        self.language_backend = module
+        object.__setattr__(self, "_execution_backend", backend)
+        self.backbone_dim = backend.input_width
+        if config.freeze_backbone:
+            for parameter in module.parameters():
+                parameter.requires_grad = False
+
+    @staticmethod
+    def _backend_request(inputs, key, item_type, id_field, backend_name):
+        """Validate a reserved-key request for an adapter-built backend."""
+        if not isinstance(inputs, Mapping):
+            raise TypeError(
+                f"Backend {backend_name!r} expects a mapping with {key!r} and {_BACKEND_RNG_KEY!r}"
+            )
+        unexpected = sorted(str(name) for name in inputs if name not in (key, _BACKEND_RNG_KEY))
+        if unexpected:
+            raise ValueError(
+                f"Backend {backend_name!r} reads only {key!r} and {_BACKEND_RNG_KEY!r} here; "
+                f"unexpected inputs: {unexpected}"
+            )
+        items = inputs.get(key)
+        if (
+            isinstance(items, str | bytes)
+            or not isinstance(items, Sequence)
+            or not items
+            or not all(isinstance(item, item_type) for item in items)
+        ):
+            raise TypeError(f"inputs[{key!r}] must be a nonempty sequence of {item_type.__name__}")
+        items = tuple(items)
+        ids = [getattr(item, id_field) for item in items]
+        if len(set(ids)) != len(ids):
+            raise ValueError(f"inputs[{key!r}] must have distinct ids; got {ids}")
+        rng = inputs.get(_BACKEND_RNG_KEY)
+        if not isinstance(rng, torch.Generator):
+            raise TypeError(
+                f"inputs[{_BACKEND_RNG_KEY!r}] must be a torch.Generator; adapter-built "
+                f"backends never draw from the global RNG"
+            )
+        return items, rng
+
+    def _forward_execution_backend(self, inputs, labels):
+        """Training forward of an adapter-built backend; returns ``(None, loss)``."""
+        from .backends.execution import BackendBatch, Example, LossTerm, combine_terms
+
+        backend = self._execution_backend
+        name = backend.identity.backend
+        if labels is not None:
+            raise ValueError(
+                f"Backend {name!r} builds its own targets from inputs[{_BACKEND_EXAMPLES_KEY!r}]; "
+                f"labels belong to the AR paths"
+            )
+        examples, rng = self._backend_request(
+            inputs, _BACKEND_EXAMPLES_KEY, Example, "example_id", name
+        )
+        if not any(backend.capabilities.supports(c) for c in _BACKEND_LOSS_CAPABILITIES):
+            raise ValueError(
+                f"Backend {name!r} supports no training loss capability "
+                f"({', '.join(_BACKEND_LOSS_CAPABILITIES)})"
+            )
+        mode = "train" if self.training else "eval"
+        batch = backend.compile(examples, mode=mode, rng=rng)
+        if not isinstance(batch, BackendBatch):
+            raise TypeError(f"Backend {name!r} compile() must return a BackendBatch")
+        example_ids = tuple(example.example_id for example in examples)
+        if batch.backend != name or batch.mode != mode or batch.example_ids != example_ids:
+            raise ValueError(
+                f"Backend {name!r} compiled a {batch.mode!r} batch for {batch.backend!r} with "
+                f"example ids {batch.example_ids}; expected a {mode!r} batch for {name!r} "
+                f"with example ids {example_ids}"
+            )
+        terms = tuple(backend.training_terms(batch, rng=rng))
+        if not all(isinstance(term, LossTerm) for term in terms):
+            raise TypeError(f"Backend {name!r} training_terms() must return LossTerm objects")
+        loss = combine_terms(terms)
+        # Per term: (individually normalized value without its coefficient,
+        # effective weight), so the trainer logs each component separately.
+        # The value is computed in at least FP32, like the objective.
+        for term in terms:
+            weight = term.effective_weight.detach()
+            dtype = torch.promote_types(
+                torch.promote_types(term.loss_sum.dtype, weight.dtype), torch.float32
+            )
+            value = term.loss_sum.detach().to(dtype)
+            value = value * 0.0 if bool(weight == 0) else value / weight.to(dtype)
+            self.last_loss_components[term.name] = (value, weight)
+        return None, loss
+
+    def _generate_execution_backend(self, inputs, max_new_tokens, kwargs):
+        """Native generation of an adapter-built backend; returns its completions."""
+        from .backends.execution import Completion, GenerationOptions, Prompt
+
+        backend = self._execution_backend
+        name = backend.identity.backend
+        backend.capabilities.require("block_diffusion_generate", backend=name)
+        native = kwargs.pop("native", None)
+        if kwargs:
+            raise TypeError(
+                f"Backend {name!r} takes no AR generation arguments {sorted(kwargs)}; "
+                f"pass backend-owned sampler settings through native="
+            )
+        prompts, rng = self._backend_request(
+            inputs, _BACKEND_PROMPTS_KEY, Prompt, "request_id", name
+        )
+        options = GenerationOptions(
+            max_new_tokens=max_new_tokens, native={} if native is None else native
+        )
+        with torch.no_grad():
+            completions = tuple(backend.generate(prompts, options, rng=rng))
+        if not all(isinstance(completion, Completion) for completion in completions):
+            raise TypeError(f"Backend {name!r} generate() must return Completion objects")
+        request_ids = tuple(prompt.request_id for prompt in prompts)
+        returned_ids = tuple(completion.request_id for completion in completions)
+        if returned_ids != request_ids:
+            raise ValueError(
+                f"Backend {name!r} returned completions for {returned_ids}; "
+                f"expected one per prompt in order: {request_ids}"
+            )
+        return completions
+
+    def _execution_backend_condition(self, inputs):
+        """Structured-route conditioning from an adapter-built backend.
+
+        Only allowed context reaches the backend: the merged embeddings, their
+        validity, contiguous positions and causal visibility among each
+        example's valid rows (the AR route's information flow). No vocabulary
+        projection, token sampling, corruption or text loss runs, and
+        gradients flow through frozen backend layers into the projectors.
+        """
+        from .backends.execution import CleanContext, ContextStates
+
+        backend = self._execution_backend
+        name = backend.identity.backend
+        backend.capabilities.require("clean_context_states", backend=name)
+        reserved = [
+            key
+            for key in (_BACKEND_EXAMPLES_KEY, _BACKEND_PROMPTS_KEY, _BACKEND_RNG_KEY)
+            if key in inputs
+        ]
+        if reserved:
+            raise ValueError(
+                f"Structured decoding takes no backend training or generation inputs; got {reserved}"
+            )
+        if "text" not in inputs:
+            raise ValueError("Structured output decoding requires text instructions")
+        if inputs.get("text_attention_mask") is None:
+            raise ValueError(
+                f"Backend {name!r} needs an explicit text_attention_mask for structured "
+                f"decoding; its pad and EOS IDs are backend-owned"
+            )
+        text_embeds = backend.embed_tokens(inputs["text"])
+        embeddings = self._process_multimodal_embeddings(
+            {key: value for key, value in inputs.items() if key != "text"}
+        )
+        embeddings.append(("text", text_embeds))
+        x, mask, spans, text_positions = compile_inputs(self, inputs, embeddings)
+        device = text_embeds.device
+        x = x.to(device=device, dtype=text_embeds.dtype)
+        valid = mask.to(device=device, dtype=torch.bool)
+        length = valid.shape[1]
+        causal = torch.ones(length, length, dtype=torch.bool, device=device).tril()
+        context = CleanContext(
+            embeds=x,
+            valid=valid,
+            positions=valid.long().cumsum(-1).sub(1).clamp_min(0),
+            visibility=valid[:, :, None] & valid[:, None, :] & causal,
+        )
+        states = backend.encode_context(context)
+        if not isinstance(states, ContextStates):
+            raise TypeError(f"Backend {name!r} encode_context() must return ContextStates")
+        hidden = states.hidden
+        if hidden.shape[0] != valid.shape[0] or hidden.shape[-1] != self.backbone_dim:
+            raise ValueError(
+                f"Backend {name!r} returned context states of shape {tuple(hidden.shape)}; "
+                f"expected [{valid.shape[0]}, L, {self.backbone_dim}]"
+            )
+        # Scatter the backend rows back onto merged-context coordinates; each
+        # valid merged row must be covered exactly once and padding never.
+        device = hidden.device
+        valid = valid.to(device)
+        rows = states.valid.to(device)
+        index = states.index_map.to(device)[rows]
+        if bool((index >= length).any()):
+            raise ValueError(f"Backend {name!r} returned an index_map outside the merged context")
+        example = torch.arange(valid.shape[0], device=device)[:, None].expand_as(rows)[rows]
+        hits = torch.zeros(valid.shape, dtype=torch.long, device=device)
+        hits.index_put_((example, index), torch.ones_like(index), accumulate=True)
+        if not torch.equal(hits, valid.long()):
+            raise ValueError(
+                f"Backend {name!r} must return exactly one state per valid merged row "
+                f"and none for padding"
+            )
+        aligned = hidden.new_zeros(valid.shape + hidden.shape[-1:])
+        aligned = aligned.index_put((example, index), hidden[rows])
+        text_positions = text_positions.to(device)
+        merged_token_ids = torch.full(valid.shape, -1, dtype=torch.long, device=device)
+        valid_text = text_positions >= 0
+        batch_indices = torch.arange(valid.shape[0], device=device)[:, None]
+        batch_indices = batch_indices.expand_as(text_positions)
+        text_ids = inputs["text"].to(device)
+        merged_token_ids[batch_indices[valid_text], text_positions[valid_text]] = text_ids[
+            valid_text
+        ]
+        condition = DecoderCondition(
+            hidden_states=aligned,
+            attention_mask=valid,
+            modality_spans=spans,
+            provenance={
+                "backend": name,
+                "preset": backend.identity.preset,
+                "model_id": backend.identity.model_id,
+                "fusion": "interleave" if self.config.is_interleaved_qa else "prefix",
+            },
+            token_ids=merged_token_ids,
+        )
+        return condition, None, text_positions, x
 
     def get_input_embeddings(self, inputs):
         """Helper to get embeddings from varied inputs."""
@@ -1597,6 +1947,8 @@ class UnifiedTransformer(nn.Module):
 
 
     def _output_condition(self, inputs):
+        if self._execution_backend is not None:
+            return self._execution_backend_condition(inputs)
         if self.is_vla or self.backbone is None:
             raise NotImplementedError("Structured decoding currently requires the eager HF causal-LM backbone")
         embeddings = self._process_multimodal_embeddings(inputs)
@@ -1635,6 +1987,11 @@ class UnifiedTransformer(nn.Module):
         missing = set(names) - set(self.decoders)
         if missing:
             raise ValueError(f"Output decoders are not configured: {sorted(missing)}")
+        if self._execution_backend is not None and "text" in names:
+            raise ValueError(
+                f"Backend {self._execution_backend.identity.backend!r} decodes text through "
+                f"forward() and generate(), not the structured output route"
+            )
         targets = targets or {}
         if set(targets) - set(names):
             raise ValueError("Every target must belong to a requested output")
@@ -1728,6 +2085,8 @@ class UnifiedTransformer(nn.Module):
         self.last_loss_components = {}
         if self.is_vla:
             return self._forward_vla(inputs, labels=labels)
+        if self._execution_backend is not None:
+            return self._forward_execution_backend(inputs, labels)
 
         # 1. Get Multimodal Embeddings
         # Does a for loop over modalities
@@ -2160,7 +2519,13 @@ class UnifiedTransformer(nn.Module):
             - The argument `inputs` contains only the prefix prompt which the model should complete.
                 For example, in a VQA setting, `inputs` would contain the question and the associated image features,
                 but not the answer (which is what we want to generate).
+
+        An adapter-built backend instead takes ``{"_prompts": prompts, "_rng":
+        generator}`` and returns its ``Completion`` objects (see the class
+        docstring).
         """
+        if self._execution_backend is not None:
+            return self._generate_execution_backend(inputs, max_new_tokens, kwargs)
         is_interleaved_qa = bool(self.config.is_interleaved_qa)
        
         if "table" in inputs:

@@ -227,6 +227,41 @@ def test_explicit_hf_load_failure_does_not_fall_back(loaders):
     loaders.encoder.assert_not_called()
 
 
+AR_SELECTIONS = [
+    pytest.param({}, id="implicit-local"),
+    pytest.param({"backend": "local_ar"}, id="local_ar"),
+    pytest.param({"llm_backbone_id": "fixture/backbone"}, id="implicit-hf"),
+    pytest.param({"backend": "hf_ar", "llm_backbone_id": "fixture/backbone"}, id="hf_ar"),
+]
+
+
+@pytest.mark.parametrize("selection", AR_SELECTIONS)
+def test_ar_selections_reject_adapter_backend_settings(monkeypatch, loaders, selection):
+    import src.model as model_module
+
+    blocks = Mock(side_effect=AssertionError("must reject before constructing local blocks"))
+    monkeypatch.setattr(model_module, "TransformerBlock", blocks)
+    with pytest.raises(ValueError, match="backend_options are only accepted by adapter-built"):
+        _small_config(backend_options={}, **selection)
+    with pytest.raises(ValueError, match="backend_preset is only accepted by adapter-built"):
+        _small_config(backend_preset="fixture-preset", **selection)
+
+    # Mutated configs and placement arguments also fail before any AR setup.
+    for name, value in (("backend_options", {}), ("backend_preset", "fixture-preset")):
+        config = _small_config(**selection)
+        setattr(config, name, value)
+        with pytest.raises(ValueError, match="backend_options and backend_preset are only"):
+            UnifiedTransformer(config)
+    for placement in ({"backend_device": "cpu"}, {"backend_dtype": torch.float32}):
+        with pytest.raises(ValueError, match="backend_device and backend_dtype are only"):
+            UnifiedTransformer(_small_config(**selection), **placement)
+
+    blocks.assert_not_called()
+    loaders.backbone.assert_not_called()
+    loaders.tokenizer.assert_not_called()
+    loaders.encoder.assert_not_called()
+
+
 @pytest.mark.parametrize(
     "preset",
     [
@@ -294,6 +329,24 @@ def test_training_model_config_maps_selector_and_legacy_fallback(fields, backend
     assert config.backend_contract_version == 1
     assert config.llm_backbone_id == backbone
     assert config.llm_tokenizer_id == backbone
+    assert config.backend_options is None
+    assert config.backend_preset is None
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        {},
+        {"backend": "local_ar"},
+        {"backbone_id": "fixture/model"},
+        {"backend": "hf_ar", "backbone_id": "fixture/model"},
+    ],
+)
+def test_training_mapping_rejects_a_preset_id_for_ar_backends(fields):
+    from src.train import build_model_config
+
+    with pytest.raises(ValueError, match="backend_preset is only accepted by adapter-built"):
+        build_model_config(_training_tree(preset="fixture-preset", **fields))
 
 
 def test_hydra_backend_override_reaches_training_model_config():
