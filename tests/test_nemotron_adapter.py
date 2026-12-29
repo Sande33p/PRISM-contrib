@@ -27,6 +27,7 @@ from src.backends.execution import BackendCapabilities, BackendIdentity, Languag
 from src.backends.nemotron_adapter import (
     NemotronDiffusionBackend,
     _create_backend_from_model,
+    codec_from_files,
     create_backend,
     load_local_codec,
     load_local_model,
@@ -48,7 +49,14 @@ from tests.nemotron_text_fixture import (
     tiny_backend,
     write_tokenizer_files,
 )
-from tests.nemotron_tiny import code_dir_or_skip, released_code_or_skip, tiny_config, tiny_model
+from tests.nemotron_tiny import (
+    blocked,
+    code_dir_or_skip,
+    expect_blocked,
+    released_code_or_skip,
+    tiny_config,
+    tiny_model,
+)
 
 pytestmark = pytest.mark.unit
 
@@ -124,7 +132,7 @@ def _git_hash_object(data: bytes, cwd: Path) -> str:
     """Git's own blob ID of ``data`` (an oracle independent of the adapter)."""
     git = shutil.which("git")
     if git is None:
-        pytest.skip("BLOCKED: git is not installed")
+        blocked("git is not installed")
     result = subprocess.run(
         [git, "hash-object", "--stdin"], input=data, capture_output=True, check=True, cwd=cwd
     )
@@ -262,11 +270,18 @@ def test_the_weights_folder_must_hold_the_pinned_tokenizer_files(tmp_path):
         create_backend(options, preset=PRESET)
 
 
-def test_the_released_settings_files_match_their_pins(tmp_path):
+def _released_settings_folder() -> Path:
+    """The pinned code folder holding the revision's two settings files."""
     folder = Path(code_dir_or_skip(require_runtime=False))
-    for name, blob in RELEASED_SETTINGS_BLOBS.items():
+    for name in RELEASED_SETTINGS_BLOBS:
         if not (folder / name).is_file():
-            pytest.skip(f"BLOCKED: the pinned revision's {name} is not in PRISM_NEMOTRON_CODE_DIR")
+            blocked(f"the pinned revision's {name} is not in PRISM_NEMOTRON_CODE_DIR")
+    return folder
+
+
+def test_the_released_settings_files_match_their_pins(tmp_path):
+    folder = _released_settings_folder()
+    for name, blob in RELEASED_SETTINGS_BLOBS.items():
         data = (folder / name).read_bytes()
         assert _git_hash_object(data, tmp_path) == blob
         assert nemotron_adapter.RELEASED_TOKENIZER_SHA256[name] == _hex(data)
@@ -308,9 +323,129 @@ def test_every_tokenizer_file_is_pinned(monkeypatch, tmp_path):
             verify_released_tokenizer_files(changed)
 
 
+def test_the_checked_bytes_build_the_codec_without_the_folder(monkeypatch, tmp_path):
+    weights = write_tokenizer_files(tmp_path / "weights")
+    _pin_fixture_tokenizer(monkeypatch, weights)
+    digest = _combined_digest(weights)
+    files = verify_released_tokenizer_files(weights)
+    assert set(files) == set(TOKENIZER_FILES)
+    assert all(files[name] == (weights / name).read_bytes() for name in TOKENIZER_FILES)
+    with pytest.raises(TypeError):
+        files["tokenizer.json"] = b""  # read-only
+    loaded = load_local_codec(weights)
+    shutil.rmtree(weights)
+    codec = codec_from_files(files, expected_digest=digest)
+    assert codec.digest == loaded.digest == digest
+    prompt = [{"role": "user", "content": "hi"}]
+    assert codec.render(prompt, add_generation_prompt=True) == loaded.render(
+        prompt, add_generation_prompt=True
+    )
+    assert codec.encode("hi<|im_end|>") == loaded.encode("hi<|im_end|>")
+    with pytest.raises(ValueError, match=r"^not nemotron_diffusion tokenizer files: config\.json$"):
+        codec_from_files({**files, "config.json": b"{}"})
+    with pytest.raises(
+        TypeError,
+        match=r"^nemotron_diffusion tokenizer file tokenizer\.json must be given as bytes$",
+    ):
+        codec_from_files({**files, "tokenizer.json": bytearray(files["tokenizer.json"])})
+    without = {name: data for name, data in files.items() if name != "tokenizer_config.json"}
+    with pytest.raises(
+        FileNotFoundError, match=r"^nemotron_diffusion tokenizer file tokenizer_config\.json is "
+    ):
+        codec_from_files(without)
+
+
+def test_a_file_replaced_after_the_check_is_never_used(monkeypatch, tmp_path):
+    # create_backend reads each tokenizer file once; the pin check, the
+    # optional digest pin and the codec all use those bytes. A file swapped
+    # on disk right after the check changes nothing the backend uses.
+    weights = write_tokenizer_files(tmp_path / "weights")
+    _pin_fixture_tokenizer(monkeypatch, weights)
+    checked = _combined_digest(weights)
+    template = weights / "chat_template.jinja"
+    swapped = CHATML_TEMPLATE.replace("assistant", "helper")
+    check = nemotron_adapter.verify_released_tokenizer_files
+    state = {"swap": False, "checks": 0}
+    reads: dict[str, int] = {}
+    read_bytes = Path.read_bytes
+
+    def counted(path):
+        if path.parent == weights:
+            reads[path.name] = reads.get(path.name, 0) + 1
+        return read_bytes(path)
+
+    def check_then_swap(folder):
+        files = check(folder)
+        state["checks"] += 1
+        if state["swap"]:
+            template.write_text(swapped, encoding="utf-8")
+        return files
+
+    def build(*, swap, pin=None):
+        template.write_text(CHATML_TEMPLATE, encoding="utf-8")
+        state["swap"] = swap
+        reads.clear()
+        raw = {"weights_dir": str(weights)}
+        if pin is not None:
+            raw["tokenizer_digest"] = pin
+        return create_backend(parse_options(raw), preset=PRESET)["codec"]
+
+    monkeypatch.setattr(nemotron_adapter, "_build", lambda *a, **k: (None, {}, torch.float32))
+    monkeypatch.setattr(nemotron_adapter, "load_local_model", lambda *a, **k: None)
+    monkeypatch.setattr(nemotron_adapter, "NemotronDiffusionBackend", lambda **parts: parts)
+    monkeypatch.setattr(nemotron_adapter, "verify_released_tokenizer_files", check_then_swap)
+    monkeypatch.setattr(Path, "read_bytes", counted)
+    prompt = [{"role": "user", "content": "hi"}]
+    native = "<s><|im_start|>user\nhi<|im_end|>\n<|im_start|>assistant\n"
+    # Unchanged files load, each read once.
+    assert build(swap=False, pin=checked).render(prompt, add_generation_prompt=True) == native
+    assert reads == dict.fromkeys(TOKENIZER_FILES, 1)
+    # The swap lands after the check; the codec still has the checked bytes.
+    codec = build(swap=True)
+    assert template.read_text(encoding="utf-8") == swapped
+    assert reads == dict.fromkeys(TOKENIZER_FILES, 1)
+    assert codec.digest == checked
+    assert codec.render(prompt, add_generation_prompt=True) == native
+    # A fresh read sees the swap: the pins reject it and its digest differs.
+    with pytest.raises(
+        ValueError, match=f"differ from revision {REVISION}: chat_template\\.jinja$"
+    ):
+        check(weights)
+    replaced = _combined_digest(weights)
+    assert replaced != checked
+    # The digest pin is checked against the same bytes as the pins.
+    assert build(swap=True, pin=checked).digest == checked
+    with pytest.raises(
+        ValueError,
+        match=f"^nemotron_diffusion tokenizer files hash to {checked}, not the expected {replaced}$",
+    ):
+        build(swap=True, pin=replaced)
+    assert state["checks"] == 4
+
+
 def test_the_git_blob_id_matches_git(tmp_path):
     for data in (b"", b"{{ bos_token }}", CHATML_TEMPLATE.encode("utf-8"), bytes(range(256))):
         assert nemotron_adapter._git_blob_id(data) == _git_hash_object(data, tmp_path)
+
+
+def test_missing_released_settings_files_block_the_pin_comparison(monkeypatch, tmp_path):
+    code = tmp_path / "code"
+    code.mkdir()
+    monkeypatch.setenv("PRISM_NEMOTRON_CODE_DIR", str(code))
+    for name in RELEASED_SETTINGS_BLOBS:
+        expect_blocked(
+            monkeypatch,
+            lambda: test_the_released_settings_files_match_their_pins(tmp_path / "run"),
+            f"the pinned revision's {name} is not in PRISM_NEMOTRON_CODE_DIR",
+        )
+        (code / name).write_text("{}", encoding="utf-8")
+
+
+def test_a_missing_git_blocks_the_blob_id_oracle(monkeypatch, tmp_path):
+    monkeypatch.setattr(shutil, "which", lambda name, *args, **kwargs: None)
+    expect_blocked(
+        monkeypatch, lambda: test_the_git_blob_id_matches_git(tmp_path), "git is not installed"
+    )
 
 
 def test_create_backend_reads_only_local_pinned_files(monkeypatch, tmp_path):

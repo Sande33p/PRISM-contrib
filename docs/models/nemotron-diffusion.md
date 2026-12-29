@@ -55,12 +55,38 @@ environment for it.
 
 On Aurora, build a default venv on its own `VENV_PATH` with
 `tools/build_aurora_env.sh` (it takes torch from the frameworks module), then
-install the overlay into it and run `uv pip check`. On frameworks/2025.3.1
-that check reports one expected conflict: huggingface-hub 1.32.0 asks for
-click>=8.4.2 for its `hf` command line, but keep the module's click 8.3.1,
-which its spin 0.17 needs. The backend reads local folders and never runs
-that command line. The tests above ran only on CPU (Python 3.10); the
-backend is not yet tested on Aurora.
+install the overlay into it and run `python -m pip check` with the venv's
+Python, as that script does. Do not use `uv pip check` in the venv: it reads
+only the venv's own packages, so it reports most of the module's packages as
+not installed. Do not expect a fixed number of conflicts. The venv also sees
+the module's own packages, so the check reports conflicts it inherits from
+them, and those vary with the module. To tell them apart from the overlay's,
+run the same check before you install the overlay and keep its output. Lines
+already there are inherited: the module's own inconsistencies and the
+default build's `--no-deps` packages, which `tools/build_aurora_env.sh` also
+ignores. Match lines on the package and the requirement it names, since the
+installed version a line shows can change with the overlay. If the overlay
+is already in, `python -m pip check` with only
+`module load frameworks/2025.3.1` and no venv lists the module's own
+conflicts; those are inherited too, and so are lines about the default
+build's `--no-deps` packages (walrus and those in
+`requirements/aurora-py3.12.nodeps.txt`).
+
+Once the overlay is in, these new lines are expected and do not affect the
+backend:
+
+- huggingface-hub 1.32.0 asks for click>=8.4.2, for its `hf` command line.
+  Keep the module's click 8.3.1, which its spin 0.17 needs. The backend reads
+  local folders and never runs that command line.
+- The module's vLLM 0.15.0+xpu requires `transformers<5,>=4.56.0`, which the
+  overlay's transformers 5.0.0 does not meet. The backend never imports
+  vLLM; use a default venv for vLLM work.
+
+Any other new line is unexpected: look at it before you run the backend. If
+transformers, huggingface-hub or hf_xet lacks one of its requirements (for
+example typer-slim, tokenizers>=0.22.0,<=0.23.0 or httpx), the overlay is
+incomplete; fix the venv first. The tests above ran only on CPU
+(Python 3.10); the backend is not yet tested on Aurora.
 
 ## Assets
 

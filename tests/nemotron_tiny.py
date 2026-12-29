@@ -15,6 +15,8 @@ from __future__ import annotations
 
 import importlib.util
 import os
+import re
+from collections.abc import Callable
 from typing import Any, NoReturn
 
 import pytest
@@ -37,6 +39,34 @@ def _blocked(reason: str) -> NoReturn:
     if native_required():
         pytest.fail(f"BLOCKED: {reason} ({REQUIRE_NATIVE_ENV}=1 does not allow skipping)")
     pytest.skip(f"BLOCKED: {reason}")
+
+
+def blocked(reason: str) -> NoReturn:
+    """Report a missing prerequisite of a native check; never skip a check directly.
+
+    Skips with ``BLOCKED: <reason>``, or fails when
+    ``PRISM_REQUIRE_NEMOTRON_NATIVE=1``, so the native lane cannot pass by
+    skipping.
+    """
+    _blocked(reason)
+
+
+def expect_blocked(
+    monkeypatch: pytest.MonkeyPatch, check: Callable[[], object], reason: str
+) -> None:
+    """Assert that ``check()`` skips as BLOCKED by default and fails in the native lane."""
+    message = re.escape(f"BLOCKED: {reason}")
+    for value in (None, "0"):
+        if value is None:
+            monkeypatch.delenv(REQUIRE_NATIVE_ENV, raising=False)
+        else:
+            monkeypatch.setenv(REQUIRE_NATIVE_ENV, value)
+        with pytest.raises(pytest.skip.Exception, match=f"^{message}$"):
+            check()
+    monkeypatch.setenv(REQUIRE_NATIVE_ENV, "1")
+    required = re.escape(f" ({REQUIRE_NATIVE_ENV}=1 does not allow skipping)")
+    with pytest.raises(pytest.fail.Exception, match=f"^{message}{required}$"):
+        check()
 
 
 def installed_transformers() -> tuple[int, int] | None:
