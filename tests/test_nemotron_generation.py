@@ -341,10 +341,13 @@ def strict_bound_report(pairs, *, rtol, atol):
     """Compare ``(name, candidate, reference)`` tensors with ``atol + rtol * |reference|``.
 
     Returns what a supplemental (non-gating) comparison reports: the verdict,
-    the mismatch count, the largest residual with the reference and candidate
-    at that entry, and the entry furthest over (or nearest to) its bound.
+    the mismatch count, the count of non-finite residuals, the largest
+    residual with the reference and candidate at that entry, and the entry
+    furthest over (or nearest to) its bound. A non-finite residual is never
+    within its bound, so once one occurs, both maxima name the first one (in
+    pair order, then flat index) instead of any finite entry.
     """
-    mismatches = elements = 0
+    mismatches = elements = non_finite = 0
     worst = {}
     for name, got, want in pairs:
         got, want = got.detach().double(), want.detach().double()
@@ -352,12 +355,20 @@ def strict_bound_report(pairs, *, rtol, atol):
         bound = atol + rtol * want.abs()
         ratio = residual / bound
         # A NaN or infinite residual is never within its bound.
-        mismatches += int((~torch.isfinite(residual) | (residual > bound)).sum())
+        bad = ~torch.isfinite(residual)
+        mismatches += int((bad | (residual > bound)).sum())
         elements += residual.numel()
+        first_bad = non_finite == 0 and bool(bad.any())
+        non_finite += int(bad.sum())
         for key, values in (("max_residual", residual), ("max_residual_over_bound", ratio)):
-            index = int(values.argmax())
+            if first_bad:  # outranks every finite entry, before or after it
+                index = int(bad.flatten().nonzero()[0])
+            elif non_finite:  # an earlier non-finite entry stays named
+                continue
+            else:
+                index = int(values.argmax())
             value = float(values.flatten()[index])
-            if key not in worst or value > worst[key][key]:
+            if first_bad or key not in worst or value > worst[key][key]:
                 where = torch.unravel_index(torch.tensor(index), values.shape)
                 worst[key] = {
                     key: value,
@@ -370,6 +381,7 @@ def strict_bound_report(pairs, *, rtol, atol):
         "bound": f"rtol={rtol:g}, atol={atol:g}",
         "verdict": "PASS" if mismatches == 0 else "FAIL",
         "mismatches": mismatches,
+        "non_finite": non_finite,
         "elements": elements,
         **worst,
     }
@@ -388,6 +400,87 @@ def test_the_strict_bound_report_fails_on_non_finite_values():
     ):
         report = strict_bound_report([("x", torch.tensor(got), torch.tensor(want))], **TOL)
         assert (report["verdict"], report["mismatches"]) == ("FAIL", mismatches), (got, want)
+
+
+@pytest.mark.parametrize(
+    "pairs, at, entry, counts",
+    [
+        pytest.param(
+            [("finite", [1.0], [1.0]), ("nan", [torch.nan], [1.0])],
+            "nan[0]",
+            (torch.nan, torch.nan, torch.nan, 1.0),
+            (1, 1, 2),
+            id="finite-then-nan",
+        ),
+        pytest.param(
+            [("nan", [torch.nan], [1.0]), ("finite", [1.0, 9.0], [1.0, 2.0])],
+            "nan[0]",
+            (torch.nan, torch.nan, torch.nan, 1.0),
+            (2, 1, 3),
+            id="nan-then-finite",
+        ),
+        pytest.param(
+            [("finite", [5.0], [1.0]), ("plus", [2.0, torch.inf], [2.0, 3.0])],
+            "plus[1]",
+            (torch.inf, torch.inf, torch.inf, 3.0),
+            (2, 1, 3),
+            id="plus-inf",
+        ),
+        pytest.param(
+            [
+                ("finite", [[1.0, 1.0]], [[1.0, 3.0]]),
+                ("minus", [[0.0, 0.0], [-torch.inf, 0.0]], [[0.0, 0.0], [0.0, 0.0]]),
+            ],
+            "minus[1, 0]",
+            (torch.inf, torch.inf, -torch.inf, 0.0),
+            (2, 1, 6),
+            id="minus-inf",
+        ),
+        pytest.param(
+            [("finite", [3.0], [1.0]), ("reference", [1.0], [torch.inf])],
+            "reference[0]",
+            (torch.inf, torch.nan, 1.0, torch.inf),  # an infinite bound: inf / inf
+            (2, 1, 2),
+            id="infinite-reference",
+        ),
+        pytest.param(
+            [
+                ("finite", [4.0], [1.0]),
+                ("first", [torch.nan], [0.0]),
+                ("second", [torch.inf], [0.0]),
+            ],
+            "first[0]",
+            (torch.nan, torch.nan, torch.nan, 0.0),
+            (3, 2, 3),
+            id="first-of-two",
+        ),
+    ],
+)
+def test_the_strict_bound_report_names_the_first_non_finite_entry(pairs, at, entry, counts):
+    # Worked out by hand from the inputs: ``entry`` is (residual, residual over
+    # bound, candidate, reference) at ``at``, and ``counts`` is (mismatches,
+    # non-finite residuals, elements). Both maxima must name that entry, never a
+    # finite one, whichever order the pairs come in.
+    report = strict_bound_report(
+        [(name, torch.tensor(got), torch.tensor(want)) for name, got, want in pairs], **TOL
+    )
+    assert report["verdict"] == "FAIL"
+    assert (report["mismatches"], report["non_finite"], report["elements"]) == counts
+    residual, ratio, candidate, reference = entry
+    for key, maximum in (("max_residual", residual), ("max_residual_over_bound", ratio)):
+        worst = report[key]
+        assert worst["at"] == at, key
+        torch.testing.assert_close(
+            torch.tensor(
+                [worst[key], worst["residual"], worst["candidate"], worst["reference"]],
+                dtype=torch.float64,
+            ),
+            torch.tensor([maximum, residual, candidate, reference], dtype=torch.float64),
+            rtol=0.0,
+            atol=0.0,
+            equal_nan=True,
+            msg=lambda text, key=key: f"{key}: {text}",
+        )
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["fp32", "fp64"])
