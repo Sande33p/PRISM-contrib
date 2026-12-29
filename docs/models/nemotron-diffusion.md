@@ -18,7 +18,7 @@ Tested on CPU with tiny models built in code, without the real weights:
   (40 layers, width 5120, block 32, vocabulary 131072, mask token 100, EOS 11,
   `dlm_paradigm: bidirectional`);
 - the layout: one compact, unpadded sequence per example, laid out by the
-  native chat template, with observation rows after the role header;
+  pinned chat template (see [Layout and supported turns](#layout-and-supported-turns));
 - the `nemotron_masked_alignment` loss;
 - clean-context states;
 - `UnifiedTransformer` built from the preset: it registers the backend's
@@ -36,10 +36,10 @@ Not done yet:
   is no fallback to another backbone.
 - Loading the real weights and checking parity with the released code need a
   cluster node. Neither has been run.
-- The thinking settings of the released chat template are unchecked, because
-  the template was not available offline. The layout rules are tested on a
-  ChatML fixture. If the real template breaks one of them, the first compile
-  fails and names the rule.
+- The layout is tested with the pinned chat template, but with a
+  character-level fixture tokenizer. How the real `tokenizer.json` splits
+  text at the template boundaries is unchecked. If it merges across one, the
+  first compile fails and names the rule.
 
 ## Environment
 
@@ -109,6 +109,40 @@ and list the allowed ones, and contradictory settings fail with the key's name.
 | `sampling.*` | block 32, threshold 0.9, temperature 0, causal context, cache | `use_cache: false` needs `causal_context: true` |
 | `max_sequence_rows` | 4096 | rows per compact sequence |
 | `max_new_tokens` | 512 | a multiple of `sampling.block_length` |
+
+## Layout and supported turns
+
+Each example or prompt becomes one compact, unpadded sequence. It is laid out
+by the pinned `chat_template.jinja` with its default settings, so thinking is
+off:
+
+- The sequence opens with `<|im_start|>system\n`, the system text (empty when
+  there is no system turn) and `<|im_end|>\n`. There is no BOS row.
+- System and user text is laid out verbatim.
+- Every assistant header ends with an empty thinking block:
+  `<|im_start|>assistant\n<think></think>`. This is also the generation
+  prompt, so a target answer continues exactly the rows that generation
+  starts from. The answer mask covers the answer text and `<|im_end|>` (EOS),
+  and nothing else.
+- The template trims assistant turns, so trailing whitespace is stripped from
+  every assistant turn before the layout: `yo`, `yo ` and `yo\n` lay out the
+  same. Leading whitespace stays.
+- No assistant turn, whether target or history, may contain `<think>` or
+  `</think>`. The compile or generate call fails up front and names the turn.
+  Reasoning in a target would replace the empty block, so the answer would
+  not continue the generation prompt. The template would drop reasoning in a
+  history turn without notice. Remove reasoning before passing turns in.
+- Turn text may not contain BOS, role, end-of-turn, mask or unknown tokens, or
+  the private-use characters U+E000 and U+E001.
+- Observation rows go immediately before the text of their turn. That is
+  after the role header, and for an assistant turn after its empty thinking
+  block. A target answer has no observations.
+- If the template renders turn text in any other way, or tokenization changes
+  across a template boundary, the call fails and names the rule.
+
+The layout tests read the pinned `chat_template.jinja` from
+`PRISM_NEMOTRON_CODE_DIR` and compare the layout with the template's own
+rendering. When the file is missing, they skip with `BLOCKED:`.
 
 ## Building the backend
 
