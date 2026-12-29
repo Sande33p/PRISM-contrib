@@ -339,6 +339,7 @@ def build_model_config(cfg: DictConfig, rank: int = 0) -> ModelConfig:
         backend_preset=cfg.model.get("preset", None),
         llm_backbone_id=cfg.model.backbone_id,
         llm_tokenizer_id=cfg.model.get("tokenizer_id", cfg.model.backbone_id),
+        llm_backbone_snapshot=cfg.model.get("backbone_snapshot", None),
         freeze_backbone=cfg.model.freeze_backbone,
         freeze_encoders=cfg.model.freeze_encoders,
         trainable_token_ids=_coerce_listconfig(cfg.model.get("trainable_token_ids", None)),

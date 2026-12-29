@@ -3,6 +3,8 @@
     python -I -B tests/olmo_pr21_freeze_probe.py --repo <checkout> --out <dir> \
         --overrides-json '<JSON list of Hydra overrides>' [--report-module <module>] \
         [--missing-checkpoint]
+    python -I -B tests/olmo_pr21_freeze_probe.py --repo <checkout> --out <dir> \
+        --loader-calls '<JSON object: case name -> list of Hydra overrides>' [--real-loader]
 
 The probe builds the PR #21 model from ``<checkout>`` with that checkout's own
 Hydra config, ``build_model_config``, ``build_training_config``,
@@ -24,6 +26,16 @@ visible.
 
 With ``--missing-checkpoint`` the fake loader raises ``OSError`` as an empty
 local cache does, and the probe records how model construction fails.
+
+With ``--loader-calls`` the probe composes each case and constructs
+``UnifiedTransformer`` on each of its three backbone load paths: one process,
+and local ranks 0 and 1 of an initialized process group (``torch.distributed``
+is faked and its barriers are counted). It records every backbone
+``from_pretrained`` call, with its arguments and the number of barriers passed
+before it, and how construction failed, and writes ``probe.json``. Each
+recorded call raises ``OSError``, so nothing is loaded. With ``--real-loader``
+the call first runs the real ``from_pretrained`` from the local cache and
+records the input-embedding table it returned, or the error it raised.
 
 It does not import ``src.benchmark`` unless ``--report-module`` names it, so it
 also runs against another checkout, such as the OLMo baseline worktree. Run it
@@ -61,6 +73,9 @@ WEIGHT_SEED = 1234
 DRAW_SEED = 4321
 GENERATE_TOKENS = 4
 ABSENT = "<absent>"
+# Backbone load paths of UnifiedTransformer: name -> local rank (None: one process).
+LOAD_PATHS = {"single": None, "rank0": "0", "rank1": "1"}
+RANK_ENV = ("PALS_LOCAL_RANKID", "LOCAL_RANK")
 
 TEXT_CONVERSATION = (
     {"role": "system", "content": "You are a helpful assistant."},
@@ -77,10 +92,19 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--repo", required=True, type=Path)
     parser.add_argument("--out", required=True, type=Path)
-    parser.add_argument("--overrides-json", required=True)
+    parser.add_argument("--overrides-json", default=None)
+    parser.add_argument("--loader-calls", default=None)
+    parser.add_argument("--real-loader", action="store_true")
     parser.add_argument("--report-module", default=None)
     parser.add_argument("--missing-checkpoint", action="store_true")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if (args.overrides_json is None) == (args.loader_calls is None):
+        parser.error("give exactly one of --overrides-json and --loader-calls")
+    if args.loader_calls is not None and (args.report_module or args.missing_checkpoint):
+        parser.error("--loader-calls takes neither --report-module nor --missing-checkpoint")
+    if args.real_loader and args.loader_calls is None:
+        parser.error("--real-loader needs --loader-calls")
+    return args
 
 
 def _jsonable(value: Any) -> Any:
@@ -192,6 +216,126 @@ def _unique_ids(batch: dict[str, Any]) -> list[int]:
     return sorted({int(token) for token in text.flatten().tolist() if int(token) != PAD_TOKEN_ID})
 
 
+def _model_config_record(model_config: Any) -> dict[str, Any]:
+    return {
+        "backend": getattr(model_config, "backend", ABSENT),
+        "backend_contract_version": getattr(model_config, "backend_contract_version", ABSENT),
+        "llm_backbone_id": model_config.llm_backbone_id,
+        "trainable_token_ids": _jsonable(model_config.trainable_token_ids),
+        "attn_implementation": model_config.attn_implementation,
+        "freeze_backbone": model_config.freeze_backbone,
+        "freeze_encoders": model_config.freeze_encoders,
+        "is_interleaved_qa": model_config.is_interleaved_qa,
+    }
+
+
+def _check_origins(modules: tuple[Any, ...], repo: Path) -> None:
+    for module in modules:
+        if not Path(module.__file__).resolve().is_relative_to(repo):
+            raise SystemExit(f"{module.__name__} was not imported from the target checkout")
+
+
+def _record_backbone_loads(
+    model_module: Any, model_config: Any, repo: Path, *, local_rank: str | None, real: bool
+) -> dict[str, Any]:
+    """Construct the model on one load path; record each backbone load and the failure."""
+    from unittest import mock
+
+    import torch
+    import transformers
+
+    original = transformers.AutoModelForCausalLM.from_pretrained
+    calls: list[dict[str, Any]] = []
+    barriers = [0]
+
+    def from_pretrained(*args: Any, **kwargs: Any):
+        call = {
+            "args": _jsonable(list(args)),
+            "kwargs": _jsonable(kwargs),
+            "barriers_before": barriers[0],
+        }
+        calls.append(call)
+        if not real:
+            raise OSError("the probe records this backbone load and loads nothing")
+        try:
+            backbone = original(*args, **kwargs)
+        except Exception as exc:
+            call["load_error"] = type(exc).__name__
+            raise
+        table = backbone.get_input_embeddings().weight
+        call["loaded"] = {
+            "shape": list(table.shape),
+            "dtype": str(table.dtype),
+            "row0": [float(value) for value in table[0, :4].float().tolist()],
+            "config_vocab_size": backbone.config.vocab_size,
+            "generation_eos_token_id": _jsonable(backbone.generation_config.eos_token_id),
+        }
+        raise OSError("the probe stops after the backbone load")
+
+    def barrier(*_args: Any, **_kwargs: Any) -> None:
+        barriers[0] += 1
+
+    environ = {key: value for key, value in os.environ.items() if key not in RANK_ENV}
+    if local_rank is not None:
+        environ["LOCAL_RANK"] = local_rank
+    patches = [
+        mock.patch.dict(os.environ, environ, clear=True),
+        mock.patch.object(transformers.AutoModelForCausalLM, "from_pretrained", from_pretrained),
+        mock.patch.object(model_module, "TimeSeriesEncoder", _encoder_stub("time_series")),
+        mock.patch.object(model_module, "DNAEncoder", _encoder_stub("dna")),
+    ]
+    if local_rank is not None:
+        patches += [
+            mock.patch.object(torch.distributed, "is_initialized", lambda: True),
+            mock.patch.object(torch.distributed, "barrier", barrier),
+        ]
+    with contextlib.ExitStack() as stack:
+        for patch in patches:
+            stack.enter_context(patch)
+        stack.enter_context(_working_directory(repo))
+        try:
+            model_module.UnifiedTransformer(model_config)
+        except Exception as exc:
+            error = type(exc).__name__
+            cause = type(exc.__cause__).__name__ if exc.__cause__ else None
+        else:
+            error = cause = None
+    return {"calls": calls, "barriers": barriers[0], "error": error, "cause": cause}
+
+
+def _loader_calls(repo: Path, out: Path, cases: dict[str, list[str]], *, real: bool) -> int:
+    import torch
+    from hydra import compose, initialize_config_dir
+
+    torch.set_num_threads(1)
+    with initialize_config_dir(version_base="1.2", config_dir=str(repo / "src/conf")):
+        configs = {
+            name: compose(config_name="config", overrides=list(overrides))
+            for name, overrides in cases.items()
+        }
+
+    import src.config as config_module
+    import src.model as model_module
+    import src.train as train_module
+
+    _check_origins((config_module, model_module, train_module), repo)
+    results = {}
+    for name, cfg in configs.items():
+        model_config = train_module.build_model_config(cfg)
+        record = _model_config_record(model_config)
+        record["llm_backbone_snapshot"] = getattr(model_config, "llm_backbone_snapshot", ABSENT)
+        paths = {
+            path: _record_backbone_loads(
+                model_module, model_config, repo, local_rank=local_rank, real=real
+            )
+            for path, local_rank in LOAD_PATHS.items()
+        }
+        results[name] = {"model_config": record, "paths": paths}
+    summary = {"cases": results}
+    (out / "probe.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     """Run the probe and write ``probe.json`` (and ``tensors.pt``) into ``--out``."""
     args = _parse(argv)
@@ -202,6 +346,8 @@ def main(argv: list[str] | None = None) -> int:
     if os.environ.get("ACCELERATE_USE_CPU") != "1":
         raise SystemExit("set ACCELERATE_USE_CPU=1 so the trainer runs on the CPU")
     sys.path.insert(0, str(repo))
+    if args.loader_calls is not None:
+        return _loader_calls(repo, out, json.loads(args.loader_calls), real=args.real_loader)
     overrides = json.loads(args.overrides_json)
 
     from unittest import mock
@@ -223,9 +369,7 @@ def main(argv: list[str] | None = None) -> int:
     from src.train import build_model_config, build_training_config
     from src.training import trainer_zone_a
 
-    for module in (model_module, trainer_zone_a):
-        if not Path(module.__file__).resolve().is_relative_to(repo):
-            raise SystemExit(f"{module.__name__} was not imported from the target checkout")
+    _check_origins((model_module, trainer_zone_a), repo)
 
     # Seed as src/train.py does before it builds the model.
     seed = int(cfg.system.seed)
@@ -255,16 +399,7 @@ def main(argv: list[str] | None = None) -> int:
         mock.patch.object(model_module, "TimeSeriesEncoder", _encoder_stub("time_series")),
         mock.patch.object(model_module, "DNAEncoder", _encoder_stub("dna")),
     )
-    model_config_record = {
-        "backend": getattr(model_config, "backend", ABSENT),
-        "backend_contract_version": getattr(model_config, "backend_contract_version", ABSENT),
-        "llm_backbone_id": model_config.llm_backbone_id,
-        "trainable_token_ids": _jsonable(model_config.trainable_token_ids),
-        "attn_implementation": model_config.attn_implementation,
-        "freeze_backbone": model_config.freeze_backbone,
-        "freeze_encoders": model_config.freeze_encoders,
-        "is_interleaved_qa": model_config.is_interleaved_qa,
-    }
+    model_config_record = _model_config_record(model_config)
     with contextlib.ExitStack() as stack:
         for patch in patches:
             stack.enter_context(patch)

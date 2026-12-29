@@ -401,6 +401,10 @@ class ModelConfig:
     # construction requires it for those backends; every other backend
     # rejects it.
     backend_preset: str | None = None
+    # Verified Hugging Face cache snapshot the hf_ar backbone must load,
+    # ``<cache>/models--<org>--<name>/snapshots/<revision>``, carried as
+    # ``model.backbone_snapshot``. None keeps the plain local load by id.
+    llm_backbone_snapshot: str | None = None
 
     def __post_init__(self) -> None:
         # Coerce YAML / CLI / preset strings (and OmegaConf ListConfig elements)

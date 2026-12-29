@@ -64,6 +64,54 @@ def _check_token_bounds(name, ids, upper, ignore_index=None):
         )
 
 
+def _backbone_snapshot_load_kwargs(config: ModelConfig, backend: str) -> dict[str, str]:
+    """Return the ``from_pretrained`` arguments that bind the backbone to a snapshot.
+
+    ``config.llm_backbone_snapshot`` names a verified Hugging Face cache
+    snapshot, ``<cache>/models--<org>--<name>/snapshots/<revision>``. The
+    backbone then loads exactly that revision from that cache; the process's
+    default cache and its ``refs/main`` are never read. Unset, nothing is
+    added, so the load is the plain local load by id. The checks run before
+    the first barrier and read only the strings and the working directory, so
+    every rank of a distributed run fails the same way.
+    """
+    snapshot = getattr(config, "llm_backbone_snapshot", None)
+    if snapshot is None:
+        return {}
+    if backend != "hf_ar":
+        raise ValueError(
+            f"llm_backbone_snapshot binds the hf_ar backbone load; backend {backend!r} takes none"
+        )
+    repo_dir = "models--" + str(config.llm_backbone_id).replace("/", "--")
+    snapshots_dir = os.path.dirname(snapshot) if isinstance(snapshot, str) else ""
+    revision = os.path.basename(snapshot) if isinstance(snapshot, str) else ""
+    if (
+        not isinstance(snapshot, str)
+        or not os.path.isabs(snapshot)
+        or os.path.normpath(snapshot) != snapshot
+        or os.path.basename(snapshots_dir) != "snapshots"
+        or os.path.basename(os.path.dirname(snapshots_dir)) != repo_dir
+        or len(revision) != 40
+        or any(c not in "0123456789abcdef" for c in revision)
+    ):
+        raise ValueError(
+            "llm_backbone_snapshot must be the absolute, normalized path "
+            f"<cache>/{repo_dir}/snapshots/<40-hex revision>; got {snapshot!r}"
+        )
+    tokenizer_id = config.llm_tokenizer_id if config.llm_tokenizer_id else config.llm_backbone_id
+    if tokenizer_id == config.llm_backbone_id:
+        raise ValueError(
+            "a snapshot-bound backbone needs its own llm_tokenizer_id; the tokenizer "
+            "would otherwise load by id from the default cache"
+        )
+    if os.path.isdir(str(config.llm_backbone_id)):
+        raise ValueError(
+            f"llm_backbone_id {config.llm_backbone_id!r} names a local directory, which "
+            "from_pretrained would load instead of the bound snapshot"
+        )
+    return {"revision": revision, "cache_dir": os.path.dirname(os.path.dirname(snapshots_dir))}
+
+
 
 from .encoders import (
     DNAEncoder,
@@ -274,6 +322,8 @@ class UnifiedTransformer(nn.Module):
         self.backbone = None
         self.backbone_dim = config.d_model
         self.global_step = 0  # For logging purposes
+        # Empty unless the config binds the backbone to a verified snapshot.
+        snapshot_load_kwargs = _backbone_snapshot_load_kwargs(config, backend_descriptor.name)
 
         if has_execution_factory(backend_descriptor.name):
             # Selected before any AR-only step, which the stages below skip.
@@ -338,6 +388,7 @@ class UnifiedTransformer(nn.Module):
                                 low_cpu_mem_usage=True,
                                 local_files_only=True,
                                 attn_implementation=config.attn_implementation,
+                                **snapshot_load_kwargs,
                             )
                             logger.info(
                                 f"Local rank 0: Backbone loaded (attn={config.attn_implementation}), "
@@ -362,6 +413,7 @@ class UnifiedTransformer(nn.Module):
                                 low_cpu_mem_usage=True,
                                 local_files_only=True,
                                 attn_implementation=config.attn_implementation,
+                                **snapshot_load_kwargs,
                             )
                             backbone_loaded = True
                         except Exception as e:
@@ -404,6 +456,7 @@ class UnifiedTransformer(nn.Module):
                         low_cpu_mem_usage=True,
                         local_files_only=True,
                         attn_implementation=config.attn_implementation,
+                        **snapshot_load_kwargs,
                     )
                     backbone_loaded = True
 
