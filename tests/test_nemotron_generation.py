@@ -21,6 +21,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
+from src.backends import nemotron_generation as generation
 from src.backends.nemotron_generation import (
     DiffusionSampling,
     GenerationTrace,
@@ -490,6 +491,218 @@ def test_cancellation_mid_block(code):
         traces = generate(model, prompts, 12, block_length=4, cancel=lambda: True)
     assert calls == []
     assert [trace.stop_reason for trace in traces] == ["cancelled", "cancelled"]
+
+
+WAIT = 10.0  # seconds; bounds every wait and join, so a regression fails instead of hanging
+
+
+class QueuedCancel:
+    """Cancel flag of a request that queues behind another holder of the model lock.
+
+    The first check cannot see the flag set: the test sets it only after that
+    check has signalled. Every answer is recorded.
+    """
+
+    def __init__(self):
+        self.first_check = threading.Event()
+        self.requested = threading.Event()
+        self.answers = []
+
+    def is_set(self):
+        answer = self.requested.is_set()
+        self.answers.append(answer)
+        self.first_check.set()
+        return answer
+
+
+def cancel_while_queued(model, run):
+    """Return ``run(cancel)``, cancelled while the request waited for ``model``'s lock.
+
+    A holder thread takes ``attention_mode`` first. The generating thread passes
+    its first cancellation check (not set yet) and queues for the lock. Only then
+    does the test set the cancellation and release the holder, so the request
+    can hold the lock only after it was cancelled, whichever thread runs first.
+    Every wait and join is bounded, and an exception in either thread is raised.
+    """
+    cancel = QueuedCancel()
+    held, release = threading.Event(), threading.Event()
+    results, errors = [], []
+
+    def hold():
+        try:
+            with attention_mode(model, diffusion_lm=False):
+                held.set()
+                if not release.wait(WAIT):
+                    raise TimeoutError("the holder was never released")
+        except BaseException as exc:  # raised in the test thread below
+            errors.append(exc)
+
+    def queued():
+        try:
+            results.append(run(cancel))
+        except BaseException as exc:  # raised in the test thread below
+            errors.append(exc)
+            cancel.first_check.set()  # do not wait out the bound for a check that never comes
+
+    holder = threading.Thread(target=hold, name="holder", daemon=True)
+    worker = threading.Thread(target=queued, name="queued", daemon=True)
+    started = [holder]
+    holder.start()
+    try:
+        assert held.wait(WAIT), "the holder never took the model's attention mode"
+        worker.start()
+        started.append(worker)
+        assert cancel.first_check.wait(WAIT), "the request never checked cancellation"
+        cancel.requested.set()
+    finally:
+        release.set()
+        for thread in started:
+            thread.join(WAIT)
+    assert [thread.name for thread in started if thread.is_alive()] == []
+    if errors:
+        raise errors[0]
+    assert cancel.answers[0] is False  # it passed the check made before it queued
+    (traces,) = results
+    return traces
+
+
+def run_route(model, route, prompts, *, max_new_tokens, block_length, mask, cancel=None):
+    """Run one public route with no EOS, so an uncancelled request runs to its limit."""
+    if route == "diffusion":
+        return diffusion_generate(
+            model,
+            prompts,
+            max_new_tokens=max_new_tokens,
+            sampling=DiffusionSampling(block_length=block_length),
+            mask_token_id=mask,
+            eos_token_ids=(),
+            cancel=cancel,
+        )
+    return causal_generate_diagnostic(
+        model, prompts, max_new_tokens=max_new_tokens, eos_token_ids=(), cancel=cancel
+    )
+
+
+def cancelled_trace(route, prompt_rows):
+    """The trace of a request cancelled before its first forward, written out by hand."""
+    name = "diffusion" if route == "diffusion" else "causal_diagnostic"
+    return GenerationTrace((), "cancelled", 0, 0, route=name, prompt_rows=prompt_rows)
+
+
+class StandInEncoder:
+    """Encoder stand-in: the hidden states are the input rows; every forward is recorded."""
+
+    def __init__(self):
+        weight = torch.arange(10, dtype=torch.float32).reshape(5, 2)
+        self.embed_tokens = torch.nn.Embedding.from_pretrained(weight)  # no random draw
+        self.config = SimpleNamespace(_attn_implementation="sdpa")
+        flags = (True, False)  # a mixed starting state, which must come back unchanged
+        self.layers = [SimpleNamespace(self_attn=SimpleNamespace(diffusion_lm=f)) for f in flags]
+        self.forwards = []
+
+    def __call__(self, **kwargs):
+        self.forwards.append(threading.current_thread().name)
+        if kwargs["use_cache"]:
+            kwargs["past_key_values"].length += int(kwargs["inputs_embeds"].shape[1])
+        return SimpleNamespace(last_hidden_state=kwargs["inputs_embeds"])
+
+
+class StandInCache:
+    """Cache stand-in. It starts non-empty, so a path that skips the release shows."""
+
+    def __init__(self):
+        self.layers = ["not released"]
+        self.length = 0
+
+    def get_seq_length(self):
+        return self.length
+
+
+class StandInModel:
+    """The attribute layout the generation code reads, without the released code.
+
+    Hashable and weak-referenceable, as the mode lock needs. Its head always
+    ranks token 1 first (probability above 0.9, never the mask ID 4), so an
+    uncancelled request commits tokens.
+    """
+
+    MASK = 4
+
+    def __init__(self):
+        self.training = False
+        self.mask_token_id = self.MASK
+        self.config = SimpleNamespace(dlm_paradigm="bidirectional", max_position_embeddings=32)
+        self.encoder = StandInEncoder()
+
+    def diffusion_head(self, hidden):
+        logits = torch.zeros(*hidden.shape[:-1], 5)
+        logits[..., 1] = 10.0
+        return logits
+
+    def flags(self):
+        return tuple(layer.self_attn.diffusion_lm for layer in self.encoder.layers)
+
+
+QUEUED = {
+    # One seed-only block: without the recheck it committed a token despite the cancel.
+    "diffusion-block1": ("diffusion", 1, 1),
+    # A longer block: without the recheck the prefill ran before the first refinement check.
+    "diffusion-block4": ("diffusion", 4, 4),
+    "causal-one-token": ("causal", 1, 1),
+    "causal-three-tokens": ("causal", 1, 3),
+}
+
+
+@pytest.mark.parametrize("case", list(QUEUED))
+def test_cancellation_while_queued_for_the_model_lock(monkeypatch, case):
+    """Runs without the released code: an isolated encoder and cache stand in."""
+    route, block_length, limit = QUEUED[case]
+    model = StandInModel()
+    caches = []
+
+    def new_cache():
+        caches.append(StandInCache())
+        return caches[-1]
+
+    monkeypatch.setattr(generation, "_new_cache", new_cache)
+    prompts = [torch.zeros(2, 2)]
+    settings = {"max_new_tokens": limit, "block_length": block_length, "mask": model.MASK}
+    # Control: uncancelled, the stand-in runs forwards and commits the head's token.
+    (control,) = run_route(model, route, prompts, **settings)
+    assert (control.committed_ids, control.stop_reason) == ((1,) * limit, "length")
+    assert len(model.encoder.forwards) == control.total_forwards > 0
+    model.encoder.forwards.clear()
+    caches.clear()
+
+    traces = cancel_while_queued(
+        model, lambda cancel: run_route(model, route, prompts, cancel=cancel, **settings)
+    )
+    assert traces == [cancelled_trace(route, prompt_rows=2)]
+    assert model.encoder.forwards == []  # no forward at all, the prefill included
+    assert model.flags() == (True, False)
+    assert len(caches) == 1 and caches[0].layers == []
+    lock = model_lock(model)
+    assert lock.acquire(timeout=WAIT)  # the cancelled request left the model lock free
+    lock.release()
+
+
+@pytest.mark.parametrize("route", ["diffusion", "causal"])
+def test_cancellation_while_queued_on_the_released_model(code, route):
+    model = tiny_model(code, seed=16)
+    layers = [layer.self_attn for layer in model.encoder.layers]
+    layers[1].diffusion_lm = False  # a mixed starting state, which must come back unchanged
+    prompts = [embed(model, prompt_ids(180, 5))]
+    settings = {"max_new_tokens": 1, "block_length": 1, "mask": MASK}
+    (reference,) = run_route(model, route, prompts, **settings)
+    assert (len(reference.committed_ids), reference.stop_reason) == (1, "length")
+    with encoder_log(model) as calls:
+        traces = cancel_while_queued(
+            model, lambda cancel: run_route(model, route, prompts, cancel=cancel, **settings)
+        )
+    assert traces == [cancelled_trace(route, prompt_rows=5)]
+    assert calls == []  # no forward at all, the prefill included
+    assert tuple(attn.diffusion_lm for attn in layers) == (True, False)
+    assert run_route(model, route, prompts, **settings) == [reference]  # nothing inherited
 
 
 @pytest.mark.parametrize("phase", ["refinement", "extension"])

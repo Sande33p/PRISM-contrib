@@ -491,7 +491,8 @@ def joint_sft_terms(
     if (generator is None) == (corruption is None):
         raise ValueError("pass exactly one of generator or corruption")
     _check_model(model, found, mask_token_id)
-    if corruption is None:
+    # Exactly one of the two is set (checked above); testing the generator narrows its type.
+    if generator is not None:
         records = sample_corruption(found, eps=eps, generator=generator)
     else:
         records = _check_corruption(corruption, found)

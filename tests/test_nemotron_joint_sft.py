@@ -5,9 +5,10 @@ forward (the released causal branch with SDPA's own ``is_causal``) with CE by
 hand. The block oracle runs one isolated computation per answer block, as the
 released sampler does: a causal prefill of exactly the clean rows the block may
 read, then a bidirectional pass of the block's noisy rows over that read-only
-cache. Further checks use the released ``block_diff`` branch, an eager
-flex-attention pass with an answer-relative copy of the released mask rule, and
-perturbation and gradient-flow tests with negative controls.
+cache. Further checks use the released ``block_diff`` branch, a dense
+visibility oracle restated with plain loops from the documented rules (also run
+as an eager flex-attention mask through the released layers), and perturbation
+and gradient-flow tests with negative controls.
 """
 
 from __future__ import annotations
@@ -414,43 +415,132 @@ def test_gradient_checkpointing_needs_the_causal_mode_across_backward(model, mon
         torch.autograd.grad(outside, case.embeds)
 
 
-def answer_relative_rule(start: int, end: int, block: int):
-    """The released ``block_diff_mask`` rule over ``[clean | noisy answer]``.
+def documented_visibility(start: int, end: int, block: int) -> torch.Tensor:
+    """Return the visibility the documented rules give over ``[clean | noisy answer]``.
 
-    Block indices are answer-relative; prompt rows get negative ones, so they
-    count as earlier blocks.
+    Rule source: the "Visibility" list in the ``nemotron_joint_sft`` module
+    docstring and the spec's PR 13 joint SFT item. This oracle is an independent
+    restatement of those rules, decided one (query, key) pair at a time; it is
+    not derived from the released mask helper or from ``joint_visibility``.
     """
+    answer_rows = end - start
+    total = end + answer_rows
+
+    def part_of(row: int) -> tuple[str, int]:
+        """Return a layout row's stream and its row number within that stream."""
+        if row < end:
+            return "clean", row  # the sequence row itself
+        return "noisy", row - end  # the 0-based answer row
+
+    visible = torch.zeros(total, total, dtype=torch.bool)
+    for query in range(total):
+        query_part, query_at = part_of(query)
+        for key in range(total):
+            key_part, key_at = part_of(key)
+            if query_part == "clean" and key_part == "clean":
+                # A clean row sees the clean rows at or before it ...
+                allowed = key_at <= query_at
+            elif query_part == "clean":
+                # ... and never a noisy row.
+                allowed = False
+            elif key_part == "clean":
+                # Noisy answer row j is in block j // block, which begins at sequence
+                # row start + (j // block) * block. It sees the clean rows before that
+                # row (prompt, observations, earlier clean answer blocks), so never its
+                # own clean counterpart or anything after it.
+                allowed = key_at < start + (query_at // block) * block
+            else:
+                # Among noisy rows it sees only the rows of its own block.
+                allowed = key_at // block == query_at // block
+            visible[query, key] = allowed
+    return visible
+
+
+def lookup_rule(table: torch.Tensor):
+    """Return a flex-attention ``mask_mod`` that reads a dense visibility table."""
 
     def mask_mod(batch, head, q_idx, kv_idx):
-        q_noisy, kv_noisy = q_idx >= end, kv_idx >= end
-        block_q = torch.where(q_noisy, (q_idx - end) // block, (q_idx - start) // block)
-        block_kv = torch.where(kv_noisy, (kv_idx - end) // block, (kv_idx - start) // block)
-        block_diagonal = (block_q == block_kv) & q_noisy & kv_noisy
-        offset_block_causal = (block_q > block_kv) & q_noisy & ~kv_noisy
-        fully_causal = (q_idx >= kv_idx) & ~q_noisy & ~kv_noisy
-        return block_diagonal | offset_block_causal | fully_causal
+        return table[q_idx, kv_idx]
 
     return mask_mod
 
 
-@pytest.mark.parametrize(("start", "end", "block"), [(5, 15, 4), (4, 7, 4), (1, 2, 4), (3, 12, 3)])
-def test_visibility_matches_answer_relative_released_rule(start, end, block):
-    from torch.nn.attention.flex_attention import create_mask
-
-    total = 2 * end - start
-    dense = create_mask(answer_relative_rule(start, end, block), None, None, total, total, "cpu")
+def check_visibility(start: int, end: int, block: int) -> None:
+    """Compare ``joint_visibility`` with the documented-rule oracle on one layout."""
     got = jsft.joint_visibility(answer_start=start, answer_end=end, block_length=block)
-    assert torch.equal(got, dense[0, 0])
+    assert torch.equal(got, documented_visibility(start, end, block))
+    # Two documented consequences, checked directly: every row sees itself, and
+    # no noisy row sees its own clean counterpart.
+    assert bool(got.diagonal().all())
+    assert not any(bool(got[end + j, start + j]) for j in range(end - start))
+
+
+VISIBILITY_LAYOUTS = [(5, 15, 4), (4, 7, 4), (1, 2, 4), (3, 12, 3)]
+
+
+@pytest.mark.parametrize(("start", "end", "block"), VISIBILITY_LAYOUTS)
+def test_visibility_matches_documented_rules(start, end, block):
+    check_visibility(start, end, block)
+
+
+def reads_block_start(*, answer_start, answer_end, block_length, device=None):
+    """Mutant: ``<=`` for ``<``, so a noisy row also reads the clean row its block starts at."""
+    visible = ORIGINAL_VISIBILITY(
+        answer_start=answer_start, answer_end=answer_end, block_length=block_length, device=device
+    )
+    for j in range(answer_end - answer_start):
+        visible[answer_end + j, answer_start + j - j % block_length] = True
+    return visible
+
+
+def reads_next_block_start(*, answer_start, answer_end, block_length, device=None):
+    """Mutant: a noisy block also reads the first noisy row of the next block."""
+    visible = ORIGINAL_VISIBILITY(
+        answer_start=answer_start, answer_end=answer_end, block_length=block_length, device=device
+    )
+    answer_rows = answer_end - answer_start
+    for j in range(answer_rows):
+        following = j - j % block_length + block_length
+        if following < answer_rows:
+            visible[answer_end + j, answer_end + following] = True
+    return visible
+
+
+def blocks_one_row_longer(*, answer_start, answer_end, block_length, device=None):
+    """Mutant: an off-by-one block length moves every later block boundary."""
+    return ORIGINAL_VISIBILITY(
+        answer_start=answer_start,
+        answer_end=answer_end,
+        block_length=block_length + 1,
+        device=device,
+    )
+
+
+VISIBILITY_MUTANTS = {
+    "noisy row reads its block's first clean row": reads_block_start,
+    "noisy block reads the next block's first noisy row": reads_next_block_start,
+    "block length one row too long": blocks_one_row_longer,
+}
+
+
+@pytest.mark.parametrize("label", sorted(VISIBILITY_MUTANTS))
+@pytest.mark.parametrize(("start", "end", "block"), [(5, 15, 4), (3, 12, 3)])
+def test_visibility_oracle_rejects_off_by_one_mutants(monkeypatch, label, start, end, block):
+    monkeypatch.setattr(jsft, "joint_visibility", VISIBILITY_MUTANTS[label])
+    with pytest.raises(AssertionError):
+        check_visibility(start, end, block)
 
 
 def test_states_match_eager_flex_attention_through_released_layers(model, monkeypatch):
-    from torch.nn.attention.flex_attention import create_block_mask, flex_attention
+    from torch.nn.attention.flex_attention import create_block_mask, create_mask, flex_attention
     from transformers import AttentionInterface
 
     case = main_case(model)
     start, end = case.start, case.end
     total = 2 * end - start
-    rule = answer_relative_rule(start, end, BLOCK)
+    table = documented_visibility(start, end, BLOCK)
+    rule = lookup_rule(table)
+    assert torch.equal(create_mask(rule, None, None, total, total, "cpu")[0, 0], table)
     block_mask = create_block_mask(rule, None, None, total, total, device="cpu")
 
     def flex(module, query, key, value, attention_mask, scaling=None, dropout=0.0, **kwargs):
