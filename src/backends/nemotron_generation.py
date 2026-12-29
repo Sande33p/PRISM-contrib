@@ -6,7 +6,9 @@
 loop serves token-only prompts (embedded with ``model.encoder.embed_tokens``)
 and projected prefill. :func:`causal_generate_diagnostic` adapts the released
 ``ar_generate`` loop the same way. It is a labelled text diagnostic and never
-counts as a diffusion run.
+counts as a diffusion run. Like ``ar_generate`` it keeps raw token IDs, so it
+can return the mask ID; such a trace lists it in ``mask_positions`` and is
+never a valid answer (``is_valid_answer``).
 
 Released behaviour that is kept. The prompt is prefilled causally into a KV
 cache. Position zero of every block is seeded with the last causal
@@ -26,7 +28,8 @@ Interpretations of the released behaviour (each is a deliberate choice):
 * Examples run one at a time (batch size one). The released batch loop
   couples rows: refinement stops when any row is closed by an EOS and the
   early return waits for every row. Each trace equals the released sampler
-  run on that example alone.
+  run on that example alone. A generator shared by the examples is drawn
+  from in order, as by successive released calls on one RNG.
 * ``committed_ids`` exclude the EOS. ``eos_token_id`` names the EOS that ended
   the answer. Several EOS IDs are accepted (the released sampler takes one);
   an empty tuple disables EOS stops. Nothing falls back to the config.
@@ -46,8 +49,13 @@ Interpretations of the released behaviour (each is a deliberate choice):
   answer is cut to the caller's ``max_new_tokens``. An EOS past that limit
   reports ``"length"``. A zero budget returns at once with no forward.
 * The cache-extension forward after the last decoded block (including an EOS
-  block) runs as released, so ``nfe`` and the final cache length match; its
-  seed is not computed.
+  block) runs as released, so ``nfe`` and the final cache length match. With
+  ``temperature > 0`` its next-block seed is drawn and discarded, as released,
+  so a generator shared by successive examples or calls advances exactly as
+  in successive released calls. Non-finite logits there stop the example with
+  ``"error"``/``"nonfinite_logits"`` and every decoded block committed (the
+  released draw would raise). A greedy seed draws nothing, so the last one is
+  not computed.
 * Counting. ``nfe`` follows the released convention: one per refinement
   forward plus one per block extension, prefill excluded.
   ``total_forwards`` counts every encoder forward that ran, prefill included
@@ -62,7 +70,8 @@ Interpretations of the released behaviour (each is a deliberate choice):
   ``causal_context`` the released sampler has no causal prefix, so that
   combination is rejected.
 * ``temperature > 0`` needs an explicit ``torch.Generator``; the global RNG is
-  never used. Greedy decoding never draws.
+  never used. Greedy decoding never draws. The generator state after an
+  example stopped by an error or a cancellation has no released counterpart.
 * ``cancel`` is checked before each example waits for the model lock, again
   right after the lock is acquired (so a request cancelled while it waited
   runs no forward, not even the prefill), and before every later forward
@@ -198,9 +207,12 @@ class GenerationTrace:
     """Result of one example.
 
     Attributes:
-        committed_ids: Answer token IDs only. Never prompt rows, mask IDs,
-            tokens of an incomplete block, the EOS itself or anything past the
-            first EOS or the caller's ``max_new_tokens``.
+        committed_ids: Answer token IDs only. Never prompt rows, tokens of an
+            incomplete block, the EOS itself or anything past the first EOS or
+            the caller's ``max_new_tokens``. Never a mask ID, with one
+            exception: the causal diagnostic keeps raw IDs as the released
+            ``ar_generate`` does, so a mask ID it decodes stays here and is
+            listed in ``mask_positions``.
         stop_reason: ``"eoa"`` when an EOS ended the answer within the limit,
             ``"length"`` when the limit was reached, ``"cancelled"``, or
             ``"error"`` (see ``error``).
@@ -217,6 +229,10 @@ class GenerationTrace:
         error: ``"unresolved_mask"`` or ``"nonfinite_logits"``, set only with
             ``"error"``.
         prompt_rows: Physical prompt rows (embedding rows) of the example.
+        mask_positions: Positions in ``committed_ids`` that hold the model's
+            mask ID, ascending. Always empty for a diffusion run. A causal
+            diagnostic that lists any is not a valid answer (see
+            ``is_valid_answer``).
     """
 
     committed_ids: tuple[int, ...]
@@ -229,6 +245,7 @@ class GenerationTrace:
     eos_token_id: int | None = None
     error: ErrorCode | None = None
     prompt_rows: int = 0
+    mask_positions: tuple[int, ...] = ()
 
     def __post_init__(self) -> None:
         if not all(_is_int(token) and token >= 0 for token in self.committed_ids):
@@ -249,11 +266,40 @@ class GenerationTrace:
             raise ValueError("eos_token_id is set exactly when stop_reason is 'eoa'")
         if self.route == "causal_diagnostic" and (self.steps or self.block_seeds):
             raise ValueError("the causal diagnostic has no diffusion steps or block seeds")
+        self._check_mask_positions()
+
+    def _check_mask_positions(self) -> None:
+        positions = self.mask_positions
+        if not all(_is_int(position) for position in positions):
+            raise ValueError("mask_positions must be ints")
+        if list(positions) != sorted(set(positions)):
+            raise ValueError("mask_positions must be distinct and ascending")
+        if not positions:
+            return
+        if self.route != "causal_diagnostic":
+            raise ValueError("only the causal diagnostic keeps a mask ID in committed_ids")
+        if positions[0] < 0 or positions[-1] >= len(self.committed_ids):
+            raise ValueError("mask_positions must index committed_ids")
+        mask_id = self.committed_ids[positions[0]]
+        held = tuple(index for index, token in enumerate(self.committed_ids) if token == mask_id)
+        if held != tuple(positions):
+            raise ValueError("mask_positions must list every position holding one mask ID")
 
     @property
     def is_diffusion_run(self) -> bool:
         """Whether this trace may be counted as a diffusion run."""
         return self.route == "diffusion"
+
+    @property
+    def is_valid_answer(self) -> bool:
+        """Whether ``committed_ids`` may be counted as a valid completed answer.
+
+        Only an ``"eoa"`` or ``"length"`` stop with no mask ID in
+        ``committed_ids`` qualifies. A cancelled or error trace holds a partial
+        answer, and a causal diagnostic that decoded the mask ID keeps it as a
+        raw ID (``mask_positions``); neither is a valid answer.
+        """
+        return self.stop_reason in ("eoa", "length") and not self.mask_positions
 
 
 def _cancel_probe(cancel: Any) -> Callable[[], bool]:
@@ -582,11 +628,15 @@ def _finish(
     total_forwards: int,
     route: Route,
     prompt_rows: int,
-    mask_id: int | None,
+    mask_id: int,
     steps: Sequence[DiffusionStep] = (),
     seeds: Sequence[int] = (),
 ) -> GenerationTrace:
-    """Normalize decoded tokens to the committed answer and its stop reason."""
+    """Normalize decoded tokens to the committed answer and its stop reason.
+
+    A mask ID in a diffusion answer is an internal error. The causal
+    diagnostic keeps raw IDs, so its mask IDs are listed in ``mask_positions``.
+    """
     end = len(tokens)
     eos_hit: int | None = None
     eos_set = set(eos)
@@ -602,7 +652,8 @@ def _finish(
             stop = "length"
     elif eos_hit is not None:
         stop = "eoa"
-    if mask_id is not None and mask_id in answer:
+    masks = tuple(position for position, token in enumerate(answer) if token == mask_id)
+    if masks and route == "diffusion":
         raise RuntimeError("internal error: a mask ID reached the committed answer")
     return GenerationTrace(
         committed_ids=tuple(answer),
@@ -615,6 +666,7 @@ def _finish(
         eos_token_id=eos_hit,
         error=error,
         prompt_rows=prompt_rows,
+        mask_positions=masks,
     )
 
 
@@ -703,14 +755,19 @@ def _diffuse(
                     stop = "cancelled"
                     break
                 nfe += 1
-                seed_logits = forwards.extend(block, need_seed=sampling.causal_context and not last)
-                if last:
-                    break
+                # The released sampler draws the next seed after every block, the
+                # last one included. A sampled last seed is drawn and discarded so
+                # a shared generator advances as in successive released calls; a
+                # greedy one draws nothing, so it is not computed.
+                need_seed = sampling.causal_context and (not last or sampling.temperature > 0)
+                seed_logits = forwards.extend(block, need_seed=need_seed)
                 if seed_logits is not None:
                     if not _finite(seed_logits):
                         stop, error = "error", "nonfinite_logits"
                         break
                     seed = _sample_seed(seed_logits, sampling.temperature, generator)
+                if last:
+                    break
         finally:
             forwards.release()
     return _finish(
@@ -755,7 +812,9 @@ def diffusion_generate(
         mask_token_id: Must equal the model's mask token.
         eos_token_ids: IDs that end an answer; empty disables EOS stops.
         generator: Source of every draw when ``sampling.temperature > 0``
-            (required then); unused for greedy decoding.
+            (required then); unused for greedy decoding. The examples draw from
+            it in order, each including its discarded last seed, as successive
+            released calls draw from one RNG.
         cancel: ``None``, an object with ``is_set()`` (such as
             ``threading.Event``) or a zero-argument callable. It is checked
             before each example waits for the model lock, again once the lock
@@ -822,6 +881,7 @@ def _causal_one(
     *,
     limit: int,
     eos: tuple[int, ...],
+    mask_id: int,
     is_cancelled: Callable[[], bool],
 ) -> GenerationTrace:
     device = rows.device
@@ -885,7 +945,7 @@ def _causal_one(
         total_forwards=forwards,
         route="causal_diagnostic",
         prompt_rows=prompt_rows,
-        mask_id=None,
+        mask_id=mask_id,
     )
 
 
@@ -912,6 +972,12 @@ def causal_generate_diagnostic(
     ``nfe`` counts sampled tokens as released, and ``total_forwards`` counts
     the prefill and every decode forward.
 
+    Raw IDs are kept, as in ``ar_generate``: a decoded mask ID is fed back like
+    any token and stays in ``committed_ids``. This is the one exception to the
+    mask-free answer contract. Such a trace lists those positions in
+    ``mask_positions`` and has ``is_valid_answer`` false, so it must never be
+    counted as a completed answer.
+
     Args:
         model: A released ``NemotronLabsDiffusionModel`` in eval mode.
         prompt_embeds: One ``[rows, hidden]`` tensor per example, as for
@@ -933,7 +999,8 @@ def causal_generate_diagnostic(
     _check_eval(model)
     prompts = _check_prompts(model, prompt_embeds)
     limit = _check_budget(max_new_tokens)
-    eos = _check_eos(model, eos_token_ids, int(model.mask_token_id))
+    mask_id = int(model.mask_token_id)
+    eos = _check_eos(model, eos_token_ids, mask_id)
     is_cancelled = _cancel_probe(cancel)
     _check_capacity(model, prompts, limit)
     route: Route = "causal_diagnostic"
@@ -948,5 +1015,9 @@ def causal_generate_diagnostic(
             if is_cancelled():
                 traces.append(_cancelled_before_any_forward(rows, route))
                 continue
-            traces.append(_causal_one(model, rows, limit=limit, eos=eos, is_cancelled=is_cancelled))
+            traces.append(
+                _causal_one(
+                    model, rows, limit=limit, eos=eos, mask_id=mask_id, is_cancelled=is_cancelled
+                )
+            )
     return traces
