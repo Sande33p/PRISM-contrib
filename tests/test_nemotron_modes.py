@@ -2,12 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import threading
-import time
+from contextlib import ExitStack, contextmanager
 from types import SimpleNamespace
 
 import pytest
+from src.backends import nemotron_modes
 from src.backends.nemotron_modes import attention_mode, current_modes, model_lock
+
+TIMEOUT = 10.0  # bounds every wait and join; a passing run never gets close
+SUSPENDED = "suspended generator or coroutine"
 
 
 def _fake_model(*values):
@@ -20,6 +25,59 @@ class _Model:
 
     def __init__(self, *values):
         self.encoder = _fake_model(*values).encoder
+
+
+class _Flag:
+    """An attention stand-in that logs every write to its attributes."""
+
+    def __init__(self, value, writes):
+        self.__dict__.update(diffusion_lm=value, writes=writes)
+
+    def __setattr__(self, name, value):
+        self.writes.append((name, value))
+        super().__setattr__(name, value)
+
+
+def _logged_model(*values):
+    model, writes = _Model(), []
+    model.encoder.layers = [SimpleNamespace(self_attn=_Flag(v, writes)) for v in values]
+    return model, writes
+
+
+class _Worker(threading.Thread):
+    """A daemon thread whose failure :meth:`finish` raises in the test thread."""
+
+    def __init__(self, name, work):
+        super().__init__(name=name, daemon=True)
+        self.work, self.error, self.result = work, None, None
+
+    def run(self):
+        try:
+            self.result = self.work()
+        except BaseException as exc:  # handed over to the test thread
+            self.error = exc
+
+    def finish(self):
+        self.join(TIMEOUT)
+        assert not self.is_alive(), f"{self.name} did not finish within {TIMEOUT} s"
+        if self.error is not None:
+            raise self.error
+        return self.result
+
+
+def _free_elsewhere(model, *, wait):
+    """Return whether another thread can take ``model``'s lock (waiting if ``wait``)."""
+
+    def attempt():
+        lock = model_lock(model)
+        got = lock.acquire(timeout=TIMEOUT / 2) if wait else lock.acquire(blocking=False)
+        if got:
+            lock.release()
+        return got
+
+    probe = _Worker("probe", attempt)
+    probe.start()
+    return probe.finish()
 
 
 def test_modes_are_set_and_restored():
@@ -56,30 +114,237 @@ def test_modes_are_restored_after_cancellation():
     assert current_modes(model) == (True,)
 
 
-def test_other_threads_wait_for_the_lock():
+class _SpyLock:
+    """The real model lock; records whether each entry found it held elsewhere."""
+
+    def __init__(self, lock):
+        self.lock = lock
+        self.contended = threading.Event()
+        self.free_entries = []
+
+    def __enter__(self):
+        if self.lock.acquire(blocking=False):
+            self.free_entries.append(threading.current_thread().name)
+        else:
+            self.contended.set()  # another thread holds the lock right now
+            if not self.lock.acquire(timeout=TIMEOUT):
+                raise TimeoutError("the model lock was never released")
+        return self
+
+    def __exit__(self, *exc_info):
+        self.lock.release()
+        return False
+
+
+def test_other_threads_wait_for_the_lock(monkeypatch):
     model = _Model(True)
+    spy = _SpyLock(model_lock(model))
+    monkeypatch.setattr(nemotron_modes, "model_lock", lambda _model: spy)
+    held, release, entered = threading.Event(), threading.Event(), threading.Event()
     seen = []
-    entered = threading.Event()
 
     def holder():
         with attention_mode(model, diffusion_lm=False):
-            entered.set()
-            time.sleep(0.05)
+            held.set()
+            assert release.wait(TIMEOUT), "the holder was never released"
             seen.append(("holder", current_modes(model)))
 
-    def other():
-        entered.wait()
+    def competitor():
         with attention_mode(model, diffusion_lm=True):
-            seen.append(("other", current_modes(model)))
+            entered.set()
+            seen.append(("competitor", current_modes(model)))
 
-    threads = [threading.Thread(target=holder), threading.Thread(target=other)]
-    for thread in threads:
-        thread.start()
-    for thread in threads:
-        thread.join()
-    assert seen == [("holder", (False,)), ("other", (True,))]
+    first = _Worker("holder", holder)
+    first.start()
+    try:
+        assert held.wait(TIMEOUT)
+        second = _Worker("competitor", competitor)
+        second.start()
+        # The competitor tried to enter while the holder was inside its scope,
+        # and it is still out: the holder cannot leave before `release` is set.
+        assert spy.contended.wait(TIMEOUT)
+        assert not entered.is_set()
+        assert current_modes(model) == (False,)
+    finally:
+        release.set()
+    first.finish()
+    second.finish()
+    assert spy.free_entries == ["holder"]
+    assert seen == [("holder", (False,)), ("competitor", (True,))]
     assert current_modes(model) == (True,)
     assert model_lock(model) is model_lock(model)
+
+
+def test_a_suspended_scope_refuses_entry_from_its_thread():
+    # PRI-123 SF2: two generators taking turns on one thread must not share flags.
+    model, writes = _logged_model(True, False)
+
+    def request(diffusion_lm, seen):
+        with attention_mode(model, diffusion_lm=diffusion_lm):
+            seen.append(current_modes(model))
+            yield
+            with attention_mode(model, diffusion_lm=not diffusion_lm):  # nested while running
+                seen.append(current_modes(model))
+            seen.append(current_modes(model))
+            yield
+
+    seen_a, seen_b = [], []
+    a = request(False, seen_a)
+    next(a)  # A is suspended inside its causal scope
+    writes.clear()
+    b = request(True, seen_b)
+    with pytest.raises(RuntimeError, match=SUSPENDED):
+        next(b)
+    with pytest.raises(RuntimeError, match=SUSPENDED):
+        with attention_mode(model, diffusion_lm=True):  # plain code on this thread, too
+            pass
+    assert writes == [] and seen_b == []  # refused before any flag changed
+    assert _free_elsewhere(model, wait=False) is False  # other threads still wait
+    next(a)
+    assert seen_a == [(False, False), (True, True), (False, False)]
+    a.close()
+    assert current_modes(model) == (True, False)  # the original, mixed flags
+    assert _free_elsewhere(model, wait=True) is True  # no lock level left behind
+    with attention_mode(model, diffusion_lm=True):
+        assert current_modes(model) == (True, True)
+    assert current_modes(model) == (True, False)
+
+
+def test_nested_scopes_on_one_call_stack():
+    model = _Model(True, False)
+
+    @contextmanager
+    def causal():  # a wrapper generator, resumed by contextlib
+        with attention_mode(model, diffusion_lm=False):
+            yield
+
+    def step(diffusion_lm):  # a prefill or block step inside a request
+        with attention_mode(model, diffusion_lm=diffusion_lm):
+            return current_modes(model)
+
+    with attention_mode(model, diffusion_lm=True):
+        assert step(False) == (False, False)
+        assert current_modes(model) == (True, True)
+        with causal():
+            assert step(True) == (True, True)
+            with causal():
+                assert current_modes(model) == (False, False)
+            model.encoder.layers[1].self_attn.diffusion_lm = True  # a released sampler flip
+            assert step(False) == (False, False)
+            assert current_modes(model) == (False, True)  # the flip comes back
+        assert current_modes(model) == (True, True)
+    assert current_modes(model) == (True, False)
+
+
+def test_exit_stack_entries_nest():
+    model = _Model(True, False)
+
+    def enter_causal(stack):  # returns with its scope still open
+        stack.enter_context(attention_mode(model, diffusion_lm=False))
+
+    with ExitStack() as stack:
+        stack.enter_context(attention_mode(model, diffusion_lm=True))
+        assert current_modes(model) == (True, True)
+        enter_causal(stack)
+        assert current_modes(model) == (False, False)
+        with attention_mode(model, diffusion_lm=True):
+            assert current_modes(model) == (True, True)
+        assert current_modes(model) == (False, False)
+    assert current_modes(model) == (True, False)
+
+
+def test_generators_may_use_scopes_between_yields():
+    model = _Model(True, False)
+
+    def request():
+        for _ in range(2):
+            with attention_mode(model, diffusion_lm=False):
+                modes = current_modes(model)
+            yield modes
+
+    gen = request()
+    assert next(gen) == (False, False)
+    assert current_modes(model) == (True, False)
+    with attention_mode(model, diffusion_lm=True):  # the suspended generator holds no scope
+        assert next(gen) == (False, False)  # its next step nests inside this scope
+        assert current_modes(model) == (True, True)
+    assert current_modes(model) == (True, False)
+    gen.close()
+
+
+def test_exceptions_in_nested_scopes_restore_every_level():
+    model = _Model(True, False)
+    with pytest.raises(ValueError, match="outer"):
+        with attention_mode(model, diffusion_lm=False):
+            with pytest.raises(KeyError):
+                with attention_mode(model, diffusion_lm=True):
+                    with attention_mode(model, diffusion_lm=False):
+                        raise KeyError("inner")
+            assert current_modes(model) == (False, False)
+            with attention_mode(model, diffusion_lm=True):
+                raise ValueError("outer")
+    assert current_modes(model) == (True, False)
+
+    def failing():
+        with attention_mode(model, diffusion_lm=False):
+            yield
+            raise OSError("mid-request")
+
+    gen = failing()
+    next(gen)
+    with pytest.raises(OSError, match="mid-request"):
+        next(gen)
+    assert current_modes(model) == (True, False)
+    with attention_mode(model, diffusion_lm=True):  # no open scope was left behind
+        assert current_modes(model) == (True, True)
+    assert _free_elsewhere(model, wait=True) is True
+
+
+def test_a_scope_closed_first_hands_its_saved_flags_on():
+    model = _Model(True, False)
+
+    def stream():
+        with attention_mode(model, diffusion_lm=True):
+            yield
+            yield
+
+    gen = stream()
+    with attention_mode(model, diffusion_lm=False):
+        next(gen)  # opened inside this scope, then left suspended in its own
+        assert current_modes(model) == (True, True)
+    assert current_modes(model) == (True, True)  # the stream's scope is still open
+    with pytest.raises(RuntimeError, match=SUSPENDED):
+        with attention_mode(model, diffusion_lm=False):
+            pass
+    gen.close()
+    assert current_modes(model) == (True, False)  # the flags from before both scopes
+    assert _free_elsewhere(model, wait=True) is True
+
+
+def test_a_scope_held_across_await_refuses_other_tasks():
+    model = _Model(True)
+
+    async def holder(ready, done):
+        with attention_mode(model, diffusion_lm=False):
+            ready.set()
+            await done.wait()
+            return current_modes(model)
+
+    async def intruder():
+        with attention_mode(model, diffusion_lm=True):
+            return current_modes(model)
+
+    async def main():
+        ready, done = asyncio.Event(), asyncio.Event()
+        task = asyncio.create_task(holder(ready, done))
+        await asyncio.wait_for(ready.wait(), TIMEOUT)
+        with pytest.raises(RuntimeError, match=SUSPENDED):
+            await intruder()
+        done.set()
+        return await asyncio.wait_for(task, TIMEOUT)
+
+    assert asyncio.run(main()) == (False,)
+    assert current_modes(model) == (True,)
 
 
 def test_bad_inputs_fail():

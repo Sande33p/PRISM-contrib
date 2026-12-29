@@ -5,37 +5,81 @@ The released files are never stored in this repository. Point
 configuration files (no weights), and run the tests from an environment with
 the supported transformers version. Otherwise these tests are reported as
 skipped with the blocker named, never as passed.
+
+A native acceptance lane sets ``PRISM_REQUIRE_NEMOTRON_NATIVE=1`` as well:
+then a missing folder or an unsupported runtime fails the test instead of
+skipping it, so the lane cannot pass by skipping.
 """
 
 from __future__ import annotations
 
+import importlib.util
 import os
-from typing import Any
+from typing import Any, NoReturn
 
 import pytest
 from src.backends import nemotron_code
 
 CODE_DIR_ENV = "PRISM_NEMOTRON_CODE_DIR"
+REQUIRE_NATIVE_ENV = "PRISM_REQUIRE_NEMOTRON_NATIVE"
+
+
+def native_required() -> bool:
+    """Return whether ``PRISM_REQUIRE_NEMOTRON_NATIVE`` is ``1`` (unset or ``0`` is off)."""
+    value = os.environ.get(REQUIRE_NATIVE_ENV, "")
+    if value not in ("", "0", "1"):
+        pytest.fail(f"{REQUIRE_NATIVE_ENV} must be 0 or 1, not {value!r}")
+    return value == "1"
+
+
+def _blocked(reason: str) -> NoReturn:
+    """Skip with ``BLOCKED: <reason>``, or fail when the native lane is required."""
+    if native_required():
+        pytest.fail(f"BLOCKED: {reason} ({REQUIRE_NATIVE_ENV}=1 does not allow skipping)")
+    pytest.skip(f"BLOCKED: {reason}")
+
+
+def installed_transformers() -> tuple[int, int] | None:
+    """Return the importable transformers package's major and minor version.
+
+    This reads ``transformers.__version__``, not the package metadata that
+    :func:`nemotron_code.transformers_version` reads, so each checks the other.
+    """
+    if importlib.util.find_spec("transformers") is None:
+        return None
+    import transformers
+
+    major, minor = transformers.__version__.split(".")[:2]
+    return int(major), int(minor)
 
 
 def code_dir_or_skip(*, require_runtime: bool = True) -> str:
     """Return the pinned code folder, or skip with the blocker named.
 
-    ``require_runtime=False`` is for checks that only read the files.
+    ``require_runtime=False`` is for checks that only read the files. With
+    ``PRISM_REQUIRE_NEMOTRON_NATIVE=1`` every blocker fails instead of
+    skipping. A runtime detector that disagrees with the installed package
+    always fails, so a detector bug cannot turn into a BLOCKED skip.
     """
     folder = os.environ.get(CODE_DIR_ENV)
     if not folder:
-        pytest.skip(f"BLOCKED: set {CODE_DIR_ENV} to the pinned Nemotron code folder")
+        _blocked(f"set {CODE_DIR_ENV} to the pinned Nemotron code folder")
     if not require_runtime:
         return folder
-    found = nemotron_code.transformers_version()
-    if found not in nemotron_code.SUPPORTED_TRANSFORMERS:
-        pytest.skip(f"BLOCKED: transformers {found} cannot run the released Nemotron code")
+    installed = installed_transformers()
+    detected = nemotron_code.transformers_version()
+    if detected != installed:
+        pytest.fail(f"the transformers detector found {detected}, but {installed} is installed")
+    if installed not in nemotron_code.SUPPORTED_TRANSFORMERS:
+        _blocked(f"transformers {installed} cannot run the released Nemotron code")
     return folder
 
 
 def released_code_or_skip() -> nemotron_code.ReleasedNemotronCode:
-    """Load the verified released modules, or skip with the blocker named."""
+    """Load the verified released modules, or skip with the blocker named.
+
+    With ``PRISM_REQUIRE_NEMOTRON_NATIVE=1`` it fails instead of skipping.
+    """
     return nemotron_code.load_released_code(code_dir_or_skip())
 
 
