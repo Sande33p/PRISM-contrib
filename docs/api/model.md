@@ -74,6 +74,93 @@ config = ModelConfig.from_preset("prism-olmo3-7b")
 model = UnifiedTransformer(config)
 ```
 
+## Backend metadata contract (version 1)
+
+`src.backends` provides dependency-free metadata/discovery/resolution. It imports
+only the standard library and never constructs a model, imports
+torch/transformers, fetches assets, or contacts a network. `ModelConfig` and
+`UnifiedTransformer` use this resolver to validate and select their existing
+local/HF construction paths.
+
+```python
+from src.backends import describe_backend, list_backends, resolve_backend
+
+list_backends()  # ("local_ar", "hf_ar", "u2_reference", "u2_native")
+describe_backend("u2_native").status  # "planned" (discovery is allowed)
+resolve_backend(required_capabilities=("causal_forward",)).name  # "local_ar"
+resolve_backend(llm_backbone_id="allenai/Olmo-3-7B-Instruct").name  # "hf_ar"
+```
+
+`BackendDescriptor` is frozen, with `name`, `contract_version=1`, immutable
+`frozenset[str]` capabilities, and `status` (`"existing"` or `"planned"`).
+The builtin registry is immutable; `list_backends()` returns its names as a
+tuple in the order shown above. `describe_backend(name)` returns a descriptor.
+
+| Backend | Status | Capabilities |
+|---------|--------|--------------|
+| `local_ar` | existing | `causal_forward` |
+| `hf_ar` | existing | `causal_forward`, `autoregressive_generate` |
+| `u2_reference` | planned | none |
+| `u2_native` | planned | none |
+
+`resolve_backend(*, backend=None, llm_backbone_id=None, contract_version=1,
+required_capabilities=())` returns a descriptor. Default selection follows
+the current `llm_backbone_id` truthiness: `None` or `""` selects local; any
+nonempty string selects HF. It does not validate the model ID or availability.
+Legacy `hf_model_id` is a weight-initialization field, not a selector; presets
+that set only that field still resolve to local. Explicit `hf_ar` requires a
+nonempty backbone ID; explicit `local_ar` with a nonempty ID raises `ValueError`.
+Malformed/unknown selectors, versions other than integer 1 (including `True`),
+and unknown/unsupported capability requests also raise `ValueError`. Capabilities
+are an iterable of names, not a bare string or mapping. Planned U2 resolution
+raises `NotImplementedError` without fallback; malformed or unknown capability
+requests are rejected first.
+
+Local `UnifiedTransformer.generate()` currently returns `None`, so local
+generation is not advertised. This contract makes no modality, structured
+decoder, diffusion, training, quality, or accelerator/XPU validation claims,
+and provides no pretrained U2 functionality.
+
+### Optional runtime selection
+
+`ModelConfig.backend` defaults to `None`, preserving the existing selection from
+`llm_backbone_id`. Set it to `local_ar` or `hf_ar` to require that specific path;
+it must agree with the backbone ID. `backend_contract_version` defaults to
+integer `1`. Both fields are appended to the dataclass, so existing positional
+arguments and configurations without them retain their meaning.
+
+```python
+config = ModelConfig(backend="local_ar", llm_backbone_id=None)
+config = ModelConfig(backend="hf_ar", llm_backbone_id="allenai/Olmo-3-7B-Instruct")
+```
+
+Hydra exposes `model.backend=null` and `model.backend_contract_version=1` as
+shared defaults. For an existing HF preset, the ordinary override
+`model.backend=hf_ar` makes the selection explicit. The training configuration
+builder forwards values without coercion; `true` or `"1"` is not a valid
+contract version. Config validation is repeated at model construction because
+the dataclass is mutable. Invalid, conflicting, or planned backend selections
+fail before model or encoder loading, with no fallback.
+
+The API server, chat UI, and universal evaluator preserve these fields when
+loading saved Hydra configurations and validate them before loading checkpoint
+tensors or tokenizers. Their existing backbone overrides still apply and must
+agree with an explicit selector. A missing API/UI Hydra configuration retains
+its previous defaults; a present but malformed configuration raises an error
+instead of silently discarding the selection. The UI's standalone text
+comparison requires `autoregressive_generate` when a backend is explicitly
+selected. These routes retain their existing serving and evaluation
+capabilities; the selector does not add local generation.
+
+Existing forward/loss code, checkpoint parameter names, output decoders, and
+generation behavior are unchanged. No backend wrapper or persistent descriptor
+is added to the model state, and old checkpoints require no migration. U2
+adapters, new objectives, model assets, and training remain separate work.
+
+An additive [text-reference protocol](reference-text.md) provides an explicitly
+injected runtime boundary and versioned API route for offline contract tests.
+It does not activate the planned U2 selectors or provide a pretrained driver.
+
 ## Decoders
 
 `src/decoders/` — the output side, registered by name in `DECODERS`
