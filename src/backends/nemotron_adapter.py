@@ -157,27 +157,51 @@ def _git_blob_id(data: bytes) -> str:
     return hashlib.sha1(header + data, usedforsecurity=False).hexdigest()
 
 
-def verify_released_tokenizer_files(folder: str | os.PathLike[str]) -> None:
-    """Check that ``folder`` holds the pinned revision's tokenizer files.
+# The tokenizer files a codec is built from; the first two are required.
+_TOKENIZER_FILES = (
+    TOKENIZER_FILE,
+    TOKENIZER_CONFIG_FILE,
+    CHAT_TEMPLATE_FILE,
+    SPECIAL_TOKENS_MAP_FILE,
+)
+
+
+def _read_tokenizer_files(folder: str | os.PathLike[str]) -> dict[str, bytes]:
+    """Read each tokenizer file present in ``folder``, once."""
+    root = Path(folder)
+    found: dict[str, bytes] = {}
+    for name in _TOKENIZER_FILES:
+        path = root / name
+        if path.is_file():
+            found[name] = path.read_bytes()
+    return found
+
+
+def verify_released_tokenizer_files(folder: str | os.PathLike[str]) -> Mapping[str, bytes]:
+    """Read the tokenizer files in ``folder`` once and check them against the pins.
+
+    Build the codec from the returned bytes (:func:`codec_from_files`), never
+    by reading the folder again: a file replaced after this check is then
+    never used.
 
     Args:
         folder: The weights folder.
+
+    Returns:
+        The checked bytes of the four files, by file name (read-only).
 
     Raises:
         FileNotFoundError: If one of the four files is missing.
         ValueError: If a file differs from the pinned revision's.
     """
-    root = Path(folder)
-    found: dict[str, bytes] = {}
+    found = _read_tokenizer_files(folder)
     for name in (*RELEASED_TOKENIZER_SHA256, CHAT_TEMPLATE_FILE):
-        path = root / name
-        if not path.is_file():
+        if name not in found:
             raise FileNotFoundError(
                 f"{BACKEND} tokenizer file {name} is missing from the weights folder; stage "
                 f"the files of {nemotron_code.NEMOTRON_REPO_ID}@{nemotron_code.NEMOTRON_REVISION} "
                 "there first (nothing is downloaded)"
             )
-        found[name] = path.read_bytes()
     changed = [
         name
         for name, expected in RELEASED_TOKENIZER_SHA256.items()
@@ -190,12 +214,14 @@ def verify_released_tokenizer_files(folder: str | os.PathLike[str]) -> None:
             f"{BACKEND} tokenizer files differ from revision "
             f"{nemotron_code.NEMOTRON_REVISION}: {', '.join(changed)}"
         )
+    return MappingProxyType(found)
 
 
 class LocalTokenizerCodec:
     """Native tokenizer and chat template read from a local folder.
 
-    Built by :func:`load_local_codec`. ``digest`` covers every file used.
+    Built by :func:`codec_from_files` or :func:`load_local_codec`. ``digest``
+    covers every file used.
     """
 
     def __init__(
@@ -260,7 +286,8 @@ def load_local_codec(
 
     Reads ``tokenizer.json``, ``tokenizer_config.json`` and the chat template
     (``chat_template.jinja`` or the ``chat_template`` setting), plus
-    ``special_tokens_map.json`` when present. Nothing is fetched.
+    ``special_tokens_map.json`` when present, each once, and builds the codec
+    from those bytes with :func:`codec_from_files`. Nothing is fetched.
 
     Args:
         folder: Local folder holding the tokenizer files.
@@ -274,23 +301,50 @@ def load_local_codec(
         ValueError: If the files are inconsistent, add BOS or EOS on their
             own, or do not match ``expected_digest``.
     """
+    return codec_from_files(_read_tokenizer_files(folder), expected_digest=expected_digest)
+
+
+def codec_from_files(
+    files: Mapping[str, bytes], *, expected_digest: str | None = None
+) -> LocalTokenizerCodec:
+    """Build the native tokenizer and chat template from file contents.
+
+    Nothing is read from disk: the digest, the optional ``expected_digest``
+    check and the codec all use the given bytes, for example the snapshot
+    :func:`verify_released_tokenizer_files` returns.
+
+    Args:
+        files: Tokenizer file name to contents; ``tokenizer.json`` and
+            ``tokenizer_config.json`` are required.
+        expected_digest: ``sha256:<hex>`` the files must hash to, or None.
+
+    Returns:
+        The codec; its ``digest`` covers every file given.
+
+    Raises:
+        FileNotFoundError: If a required file is missing.
+        TypeError: If a file's contents are not ``bytes``.
+        ValueError: If a name is not a tokenizer file, the files are
+            inconsistent, add BOS or EOS on their own, or do not match
+            ``expected_digest``.
+    """
     from importlib import import_module
 
     # By name, as u2_text_tokenizer does: mypy takes the repository's
     # tokenizers/ folder for the package.
     Tokenizer = import_module("tokenizers").Tokenizer
 
-    root = Path(folder)
+    unknown = sorted(str(name) for name in files if name not in _TOKENIZER_FILES)
+    if unknown:
+        raise ValueError(f"not {BACKEND} tokenizer files: {', '.join(unknown)}")
     blobs: dict[str, bytes] = {}
-    for name in (
-        TOKENIZER_FILE,
-        TOKENIZER_CONFIG_FILE,
-        CHAT_TEMPLATE_FILE,
-        SPECIAL_TOKENS_MAP_FILE,
-    ):
-        path = root / name
-        if path.is_file():
-            blobs[name] = path.read_bytes()
+    for name in _TOKENIZER_FILES:
+        if name in files:
+            data = files[name]
+            # Immutable bytes: the digest and the codec see the same contents.
+            if not isinstance(data, bytes):
+                raise TypeError(f"{BACKEND} tokenizer file {name} must be given as bytes")
+            blobs[name] = data
         elif name in (TOKENIZER_FILE, TOKENIZER_CONFIG_FILE):
             raise FileNotFoundError(
                 f"{BACKEND} tokenizer file {name} is missing from the weights folder; "
@@ -453,6 +507,189 @@ def implementation_digest() -> str:
         "prism": {name: _sha256((here / name).read_bytes()) for name in _IMPLEMENTATION_FILES},
     }
     return _digest_of(record)
+
+
+# Version of the run record's field set: bump it when a field is added,
+# removed or changes meaning.
+RUN_IDENTITY_VERSION = 1
+# Distributions whose installed versions the run record names.
+ENVIRONMENT_PACKAGES = (
+    "torch",
+    "transformers",
+    "tokenizers",
+    "safetensors",
+    "huggingface-hub",
+    "jinja2",
+)
+# The transformers-5 overlay, relative to the repository root.
+OVERLAY_REQUIREMENTS = "requirements/nemotron-tf5.nodeps.txt"
+_REPOSITORY = Path(__file__).resolve().parents[2]
+_PRESET_FOLDER = _REPOSITORY / "src" / "conf" / "model"
+
+
+def _canonical_json(value: Any) -> str:
+    """Sorted keys, no spaces, ASCII only, finite numbers only."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), allow_nan=False)
+
+
+def _json_digest(value: Any) -> str:
+    return "sha256:" + _sha256(_canonical_json(value).encode("ascii"))
+
+
+def _file_digest(path: Path) -> str | None:
+    return "sha256:" + _sha256(path.read_bytes()) if path.is_file() else None
+
+
+def effective_options(options: NemotronOptions) -> dict[str, Any]:
+    """Return the resolved settings that change what a run computes.
+
+    Each value is coerced to its JSON type, so equal settings compare equal
+    however they were written. The two folders and the ``tokenizer_digest``
+    pin are left out: a path names a machine, not a setting, and the backend
+    identity records what they hold (the code, configuration and tokenizer
+    files by hash, the weights by revision and shape).
+
+    Args:
+        options: Parsed ``backend_options``.
+
+    Returns:
+        A JSON-ready mapping.
+    """
+    sampling = options.sampling
+    return {
+        "policy": str(options.policy),
+        "precision": str(options.precision),
+        "eps": float(options.eps),
+        "diffusion_coefficient": float(options.diffusion_coefficient),
+        "sampling": {
+            "block_length": int(sampling.block_length),
+            "threshold": float(sampling.threshold),
+            "temperature": float(sampling.temperature),
+            "causal_context": bool(sampling.causal_context),
+            "use_cache": bool(sampling.use_cache),
+        },
+        "max_sequence_rows": int(options.max_sequence_rows),
+        "max_new_tokens": int(options.max_new_tokens),
+    }
+
+
+def _package_version(name: str) -> str | None:
+    """Return the installed version of distribution ``name``, or None."""
+    from importlib import metadata
+
+    try:
+        return metadata.version(name)
+    except metadata.PackageNotFoundError:
+        return None
+
+
+def environment_manifest() -> dict[str, Any]:
+    """Return this process's Python and package versions and the overlay file's digest.
+
+    Versions come from package metadata, so nothing is imported. A missing
+    package or overlay file is recorded as None.
+
+    Returns:
+        A JSON-ready mapping.
+    """
+    import platform
+
+    return {
+        "python": platform.python_version(),
+        "packages": {name: _package_version(name) for name in ENVIRONMENT_PACKAGES},
+        "overlay": {
+            "path": OVERLAY_REQUIREMENTS,
+            "digest": _file_digest(_REPOSITORY / OVERLAY_REQUIREMENTS),
+        },
+    }
+
+
+def preset_digest(preset: str) -> str | None:
+    """Return ``sha256:<hex>`` of the preset file ``src/conf/model/<preset>.yaml``.
+
+    Returns None if ``preset`` is not a plain file stem or names no file.
+    """
+    if not preset or preset.startswith(".") or Path(preset).name != preset:
+        return None
+    return _file_digest(_PRESET_FOLDER / f"{preset}.yaml")
+
+
+@dataclass(frozen=True)
+class NemotronRunIdentity:
+    """Versioned run record that links to a backend identity.
+
+    :class:`~src.backends.execution.BackendIdentity` names the revision and
+    hashes the code, configuration and tokenizer files. This record embeds
+    that identity and its digest and adds what it leaves out: the resolved
+    options (:func:`effective_options`), the preset file's digest and the
+    environment manifest (:func:`environment_manifest`). Build it with
+    :func:`run_identity`. Per-request sampler overrides
+    (``GenerationOptions.native``) are not part of a run; record them with
+    each request.
+
+    Attributes:
+        payload: The record as canonical JSON (sorted keys, no spaces).
+    """
+
+    payload: str
+
+    def __post_init__(self) -> None:
+        """Reject a payload that is not a canonical record of this version."""
+        try:
+            record = json.loads(self.payload)
+        except (TypeError, ValueError) as error:
+            raise ValueError("a run identity payload must be JSON text") from error
+        if not isinstance(record, dict) or _canonical_json(record) != self.payload:
+            raise ValueError("a run identity payload must be one canonical JSON object")
+        version = record.get("run_identity_version")
+        if type(version) is not int or version != RUN_IDENTITY_VERSION:
+            raise ValueError(f"a run identity payload must be version {RUN_IDENTITY_VERSION}")
+
+    @property
+    def digest(self) -> str:
+        """``sha256:<hex>`` of ``payload``."""
+        return "sha256:" + _sha256(self.payload.encode("ascii"))
+
+    def as_dict(self) -> dict[str, Any]:
+        """Return a new copy of the record."""
+        record: dict[str, Any] = json.loads(self.payload)
+        return record
+
+
+def run_identity(
+    identity: BackendIdentity,
+    options: NemotronOptions,
+    *,
+    environment: Mapping[str, Any] | None = None,
+) -> NemotronRunIdentity:
+    """Return the run record of a backend with ``identity`` and ``options``.
+
+    Args:
+        identity: The backend identity the record links to; its ``preset``
+            names the preset file whose digest is recorded.
+        options: The backend's parsed options.
+        environment: The manifest to record, or None for this process's
+            (:func:`environment_manifest`).
+
+    Returns:
+        The record; equal inputs give the same payload and digest.
+
+    Raises:
+        TypeError: If ``environment`` holds a value JSON cannot represent.
+        ValueError: If a value is not finite.
+    """
+    linked = asdict(identity)
+    manifest = environment_manifest() if environment is None else dict(environment)
+    record = {
+        "run_identity_version": RUN_IDENTITY_VERSION,
+        "backend_identity": linked,
+        "backend_identity_digest": _json_digest(linked),
+        "options": effective_options(options),
+        "preset_digest": preset_digest(identity.preset),
+        "environment": manifest,
+        "environment_digest": _json_digest(manifest),
+    }
+    return NemotronRunIdentity(_canonical_json(record))
 
 
 def _param_dtype(options: NemotronOptions, dtype: torch.dtype | None) -> torch.dtype:
@@ -647,6 +884,8 @@ class NemotronDiffusionBackend:
             mask_token_id=MASK_TOKEN_ID,
             eos_token_ids=(EOS_TOKEN_ID,),
         )
+        # Links to the identity and adds the options, preset and environment.
+        self.run_identity = run_identity(self.identity, options)
         self.capabilities = BackendCapabilities(describe_backend(BACKEND).capabilities)
 
     # ------------------------------------------------------------------ text
@@ -1320,8 +1559,9 @@ def create_backend(
     """
     code, config, param_dtype = _build(options, preset=preset, dtype=dtype)
     weights_dir = _required_folder(options.weights_dir, "weights_dir", WEIGHTS_DIR_ENV)
-    verify_released_tokenizer_files(weights_dir)
-    codec = load_local_codec(weights_dir, expected_digest=options.tokenizer_digest)
+    # One read: the pins, the optional digest and the codec use the same bytes.
+    files = verify_released_tokenizer_files(weights_dir)
+    codec = codec_from_files(files, expected_digest=options.tokenizer_digest)
     target = torch.device(device) if device is not None else None
     model = load_local_model(code, config, weights_dir, dtype=param_dtype, device=target)
     return NemotronDiffusionBackend(
@@ -1369,24 +1609,33 @@ __all__ = (
     "ARCHITECTURE",
     "BOS_TOKEN_ID",
     "CONTROL_TOKENS",
+    "ENVIRONMENT_PACKAGES",
     "EOS_TOKEN_ID",
     "IGNORE_INDEX",
     "MASK_TOKEN_ID",
     "MODEL_TYPE",
+    "OVERLAY_REQUIREMENTS",
     "RELEASED_CHAT_TEMPLATE_GIT_BLOB",
     "RELEASED_SHAPE",
     "RELEASED_TOKENIZER_SHA256",
     "RELEASED_TOKENS",
+    "RUN_IDENTITY_VERSION",
     "CompactSequence",
     "LocalTokenizerCodec",
     "MaskDraw",
     "NemotronDiffusionBackend",
     "NemotronPayload",
+    "NemotronRunIdentity",
     "TextCodec",
+    "codec_from_files",
     "create_backend",
+    "effective_options",
+    "environment_manifest",
     "implementation_digest",
     "load_local_codec",
     "load_local_model",
+    "preset_digest",
+    "run_identity",
     "verify_codec",
     "verify_released_config",
     "verify_released_tokenizer_files",

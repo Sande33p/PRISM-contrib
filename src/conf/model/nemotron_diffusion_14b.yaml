@@ -22,8 +22,9 @@ freeze_encoders: true
 backend_options:
   code_dir: ${oc.env:PRISM_NEMOTRON_CODE_DIR,null}
   weights_dir: ${oc.env:PRISM_NEMOTRON_WEIGHTS_DIR,null}
-  # Optional extra pin: the combined digest the run identity records
-  # (sha256:<64 hex>); the tokenizer files are checked either way.
+  # Optional extra pin: the combined tokenizer digest the identity records
+  # (sha256:<64 hex>). The files are read once and checked against the
+  # revision's pins either way; this pin is checked on the same bytes.
   tokenizer_digest: null
   precision: bfloat16
   policy: nemotron_masked_alignment

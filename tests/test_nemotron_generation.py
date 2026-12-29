@@ -351,7 +351,8 @@ def strict_bound_report(pairs, *, rtol, atol):
         residual = (got - want).abs()
         bound = atol + rtol * want.abs()
         ratio = residual / bound
-        mismatches += int((residual > bound).sum())
+        # A NaN or infinite residual is never within its bound.
+        mismatches += int((~torch.isfinite(residual) | (residual > bound)).sum())
         elements += residual.numel()
         for key, values in (("max_residual", residual), ("max_residual_over_bound", ratio)):
             index = int(values.argmax())
@@ -372,6 +373,21 @@ def strict_bound_report(pairs, *, rtol, atol):
         "elements": elements,
         **worst,
     }
+
+
+def test_the_strict_bound_report_fails_on_non_finite_values():
+    inf, nan = float("inf"), float("nan")
+    finite = torch.tensor([1.0, 2.0])
+    assert strict_bound_report([("x", finite, finite.clone())], **TOL)["verdict"] == "PASS"
+    for got, want, mismatches in (
+        ([nan, 2.0], [1.0, 2.0], 1),
+        ([inf, 2.0], [1.0, 2.0], 1),
+        ([1.0, 2.0], [1.0, inf], 1),
+        ([inf, -inf], [inf, -inf], 2),
+        ([nan, nan], [nan, nan], 2),
+    ):
+        report = strict_bound_report([("x", torch.tensor(got), torch.tensor(want))], **TOL)
+        assert (report["verdict"], report["mismatches"]) == ("FAIL", mismatches), (got, want)
 
 
 @pytest.mark.parametrize("dtype", [torch.float32, torch.float64], ids=["fp32", "fp64"])

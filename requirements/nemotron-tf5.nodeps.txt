@@ -22,10 +22,13 @@
 # --no-deps installs only these three. Their other requirements must already
 # be present, for example typer-slim and tokenizers>=0.22.0,<=0.23.0 for
 # transformers 5.0.0, and httpx and click>=8.4.2 for huggingface-hub 1.32.0.
-# Run `uv pip check` afterwards.
+# Then run `python -m pip check` with the environment's Python. In a venv that
+# sees the frameworks module's packages, do not use `uv pip check`: it reads
+# only the venv's own packages. docs/models/nemotron-diffusion.md lists the
+# lines to expect on Aurora.
 #
 # On Aurora's frameworks/2025.3.1, keep the module's click 8.3.1: its spin 0.17
-# needs click<8.4. `uv pip check` then reports huggingface-hub's click>=8.4.2 as
+# needs click<8.4. The check then reports huggingface-hub's click>=8.4.2 as
 # unmet. Only the hub's `hf` command line needs it, and the backend reads local
 # folders without that command line.
 #

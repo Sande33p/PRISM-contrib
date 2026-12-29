@@ -15,6 +15,7 @@ from pathlib import Path
 import pytest
 from src.backends import nemotron_code
 from src.backends.nemotron_options import NemotronOptions
+from tests.nemotron_tiny import blocked, expect_blocked
 
 pytestmark = pytest.mark.unit
 ROOT = Path(__file__).resolve().parents[1]
@@ -82,17 +83,33 @@ def test_the_default_ci_stack_keeps_transformers_4():
     assert version.split(".")[0] == "4", f"requirements/ci.txt pins transformers {version}"
 
 
-def test_installed_overlay_packages_match_the_overlay():
+def _overlay_environment_or_blocked() -> None:
+    """Return in the overlay's environment; otherwise BLOCKED (fails in the native lane)."""
     found = nemotron_code.transformers_version()
     if found not in nemotron_code.SUPPORTED_TRANSFORMERS:
         shown = ".".join(map(str, found)) if found else "none"
-        pytest.skip(
-            "BLOCKED: runs only in the transformers-5 environment the overlay describes "
+        blocked(
+            "runs only in the transformers-5 environment the overlay describes "
             f"(found transformers {shown})"
         )
+
+
+def test_installed_overlay_packages_match_the_overlay():
+    _overlay_environment_or_blocked()
     pins = _pins(OVERLAY)
     installed = {name: importlib.metadata.version(name) for name in pins}
     assert installed == pins
+
+
+@pytest.mark.parametrize(("found", "shown"), [((4, 57), "4.57"), (None, "none")])
+def test_outside_the_overlay_environment_the_check_is_blocked(monkeypatch, found, shown):
+    monkeypatch.setattr(nemotron_code, "transformers_version", lambda: found)
+    expect_blocked(
+        monkeypatch,
+        test_installed_overlay_packages_match_the_overlay,
+        "runs only in the transformers-5 environment the overlay describes "
+        f"(found transformers {shown})",
+    )
 
 
 def test_named_repository_files_exist():
