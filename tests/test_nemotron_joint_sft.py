@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import dataclasses
 import functools
+from types import SimpleNamespace
 
 import pytest
 import torch
@@ -584,18 +585,16 @@ def eager_released_block_diff(code, monkeypatch):
     )
 
 
-@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
-def test_numerators_match_released_block_diff_branch_on_shared_layout(code, monkeypatch, dtype):
+def block_diff_pair(code, monkeypatch, dtype):
+    """Run the code under test and the released ``block_diff`` branch on one shared layout.
+
+    The answer starts on a block boundary, every row is a token, and
+    ``2 * length <= 64``, so the released query-scale positions stay at scale 1.
+    """
     eager_released_block_diff(code, monkeypatch)
     model = tiny_model(code, seed=0).to(dtype)
     released = tiny_model(code, seed=0, dlm_paradigm="block_diff").to(dtype)
     released.load_state_dict(model.state_dict())
-    tol = TOL if dtype == torch.float32 else TOL64
-    # Measured FP32 gradient gap: 3.3e-6 absolute at most (largest entry 12.5), from
-    # flex versus SDPA summation order; the FP64 gap is 2.7e-15, so it is rounding.
-    grad_tol = {"rtol": 1e-5, "atol": 1e-5} if dtype == torch.float32 else TOL64
-    # Shared layout: the answer starts on a block boundary, every row is a token,
-    # and 2 * length <= 64, so the released query-scale positions stay at scale 1.
     case = aligned_case(model)
     ids, length = case.targets, case.targets.shape[0]
     answer = torch.zeros(length, dtype=torch.bool)
@@ -607,12 +606,88 @@ def test_numerators_match_released_block_diff_branch_on_shared_layout(code, monk
         masked_indices=case.masked[None].clone(),
         p_mask=probability.expand(1, length).clone(),
     )
-    released_sum, released_count = output.loss
     sequence = case.sequence(embeds=model.encoder.embed_tokens(ids))
     record = case.record()
     causal, diffusion = jsft.joint_sft_terms(
         model, [sequence], block_length=BLOCK, mask_token_id=MASK_ID, corruption=[record]
     )
+    return SimpleNamespace(
+        model=model,
+        released=released,
+        case=case,
+        length=length,
+        output=output,
+        sequence=sequence,
+        record=record,
+        causal=causal,
+        diffusion=diffusion,
+    )
+
+
+def block_diff_gradients(pair):
+    """Return ``(name, ours, released)`` for the gradient of every parameter."""
+    names = [name for name, _ in pair.model.named_parameters()]
+    assert [name for name, _ in pair.released.named_parameters()] == names
+    released_sum, _ = pair.output.loss
+    ours = torch.autograd.grad(
+        pair.causal.loss_sum + pair.diffusion.loss_sum, list(pair.model.parameters())
+    )
+    theirs = torch.autograd.grad(released_sum, list(pair.released.parameters()))
+    return list(zip(names, ours, theirs, strict=True))
+
+
+def strict_bound_report(pairs, *, rtol, atol):
+    """Compare ``(name, candidate, reference)`` tensors with ``atol + rtol * |reference|``.
+
+    Returns what a supplemental (non-gating) comparison reports: the verdict,
+    the mismatch count, the largest residual with the reference and candidate
+    at that entry, and the entry furthest over (or nearest to) its bound.
+    """
+    mismatches = elements = 0
+    worst = {}
+    for name, got, want in pairs:
+        got, want = got.detach().double(), want.detach().double()
+        residual = (got - want).abs()
+        bound = atol + rtol * want.abs()
+        ratio = residual / bound
+        mismatches += int((residual > bound).sum())
+        elements += residual.numel()
+        for key, values in (("max_residual", residual), ("max_residual_over_bound", ratio)):
+            index = int(values.argmax())
+            value = float(values.flatten()[index])
+            if key not in worst or value > worst[key][key]:
+                where = torch.unravel_index(torch.tensor(index), values.shape)
+                worst[key] = {
+                    key: value,
+                    "at": f"{name}[{', '.join(str(int(i)) for i in where)}]",
+                    "residual": float(residual.flatten()[index]),
+                    "reference": float(want.flatten()[index]),
+                    "candidate": float(got.flatten()[index]),
+                }
+    return {
+        "bound": f"rtol={rtol:g}, atol={atol:g}",
+        "verdict": "PASS" if mismatches == 0 else "FAIL",
+        "mismatches": mismatches,
+        "elements": elements,
+        **worst,
+    }
+
+
+@pytest.mark.parametrize("dtype", [torch.float32, torch.float64])
+def test_numerators_match_released_block_diff_branch_on_shared_layout(code, monkeypatch, dtype):
+    """Losses and logits; the parameter gradients are checked by the two tests below.
+
+    The gating gradient check is
+    ``test_parameter_gradients_match_released_block_diff_branch_in_fp64``;
+    ``test_fp32_parameter_gradients_against_released_block_diff_supplemental``
+    is a non-gating diagnostic.
+    """
+    pair = block_diff_pair(code, monkeypatch, dtype)
+    model, released, case, output = pair.model, pair.released, pair.case, pair.output
+    causal, diffusion, length = pair.causal, pair.diffusion, pair.length
+    sequence, record = pair.sequence, pair.record
+    tol = TOL if dtype == torch.float32 else TOL64
+    released_sum, released_count = output.loss
     torch.testing.assert_close(causal.loss_sum + diffusion.loss_sum, released_sum, **tol)
     # The released attribute divides a Python float by an integer tensor: always float32.
     torch.testing.assert_close(diffusion.loss_sum.item(), released.loss_diffusion.item() * 7, **TOL)
@@ -627,10 +702,53 @@ def test_numerators_match_released_block_diff_branch_on_shared_layout(code, monk
     torch.testing.assert_close(noisy, output.logits[0, case.start : case.end], **tol)
     clean = model.diffusion_head(states.clean_hidden[case.start - 1 : case.end - 1])
     torch.testing.assert_close(clean, output.causal_logits[case.start - 1 : case.end - 1], **tol)
-    ours = torch.autograd.grad(causal.loss_sum + diffusion.loss_sum, list(model.parameters()))
-    theirs = torch.autograd.grad(released_sum, list(released.parameters()))
-    for got, want in zip(ours, theirs, strict=True):
-        torch.testing.assert_close(got, want, **grad_tol)
+
+
+def test_parameter_gradients_match_released_block_diff_branch_in_fp64(code, monkeypatch):
+    """GATING gradient check: every parameter gradient, in FP64, within ``TOL64``.
+
+    ``TOL64`` (rtol=1e-10, atol=1e-12) is tighter than the P0.1 bounds
+    (rtol=1e-5, atol=1e-6). FP64 removes the float32 rounding of flex versus
+    SDPA summation order (measured FP64 gap: 2.7e-15 at most), so any real
+    difference in the objective's gradients fails here.
+    """
+    pair = block_diff_pair(code, monkeypatch, torch.float64)
+    for name, got, want in block_diff_gradients(pair):
+        torch.testing.assert_close(
+            got, want, **TOL64, msg=lambda text, name=name: f"{name}: {text}"
+        )
+
+
+# A drift guard for the supplemental FP32 diagnostic below; not a P0.1 bound.
+FP32_GRADIENT_ENVELOPE = {"rtol": 1e-5, "atol": 1e-5}
+
+
+def test_fp32_parameter_gradients_against_released_block_diff_supplemental(
+    code, monkeypatch, record_property
+):
+    """SUPPLEMENTAL, NON-GATING: FP32 parameter gradients against the released branch.
+
+    Not P0.1 evidence: the gating gradient check is
+    ``test_parameter_gradients_match_released_block_diff_branch_in_fp64``.
+    In FP32, flex versus SDPA summation order moves gradients by rounding.
+    Measured: 1 of 78,144 entries is over the strict P0.1 bound, an
+    ``encoder.embed_tokens.weight`` entry of row 100 with residual 1.19e-6
+    against a bound of 1.11e-6 (reference 0.0112). The largest residual,
+    3.3e-6, is where the reference is -7.2, inside its bound. The test records
+    that strict-bound report (verdict, mismatch count, largest residual with
+    the reference there) as the ``supplemental_fp32_gradients`` property and
+    prints it (see it with ``-rP`` or ``--junitxml``). It asserts only the
+    drift envelope ``FP32_GRADIENT_ENVELOPE``, so a gross FP32-only regression
+    still fails.
+    """
+    gradients = block_diff_gradients(block_diff_pair(code, monkeypatch, torch.float32))
+    report = strict_bound_report(gradients, **TOL)
+    record_property("supplemental_fp32_gradients", report)
+    print(f"SUPPLEMENTAL (non-gating) FP32 gradients vs released block_diff: {report}")
+    for name, got, want in gradients:
+        torch.testing.assert_close(
+            got, want, **FP32_GRADIENT_ENVELOPE, msg=lambda text, name=name: f"{name}: {text}"
+        )
 
 
 def released_rule(code, monkeypatch, total: int) -> torch.Tensor:
