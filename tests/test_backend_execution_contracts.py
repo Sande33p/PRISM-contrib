@@ -372,10 +372,11 @@ def test_factory_rejects_non_factory_and_planned_backends():
                 factory.parse_backend_options(name, {})
 
 
-def test_factory_builds_only_the_selected_adapter(u2_available):
+def test_factory_builds_only_the_selected_adapter(u2_available, monkeypatch):
     calls, _ = u2_available
-    sys.modules.pop("src.backends.nemotron_adapter", None)
-    sys.modules.pop("src.backends.nemotron_options", None)
+    # Restored afterwards: other tests hold these module objects and patch them.
+    monkeypatch.delitem(sys.modules, "src.backends.nemotron_adapter", raising=False)
+    monkeypatch.delitem(sys.modules, "src.backends.nemotron_options", raising=False)
     # Values that differ from every default, so a dropped or swapped argument shows.
     device, dtype = torch.device("meta"), torch.float64
     built = factory.create_language_backend(
@@ -430,10 +431,13 @@ def test_model_config_backend_options(u2_available):
         ModelConfig(backend="u2_native", llm_backbone_id="fixture/model")
 
 
-def test_model_config_planned_factory_backend_has_no_fallback():
+def test_model_config_implemented_factory_backend_parses_strictly():
     from src.config import ModelConfig
 
-    if capabilities.describe_backend("nemotron_diffusion").status != "planned":
-        pytest.skip("nemotron_diffusion is implemented on this branch")
-    with pytest.raises(NotImplementedError, match="no fallback"):
-        ModelConfig(backend="nemotron_diffusion", backend_options={})
+    assert capabilities.describe_backend("nemotron_diffusion").status == "existing"
+    config = ModelConfig(backend="nemotron_diffusion", backend_options={})
+    assert config.backend_options == {}
+    with pytest.raises(ValueError, match="unknown nemotron_diffusion option 'bogus'"):
+        ModelConfig(backend="nemotron_diffusion", backend_options={"bogus": 1})
+    with pytest.raises(ValueError, match="conflicts with a nonempty llm_backbone_id"):
+        ModelConfig(backend="nemotron_diffusion", llm_backbone_id="fixture/model")

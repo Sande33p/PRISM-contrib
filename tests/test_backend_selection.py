@@ -8,10 +8,11 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
+import yaml
 from hydra import compose, initialize_config_dir
 from hydra.errors import ConfigCompositionException
 from omegaconf import OmegaConf
-from src.backends import resolve_backend
+from src.backends import has_execution_factory, list_backends, resolve_backend
 from src.config import ModelConfig
 from src.model import UnifiedTransformer
 
@@ -262,20 +263,54 @@ def test_ar_selections_reject_adapter_backend_settings(monkeypatch, loaders, sel
     loaders.encoder.assert_not_called()
 
 
+def _declared_backend(path):
+    """Return the ``backend`` a model preset declares, or None when it declares none."""
+    return (yaml.safe_load(path.read_text(encoding="utf-8")) or {}).get("backend")
+
+
+# Every model preset, partitioned by the backend it declares. Legacy presets
+# declare none and keep the shared null default (the AR selection follows
+# backbone_id); factory presets name an adapter-built backend. A preset that
+# fits neither cohort, for example one declaring an AR backend, fails
+# test_preset_cohorts_cover_every_model_preset instead of escaping both.
+PRESET_FILES = sorted((CONF / "model").glob("*.yaml"))
+DECLARED_BACKENDS = {path.stem: _declared_backend(path) for path in PRESET_FILES}
+FACTORY_BACKENDS = frozenset(name for name in list_backends() if has_execution_factory(name))
+LEGACY_PRESETS = [stem for stem, declared in DECLARED_BACKENDS.items() if declared is None]
+FACTORY_PRESETS = [
+    stem
+    for stem, declared in DECLARED_BACKENDS.items()
+    if isinstance(declared, str) and declared in FACTORY_BACKENDS
+]
+
+
+def test_preset_cohorts_cover_every_model_preset():
+    assert len(PRESET_FILES) == len(DECLARED_BACKENDS) > 0
+    assert not set(LEGACY_PRESETS) & set(FACTORY_PRESETS)
+    uncovered = {
+        stem: declared
+        for stem, declared in DECLARED_BACKENDS.items()
+        if stem not in LEGACY_PRESETS and stem not in FACTORY_PRESETS
+    }
+    assert not uncovered, f"model presets in neither cohort: {uncovered}"
+    assert len(LEGACY_PRESETS) + len(FACTORY_PRESETS) == len(PRESET_FILES)
+    assert "nemotron_diffusion_14b" in FACTORY_PRESETS
+
+
 @pytest.mark.parametrize(
     "preset",
     [
         pytest.param(
-            path.stem,
+            stem,
             marks=pytest.mark.xfail(
                 strict=True,
                 raises=ConfigCompositionException,
                 reason="Existing AuroraGPT preset has unquoted <project> in an oc.env default",
             ),
         )
-        if path.stem == "prism_auroragpt_2b"
-        else path.stem
-        for path in sorted((CONF / "model").glob("*.yaml"))
+        if stem == "prism_auroragpt_2b"
+        else stem
+        for stem in LEGACY_PRESETS
     ],
 )
 def test_existing_hydra_presets_accept_shared_backend_defaults_and_overrides(preset):
@@ -298,6 +333,58 @@ def test_existing_hydra_presets_accept_shared_backend_defaults_and_overrides(pre
     after = OmegaConf.to_container(explicit.model, resolve=False)
     assert after == {**before, "backend": "hf_ar"}
     assert legacy.model.backbone_id
+
+
+@pytest.mark.parametrize("preset", FACTORY_PRESETS)
+def test_factory_presets_declare_their_backend_preset_id_and_options(preset):
+    from src.backends.factory import parse_backend_options
+    from src.train import build_model_config
+
+    with initialize_config_dir(version_base=None, config_dir=str(CONF)):
+        cfg = compose(config_name="config", overrides=[f"model={preset}"])
+        overridden = compose(
+            config_name="config", overrides=[f"model={preset}", "model.backend=hf_ar"]
+        )
+    declared = DECLARED_BACKENDS[preset]
+
+    # An explicit adapter-built backend and the preset's own identity.
+    assert cfg.model.backend == declared
+    assert has_execution_factory(cfg.model.backend)
+    assert cfg.model.backend_contract_version == 1
+    assert cfg.model.preset == preset
+    selected = resolve_backend(
+        backend=cfg.model.backend,
+        llm_backbone_id=cfg.model.backbone_id,
+        contract_version=cfg.model.backend_contract_version,
+    )
+    assert selected.name == declared
+
+    # The preset carries backend-owned options that parse strictly for it.
+    options = OmegaConf.to_container(cfg.model.backend_options, resolve=True)
+    assert isinstance(options, dict) and options
+    parse_backend_options(declared, options, contract_version=1)
+
+    # No AR backbone or tokenizer assumptions, and no AR-only settings.
+    assert cfg.model.backbone_id is None
+    assert cfg.model.get("tokenizer_id") is None
+    assert not cfg.model.get("hf_model_id")
+    assert not cfg.model.get("trainable_token_ids")
+    assert not cfg.training.get("text_dropout", 0.0)
+
+    config = build_model_config(cfg)
+    assert config.backend == declared
+    assert config.backend_contract_version == 1
+    assert config.backend_preset == preset
+    assert config.backend_options == options
+    assert config.llm_backbone_id is None
+    assert config.llm_tokenizer_id is None
+    assert not config.hf_model_id
+    assert not config.trainable_token_ids
+    assert not config.text_dropout
+
+    # The shared AR override cannot turn a factory preset into an AR model.
+    with pytest.raises(ValueError, match="requires"):
+        build_model_config(overridden)
 
 
 def _training_tree(**model_fields):

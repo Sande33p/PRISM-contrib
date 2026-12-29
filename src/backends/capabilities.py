@@ -65,7 +65,7 @@ _BACKENDS: Mapping[str, BackendDescriptor] = MappingProxyType(
         "nemotron_diffusion": BackendDescriptor(
             "nemotron_diffusion",
             capabilities=_NEMOTRON_DIFFUSION_CAPABILITIES,
-            status="planned",
+            status="existing",
         ),
     }
 )
