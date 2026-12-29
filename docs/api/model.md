@@ -85,7 +85,8 @@ local/HF construction paths.
 ```python
 from src.backends import describe_backend, list_backends, resolve_backend
 
-list_backends()  # ("local_ar", "hf_ar", "u2_reference", "u2_native")
+list_backends()
+# ("local_ar", "hf_ar", "u2_reference", "u2_native", "nemotron_diffusion")
 describe_backend("u2_native").status  # "planned" (discovery is allowed)
 resolve_backend(required_capabilities=("causal_forward",)).name  # "local_ar"
 resolve_backend(llm_backbone_id="allenai/Olmo-3-7B-Instruct").name  # "hf_ar"
@@ -102,6 +103,7 @@ tuple in the order shown above. `describe_backend(name)` returns a descriptor.
 | `hf_ar` | existing | `causal_forward`, `autoregressive_generate` |
 | `u2_reference` | planned | none |
 | `u2_native` | planned | none |
+| `nemotron_diffusion` | existing | `block_diffusion_generate`, `causal_diagnostic_generate`, `clean_context_states`, `joint_causal_diffusion_loss`, `masked_diffusion_loss` |
 
 `resolve_backend(*, backend=None, llm_backbone_id=None, contract_version=1,
 required_capabilities=())` returns a descriptor. Default selection follows
@@ -156,6 +158,15 @@ Existing forward/loss code, checkpoint parameter names, output decoders, and
 generation behavior are unchanged. No backend wrapper or persistent descriptor
 is added to the model state, and old checkpoints require no migration. U2
 adapters, new objectives, model assets, and training remain separate work.
+
+`nemotron_diffusion` is an adapter backend instead. It needs `model.preset`
+(the `nemotron_diffusion_14b` model config sets both fields) and refuses the
+AR-only settings `hf_model_id`, `llm_tokenizer_id`, `trainable_token_ids` and
+`text_dropout`. `UnifiedTransformer` then builds no AR backbone or text
+encoder: it registers the adapter's module as `language_backend` (its
+parameters carry that state-dict prefix), and `forward()`, `generate()` and
+structured outputs go through the adapter. See
+[Nemotron diffusion](../models/nemotron-diffusion.md).
 
 An additive [text-reference protocol](reference-text.md) provides an explicitly
 injected runtime boundary and versioned API route for offline contract tests.

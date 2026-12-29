@@ -1,0 +1,49 @@
+# Nemotron-Labs-Diffusion-14B text backbone (bidirectional masked diffusion),
+# built by the nemotron_diffusion adapter from local folders only. Nothing is
+# downloaded: stage the pinned revision first (see docs/models/nemotron-diffusion.md).
+#
+# Asset folders come from the environment and stay null when unset:
+#   PRISM_NEMOTRON_CODE_DIR     pinned released code and JSON files
+#   PRISM_NEMOTRON_WEIGHTS_DIR  pinned model.safetensors plus the four tokenizer
+#                               files (checked against the pinned revision)
+#
+# Run from the transformers 5.0 environment (requirements/nemotron-tf5.nodeps.txt);
+# the default AR stack cannot load the released code.
+
+preset: nemotron_diffusion_14b
+backend: nemotron_diffusion
+backbone_id: null
+tokenizer_id: null
+freeze_backbone: true
+freeze_encoders: true
+
+# Model-specific settings; parsed strictly by src/backends/nemotron_options.py.
+# Under policy nemotron_joint_sft you may add diffusion_coefficient (default 0.3).
+backend_options:
+  code_dir: ${oc.env:PRISM_NEMOTRON_CODE_DIR,null}
+  weights_dir: ${oc.env:PRISM_NEMOTRON_WEIGHTS_DIR,null}
+  # Optional extra pin: the combined digest the run identity records
+  # (sha256:<64 hex>); the tokenizer files are checked either way.
+  tokenizer_digest: null
+  precision: bfloat16
+  policy: nemotron_masked_alignment
+  eps: 0.001
+  sampling:
+    block_length: 32
+    threshold: 0.9
+    temperature: 0.0
+    causal_context: true
+    use_cache: true
+  max_sequence_rows: 4096
+  max_new_tokens: 512
+
+d_text: 5120
+
+modalities:
+  - "text"
+
+# IsoFLOP projector capacity knobs (defaults match ModelConfig dataclass)
+# Defaults match ModelConfig dataclass; surfaces them to Hydra struct mode
+# so callers can pass `model.projector_hidden_mult=N` without `+` prefix.
+projector_hidden_mult: 1
+projector_num_layers: 2
