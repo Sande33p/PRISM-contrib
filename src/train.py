@@ -48,6 +48,17 @@ def _coerce_listconfig(value):
     return value
 
 
+def _backend_options(value):
+    """Return ``model.backend_options`` as a plain dict, or None when absent."""
+    if value is None:
+        return None
+    if isinstance(value, DictConfig):
+        value = OmegaConf.to_container(value, resolve=True)
+    if not isinstance(value, dict):
+        raise TypeError("model.backend_options must be a mapping")
+    return value
+
+
 def _projector_overrides(value):
     if value is None:
         return {}
@@ -303,6 +314,7 @@ def build_model_config(cfg: DictConfig, rank: int = 0) -> ModelConfig:
     model_config = ModelConfig(
         backend=cfg.model.get("backend", None),
         backend_contract_version=cfg.model.get("backend_contract_version", 1),
+        backend_options=_backend_options(cfg.model.get("backend_options", None)),
         llm_backbone_id=cfg.model.backbone_id,
         llm_tokenizer_id=cfg.model.get("tokenizer_id", cfg.model.backbone_id),
         freeze_backbone=cfg.model.freeze_backbone,

@@ -15,7 +15,7 @@ import os
 from dataclasses import dataclass, field
 from typing import Any
 
-from .backends import resolve_backend
+from .backends import has_execution_factory, resolve_backend
 from .modalities import ALL_MODALITIES, Modality, parse_modality
 
 # ts_projector values whose encoder accepts heterogeneous per-sample lengths
@@ -387,11 +387,15 @@ class ModelConfig:
     projector_num_layers: int = 2
     projector_overrides: dict[str, dict[str, Any]] = field(default_factory=dict)
 
-    # Optional explicit selection of the existing execution path. None retains
-    # legacy llm_backbone_id selection; U2 names remain planned and unavailable.
+    # Optional explicit selection of the execution path. None retains legacy
+    # llm_backbone_id selection. Planned names stay unavailable with no fallback.
     # Append fields so existing positional constructor arguments keep their order.
     backend: str | None = None
     backend_contract_version: int = 1
+    # Backend-owned settings for adapter-built backends (assets, precision,
+    # training policy, sampling, budgets). Parsed strictly by the selected
+    # backend's options module; rejected for every other backend.
+    backend_options: dict[str, Any] | None = None
 
     def __post_init__(self) -> None:
         # Coerce YAML / CLI / preset strings (and OmegaConf ListConfig elements)
@@ -415,11 +419,25 @@ class ModelConfig:
         if self.is_vla and "action" not in self.output_decoders:
             self.output_decoders = ["text", "action"]
 
-        resolve_backend(
+        descriptor = resolve_backend(
             backend=self.backend,
             llm_backbone_id=self.llm_backbone_id,
             contract_version=self.backend_contract_version,
         )
+        if has_execution_factory(descriptor.name):
+            # Torch-free strict parse; the adapter re-parses at construction.
+            from .backends.factory import parse_backend_options
+
+            parse_backend_options(
+                descriptor.name,
+                self.backend_options,
+                contract_version=self.backend_contract_version,
+            )
+        elif self.backend_options is not None:
+            raise ValueError(
+                f"backend_options are only accepted by adapter-built backends; "
+                f"backend {descriptor.name!r} takes none"
+            )
 
     @classmethod
     def from_preset(cls, preset_name: str):
