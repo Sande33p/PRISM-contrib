@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import threading
-from contextlib import ExitStack, contextmanager
+from contextlib import AsyncExitStack, ExitStack, asynccontextmanager, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -345,6 +345,195 @@ def test_a_scope_held_across_await_refuses_other_tasks():
 
     assert asyncio.run(main()) == (False,)
     assert current_modes(model) == (True,)
+
+
+@pytest.mark.parametrize("delegation", ["yield-from", "for-loop"])
+def test_a_delegating_wrapper_nests(delegation):
+    # PRI-128 SF3: a @contextmanager that delegates to a generator nests like a direct one.
+    model = _Model(True, False)
+    seen = []
+
+    def body():
+        with attention_mode(model, diffusion_lm=False):
+            seen.append(current_modes(model))
+            yield
+
+    @contextmanager
+    def causal():
+        if delegation == "yield-from":
+            yield from body()
+        else:
+            for _ in body():
+                yield
+
+    with causal():
+        assert current_modes(model) == (False, False)
+        with attention_mode(model, diffusion_lm=True):
+            assert current_modes(model) == (True, True)
+        assert current_modes(model) == (False, False)
+        with causal():  # a second delegated level
+            assert current_modes(model) == (False, False)
+    assert seen == [(False, False)] * 2
+    assert current_modes(model) == (True, False)
+    assert _free_elsewhere(model, wait=True) is True
+
+
+@pytest.mark.parametrize("pauses", [False, True])
+def test_a_finished_coroutine_helper_leaves_its_entry_to_the_request(pauses):
+    # PRI-126 R1: like the synchronous ExitStack helper, without any competing request.
+    model = _Model(True, False)
+
+    async def enter(stack):
+        if pauses:
+            await asyncio.sleep(0)
+        stack.enter_context(attention_mode(model, diffusion_lm=False))
+        if pauses:
+            await asyncio.sleep(0)  # the whole request waits here, the entry included
+
+    async def intruder():
+        with attention_mode(model, diffusion_lm=True):
+            pass
+
+    async def request():
+        seen = []
+        with ExitStack() as stack:
+            await enter(stack)  # finished; its entry is still open
+            seen.append(current_modes(model))
+            with attention_mode(model, diffusion_lm=True):
+                seen.append(current_modes(model))
+            seen.append(current_modes(model))
+            with pytest.raises(RuntimeError, match=SUSPENDED):
+                await asyncio.wait_for(asyncio.create_task(intruder()), TIMEOUT)
+            seen.append(current_modes(model))  # another request is still refused
+        seen.append(current_modes(model))
+        return seen
+
+    expected = [(False, False), (True, True), (False, False), (False, False), (True, False)]
+    assert asyncio.run(request()) == expected
+    assert current_modes(model) == (True, False)
+    assert _free_elsewhere(model, wait=True) is True
+
+
+def test_async_context_manager_wrappers_nest():
+    model = _Model(True, False)
+
+    async def body():
+        with attention_mode(model, diffusion_lm=False):
+            yield
+
+    @asynccontextmanager
+    async def causal():
+        async for _ in body():  # delegates to an inner async generator
+            yield
+
+    async def enter(stack):
+        await stack.enter_async_context(causal())
+
+    async def request():
+        seen = []
+        async with causal():
+            seen.append(current_modes(model))
+            with attention_mode(model, diffusion_lm=True):
+                seen.append(current_modes(model))
+            seen.append(current_modes(model))
+        async with AsyncExitStack() as stack:
+            await enter(stack)  # a finished helper with the wrapper still open
+            seen.append(current_modes(model))
+            with attention_mode(model, diffusion_lm=True):
+                seen.append(current_modes(model))
+            seen.append(current_modes(model))
+        seen.append(current_modes(model))
+        return seen
+
+    expected = [(False, False), (True, True), (False, False)] * 2 + [(True, False)]
+    assert asyncio.run(request()) == expected
+    assert current_modes(model) == (True, False)
+    assert _free_elsewhere(model, wait=True) is True
+
+
+def test_delegation_without_contextlib_still_refuses_entry():
+    # Control: a ``yield from`` chain that a plain caller consumes can stop on its own.
+    model, writes = _logged_model(True, False)
+
+    def body():
+        with attention_mode(model, diffusion_lm=False):
+            yield current_modes(model)
+
+    def outer():
+        yield from body()
+
+    gen = outer()
+    assert next(gen) == (False, False)  # body is suspended inside its scope
+    writes.clear()
+    with pytest.raises(RuntimeError, match=SUSPENDED):
+        with attention_mode(model, diffusion_lm=True):
+            pass
+    assert writes == []
+    gen.close()
+    assert current_modes(model) == (True, False)
+    assert _free_elsewhere(model, wait=True) is True
+
+
+def test_a_wrapper_juggling_scopes_is_refused():
+    # Control: a @contextmanager chain that runs while a generator it started is
+    # suspended inside a scope could resume either one, so entries are refused.
+    model, writes = _logged_model(True, False)
+
+    def stream(diffusion_lm):
+        with attention_mode(model, diffusion_lm=diffusion_lm):
+            yield current_modes(model)
+
+    @contextmanager
+    def juggle():
+        first = stream(False)
+        assert next(first) == (False, False)
+        writes.clear()
+        try:
+            with pytest.raises(RuntimeError, match=SUSPENDED):
+                next(stream(True))
+            with pytest.raises(RuntimeError, match=SUSPENDED):
+                with attention_mode(model, diffusion_lm=True):
+                    pass
+            assert writes == []
+            yield
+        finally:
+            first.close()
+
+    with juggle():
+        # Accepted: the paused chain only resumes when this ``with`` closes.
+        assert current_modes(model) == (False, False)
+        with attention_mode(model, diffusion_lm=True):
+            assert current_modes(model) == (True, True)
+        assert current_modes(model) == (False, False)
+    assert current_modes(model) == (True, False)
+    assert _free_elsewhere(model, wait=True) is True
+
+
+def test_interleaved_async_streams_are_refused():
+    # Control: an async generator can stop at ``yield`` while its consumer runs on.
+    model, writes = _logged_model(True, False)
+
+    async def stream(diffusion_lm):
+        with attention_mode(model, diffusion_lm=diffusion_lm):
+            yield current_modes(model)
+            yield current_modes(model)
+
+    async def main():
+        first = stream(False)
+        assert await anext(first) == (False, False)
+        writes.clear()
+        with pytest.raises(RuntimeError, match=SUSPENDED):
+            await anext(stream(True))
+        with pytest.raises(RuntimeError, match=SUSPENDED):
+            with attention_mode(model, diffusion_lm=True):
+                pass
+        assert writes == []
+        assert await anext(first) == (False, False)
+        await first.aclose()
+
+    asyncio.run(main())
+    assert current_modes(model) == (True, False)
+    assert _free_elsewhere(model, wait=True) is True
 
 
 def test_bad_inputs_fail():
