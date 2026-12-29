@@ -651,10 +651,47 @@ class NemotronDiffusionBackend:
 
     # ------------------------------------------------------------------ text
 
+    def _template_turns(
+        self, turns: tuple[Turn, ...], *, target: bool, label: str
+    ) -> tuple[Turn, ...]:
+        """Apply the pinned chat template's assistant-turn rules before rendering.
+
+        The template runs without thinking (its default). It writes an empty
+        ``<think></think>`` block before each assistant turn that has no
+        thinking tag and trims the turn. A tagged turn keeps its own tags
+        instead, and loses its reasoning when a user turn follows. So an
+        assistant turn may not contain a thinking tag: then the empty block
+        always ends the assistant header, as it ends the generation prompt.
+        The trailing whitespace that the template trims is stripped here, so
+        the answer is laid out as rendered. System and user text stays verbatim.
+
+        Raises:
+            ValueError: If an assistant turn contains ``<think>`` or ``</think>``.
+        """
+        prepared: list[Turn] = []
+        for index, turn in enumerate(turns):
+            if turn.role != "assistant":
+                prepared.append(turn)
+                continue
+            answer = target and index == len(turns) - 1
+            where = f"{label} answer" if answer else f"{label} turn {index}"
+            for tag in ("<think>", "</think>"):
+                if tag in turn.text:
+                    raise ValueError(
+                        f"{where} contains {tag!r}; assistant turn text may not carry "
+                        "thinking tags (the chat template runs without thinking)"
+                    )
+            prepared.append(Turn(turn.role, turn.text.rstrip(), turn.target))
+        return tuple(prepared)
+
     def _fixed_parts(
         self, turns: Sequence[Turn], *, add_generation_prompt: bool, label: str
     ) -> list[str]:
-        """Split the rendered template into the fixed text around each turn's content."""
+        """Split the rendered template into the fixed text around each turn's content.
+
+        The turns come from :meth:`_template_turns`, so the pinned template
+        renders their text verbatim; any other rewrite is refused.
+        """
         markers = [_marker(index) for index in range(len(turns))]
         rendered = self._codec.render(
             [
@@ -710,6 +747,7 @@ class NemotronDiffusionBackend:
         label: str,
     ) -> CompactSequence:
         """Render, tokenize and lay out one conversation as a compact sequence."""
+        turns = self._template_turns(turns, target=target, label=label)
         if target:
             history = turns[:-1]
             if not history:

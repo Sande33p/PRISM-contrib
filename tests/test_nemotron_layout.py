@@ -6,15 +6,21 @@ backend under test. The sampler and the joint-SFT objective belong to other
 slices: the wiring tests put recording stand-ins in ``sys.modules`` and check
 the whole call. The tests that run the real modules skip as BLOCKED while
 those slices are not on this branch.
+
+The pinned-template tests read the released ``chat_template.jinja`` from
+``PRISM_NEMOTRON_CODE_DIR`` (never stored here) and check the layout against
+that template's own rendering of the original turn text.
 """
 
 from __future__ import annotations
 
+import hashlib
 import importlib
 import re
 import sys
 import types
 from dataclasses import dataclass
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -40,6 +46,7 @@ from tests.nemotron_text_fixture import (
     pristine_model,
     tiny_backend,
 )
+from tests.nemotron_tiny import CODE_DIR_ENV, REQUIRE_NATIVE_ENV, _blocked, code_dir_or_skip
 
 pytestmark = pytest.mark.unit
 
@@ -52,6 +59,9 @@ EOS = 11
 HIDDEN = 64
 UNSCORED = -100
 CONTROL_MESSAGE = "turn text may not carry BOS, role, end-of-turn, mask or unknown tokens"
+THINKING_MESSAGE = (
+    "assistant turn text may not carry thinking tags (the chat template runs without thinking)"
+)
 
 
 def _rows(count, seed):
@@ -207,14 +217,20 @@ def test_unsupervised_examples_keep_the_closing_text_and_have_no_answer(tmp_path
     assert not bool(draw.masked.any())
 
 
-def test_plain_added_tokens_stay_in_the_text(tmp_path):
+def test_plain_added_tokens_stay_in_user_text_but_not_in_assistant_text(tmp_path):
     backend = tiny_backend(tmp_path / "tokenizer", policy=JOINT_SFT)
-    example = _chat_example(answer="<think>ok</think>yo")
-    batch = backend.compile([example], mode="train", rng=torch.Generator().manual_seed(0))
+    rng = torch.Generator().manual_seed(0)
+    batch = backend.compile([_chat_example(prompt="<think>ok</think>hi")], mode="train", rng=rng)
     (sequence,) = batch.payload.sequences
-    answer = expected_ids("<think>", "ok", "</think>", "yo", "<|im_end|>")
-    assert answer[0] == 12 and answer[3] == 13
-    _assert_layout(sequence, [*_chat_pieces()[:-1], answer], answer_piece=2)
+    prompt = expected_ids("<think>", "ok", "</think>", "hi")
+    assert prompt[0] == 12 and prompt[3] == 13
+    head, _, answer = _chat_pieces()
+    tail = expected_ids("<|im_end|>", "\n", "<|im_start|>", "assistant\n")
+    _assert_layout(sequence, [head, prompt + tail, answer], answer_piece=2)
+    # The rule holds under any template: the backend renders without thinking.
+    message = f"example 'e' answer contains '<think>'; {THINKING_MESSAGE}"
+    with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
+        backend.compile([_chat_example(answer="<think>ok</think>yo")], mode="train", rng=rng)
 
 
 def _redraw(seed, answers, eps):
@@ -908,13 +924,28 @@ def test_causal_diagnostic_is_labelled_and_takes_no_sampler_settings(tmp_path, s
 
 
 def _slice_module(name, slice_name):
+    """Import a slice module; if it is missing, skip as BLOCKED (fail when native is required)."""
     qualified = f"src.backends.{name}"
     try:
         return importlib.import_module(qualified)
     except ModuleNotFoundError as error:
         if error.name != qualified:
             raise
-        pytest.skip(f"BLOCKED: {qualified} (slice {slice_name}) is not on this branch")
+        _blocked(f"{qualified} (slice {slice_name}) is not on this branch")
+
+
+@pytest.mark.parametrize("required", ["0", "1"])
+def test_a_missing_slice_module_is_blocked_unless_native_is_required(monkeypatch, required):
+    monkeypatch.setitem(sys.modules, GENERATION_MODULE, None)
+    monkeypatch.setenv(REQUIRE_NATIVE_ENV, required)
+    reason = f"BLOCKED: {GENERATION_MODULE} (slice C2) is not on this branch"
+    if required == "1":
+        outcome = pytest.fail.Exception
+        reason += f" ({REQUIRE_NATIVE_ENV}=1 does not allow skipping)"
+    else:
+        outcome = pytest.skip.Exception
+    with pytest.raises(outcome, match=f"^{re.escape(reason)}$"):
+        _slice_module("nemotron_generation", "C2")
 
 
 def test_bounded_generation_with_the_sampler_module(tmp_path):
@@ -1022,3 +1053,177 @@ def test_joint_sft_with_the_objective_module(tmp_path):
         torch.testing.assert_close(found.loss_sum, want.loss_sum, rtol=1e-5, atol=1e-6)
     torch.testing.assert_close(leaf.grad, oracle_leaf.grad, rtol=1e-5, atol=1e-6)
     assert all(parameter.grad is None for parameter in backend.module.parameters())
+
+
+# ------------------------------------------------- the pinned chat template
+
+# Fixed text of the pinned template: no BOS, an empty system block when there
+# is no system turn, and an empty thinking block in every assistant header.
+_NATIVE_HEAD = ("<|im_start|>", "system\n", "<|im_end|>", "\n", "<|im_start|>", "user\n")
+_NATIVE_ASSISTANT = ("<|im_end|>", "\n", "<|im_start|>", "assistant\n", "<think>", "</think>")
+_NATIVE_USER = ("<|im_end|>", "\n", "<|im_start|>", "user\n")
+
+
+def _native_template():
+    """Return the pinned chat template from the code folder, or skip as BLOCKED.
+
+    The template is NVIDIA's file and is never stored in this repository: stage
+    the pinned ``chat_template.jinja`` in the code folder. Another file fails.
+    """
+    from src.backends.nemotron_adapter import CHAT_TEMPLATE_FILE, RELEASED_CHAT_TEMPLATE_GIT_BLOB
+
+    path = Path(code_dir_or_skip(require_runtime=False)) / CHAT_TEMPLATE_FILE
+    if not path.is_file():
+        _blocked(f"stage the pinned {CHAT_TEMPLATE_FILE} in {CODE_DIR_ENV}")
+    data = path.read_bytes()
+    blob = hashlib.sha1(b"blob %d\0" % len(data) + data, usedforsecurity=False).hexdigest()
+    assert blob == RELEASED_CHAT_TEMPLATE_GIT_BLOB, f"{CHAT_TEMPLATE_FILE} is not the pinned file"
+    return data.decode("utf-8")
+
+
+def _native_render(template, turns, *, add_generation_prompt):
+    """The pinned template's own rendering of the original turn text (transformers' sandbox)."""
+    from transformers.utils.chat_template_utils import render_jinja_template
+
+    rendered, _ = render_jinja_template(
+        conversations=[[{"role": turn.role, "content": turn.text} for turn in turns]],
+        chat_template=template,
+        add_generation_prompt=add_generation_prompt,
+        bos_token="<s>",
+        eos_token="<|im_end|>",
+        unk_token="<unk>",
+    )
+    return rendered[0]
+
+
+def _native(*pieces):
+    """Expected IDs per piece (a tuple of fixture strings, or rows) and the pieces' text."""
+    ids = [piece if isinstance(piece, torch.Tensor) else expected_ids(*piece) for piece in pieces]
+    text = "".join("".join(piece) for piece in pieces if not isinstance(piece, torch.Tensor))
+    return ids, text
+
+
+def test_the_pinned_template_renders_what_the_layout_rules_assume():
+    template = _native_template()
+    hi = (Turn("user", "hi"),)
+    _, prompt = _native(_NATIVE_HEAD, ("hi", *_NATIVE_ASSISTANT))
+    assert _native_render(template, hi, add_generation_prompt=True) == prompt
+    # Assistant turns lose trailing whitespace only.
+    for answer, kept in (("yo", "yo"), ("yo ", "yo"), ("yo\n", "yo"), (" yo \n", " yo")):
+        turns = (*hi, Turn("assistant", answer))
+        rendered = _native_render(template, turns, add_generation_prompt=False)
+        assert rendered == f"{prompt}{kept}<|im_end|>\n"
+    # A reasoning answer replaces the empty block, so it does not continue the prompt.
+    turns = (*hi, Turn("assistant", "<think>ok</think>yo"))
+    assert not _native_render(template, turns, add_generation_prompt=False).startswith(prompt)
+    # History reasoning is dropped.
+    turns = (*hi, Turn("assistant", "<think>ok</think>yo"), Turn("user", "ok"))
+    _, history = _native(
+        _NATIVE_HEAD, ("hi", *_NATIVE_ASSISTANT), ("yo", *_NATIVE_USER), ("ok", *_NATIVE_ASSISTANT)
+    )
+    assert _native_render(template, turns, add_generation_prompt=True) == history
+    # System and user text stays verbatim.
+    turns = (Turn("system", "be brief "), Turn("user", " hi\n"))
+    _, verbatim = _native(
+        ("<|im_start|>", "system\n", "be brief ", *_NATIVE_USER), (" hi\n", *_NATIVE_ASSISTANT)
+    )
+    assert _native_render(template, turns, add_generation_prompt=True) == verbatim
+
+
+@pytest.mark.parametrize("answer", ["yo", "yo ", "yo\n", "yo \n"])
+def test_pinned_template_answers_lay_out_as_rendered(tmp_path, answer):
+    template = _native_template()
+    backend = tiny_backend(tmp_path / "tokenizer", files={"template": template})
+    rows = _rows(2, 11)
+    example = _chat_example(rows=rows, answer=answer)
+    batch = backend.compile([example], mode="train", rng=torch.Generator().manual_seed(0))
+    ids, text = _native(_NATIVE_HEAD, rows, ("hi", *_NATIVE_ASSISTANT), ("yo", "<|im_end|>"))
+    # The template's rendering of the original text, which ends after the EOS row.
+    assert _native_render(template, example.turns, add_generation_prompt=False) == text + "\n"
+    (sequence,) = batch.payload.sequences
+    _assert_layout(sequence, ids, answer_piece=3)
+    head = len(ids[0])
+    observed = [(start, stop) for start, stop, found in sequence.segments if found is not None]
+    assert observed == [(head, head + 2)]
+    last = sequence.length
+    assert sequence.answer.nonzero().flatten().tolist() == [last - 3, last - 2, last - 1]
+    assert int(sequence.token_ids[-1]) == EOS
+    assert batch.target_tokens == 3
+    (draw,) = batch.payload.draws
+    assert not bool((draw.masked & ~sequence.answer).any())
+
+
+def test_pinned_template_generation_prompt_is_the_answer_prefix(tmp_path, sampler):
+    template = _native_template()
+    backend = _generation_backend(tmp_path / "tokenizer", files={"template": template})
+    rows = _rows(2, 12)
+    prompt = Prompt("r", (Turn("user", "hi"),), (Observation(0, rows, "cam"),))
+    ids, text = _native(_NATIVE_HEAD, rows, ("hi", *_NATIVE_ASSISTANT))
+    assert _native_render(template, prompt.turns, add_generation_prompt=True) == text
+    sampler.traces = [_trace(expected_ids("yo"))]
+    rng = torch.Generator().manual_seed(0)
+    (completion,) = backend.generate([prompt], GenerationOptions(4), rng=rng)
+    assert completion.text == "yo"
+    ((_, _, embeds, _, _),) = sampler.calls
+    want = _oracle_rows(pristine_model(), ids)
+    torch.testing.assert_close(embeds[0], want, rtol=1e-5, atol=1e-6)
+    # Training sees exactly these rows before the answer.
+    batch = backend.compile([_chat_example(rows=rows)], mode="train", rng=rng)
+    (sequence,) = batch.payload.sequences
+    prefix, _, _ = _flatten(ids)
+    assert sequence.token_ids[: len(prefix)].tolist() == prefix
+    assert sequence.length == len(prefix) + 3
+    assert not bool(sequence.answer[: len(prefix)].any())
+
+
+@pytest.mark.parametrize("reply", ["yo", "yo\n"])
+def test_pinned_template_history_and_its_observations(tmp_path, sampler, reply):
+    template = _native_template()
+    files = {"template": template}
+    backend = _generation_backend(tmp_path / "tokenizer", files=files, max_sequence_rows=128)
+    first, second = _rows(1, 13), _rows(2, 14)
+    turns = (Turn("user", "hi"), Turn("assistant", reply), Turn("user", "ok"))
+    observations = (Observation(1, first, "cam"), Observation(2, second, "mic"))
+    # The assistant turn's rows follow its empty thinking block, right before its text.
+    ids, text = _native(
+        _NATIVE_HEAD,
+        ("hi", *_NATIVE_ASSISTANT),
+        first,
+        ("yo", *_NATIVE_USER),
+        second,
+        ("ok", *_NATIVE_ASSISTANT),
+    )
+    assert _native_render(template, turns, add_generation_prompt=True) == text
+    sampler.traces = [_trace(expected_ids("go"))]
+    rng = torch.Generator().manual_seed(0)
+    backend.generate([Prompt("r", turns, observations)], GenerationOptions(4), rng=rng)
+    ((_, _, embeds, _, _),) = sampler.calls
+    want = _oracle_rows(pristine_model(), ids)
+    torch.testing.assert_close(embeds[0], want, rtol=1e-5, atol=1e-6)
+    # The same history before a target answer.
+    example = Example("e", (*turns, Turn("assistant", "go", True)), observations)
+    rendered = _native_render(template, example.turns, add_generation_prompt=False)
+    assert rendered == text + "go<|im_end|>\n"
+    batch = backend.compile([example], mode="eval", rng=rng)
+    answer = expected_ids("go", "<|im_end|>")
+    _assert_layout(batch.payload.sequences[0], [*ids, answer], answer_piece=len(ids))
+
+
+@pytest.mark.parametrize(
+    ("text", "tag"),
+    [("<think>ok</think>yo", "<think>"), ("<think>ok", "<think>"), ("ok</think>yo", "</think>")],
+)
+def test_pinned_template_thinking_tags_in_assistant_turns_are_refused(tmp_path, sampler, text, tag):
+    template = _native_template()
+    backend = _generation_backend(tmp_path / "tokenizer", files={"template": template})
+    rng = torch.Generator().manual_seed(0)
+    rule = re.escape(f"contains {tag!r}; {THINKING_MESSAGE}")
+    with pytest.raises(ValueError, match=f"^example 'e' answer {rule}$"):
+        backend.compile([_chat_example(answer=text)], mode="train", rng=rng)
+    history = (Turn("user", "hi"), Turn("assistant", text), Turn("user", "ok"))
+    example = Example("h", (*history, Turn("assistant", "go", True)))
+    with pytest.raises(ValueError, match=f"^example 'h' turn 1 {rule}$"):
+        backend.compile([example], mode="train", rng=rng)
+    with pytest.raises(ValueError, match=f"^prompt 'r' turn 1 {rule}$"):
+        backend.generate([Prompt("r", history)], GenerationOptions(4), rng=rng)
+    assert sampler.calls == []
