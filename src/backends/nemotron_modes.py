@@ -9,8 +9,11 @@ restores the previous values on normal exit, on cancellation and on failure,
 so a later request never inherits another request's mode.
 
 Scopes nest along one call stack: a prefill or block step inside a request,
-a ``contextlib.ExitStack`` entry or a ``@contextmanager`` wrapper runs inside
-the outer scope and gives the outer mode back when it closes. A scope that
+a ``contextlib.ExitStack`` entry or a ``@contextmanager`` (or
+``@asynccontextmanager``) wrapper runs inside the outer scope and gives the
+outer mode back when it closes. A wrapper may delegate to an inner generator
+(``yield from`` or a loop), and a helper function or awaited coroutine may
+return with its entry still open on its caller's stack. A scope that
 closes before a newer one passes its saved flags on to that newer scope, so
 the flags from before the first scope come back once all of them are closed.
 
@@ -18,9 +21,11 @@ Limits: the lock separates threads, not requests that take turns on one
 thread. Never hold a scope open across a ``yield`` or ``await`` while other
 requests may use the model.
 
-* While a generator or coroutine is suspended inside a scope, entering
-  another scope on the same model from that thread raises ``RuntimeError``
-  before any flag changes, instead of letting two requests share flags.
+* While a generator, an async generator or a task (with every coroutine it
+  awaits) is suspended inside a scope, entering another scope on the same
+  model from that thread raises ``RuntimeError`` before any flag changes,
+  instead of letting two requests share flags. So does a ``@contextmanager``
+  chain that runs while a generator it started is suspended inside a scope.
 * A suspended scope keeps the lock, so other threads wait until it closes.
   Close such a generator explicitly instead of leaving it to the garbage
   collector.
@@ -40,8 +45,8 @@ from typing import Any
 _LOCKS: weakref.WeakKeyDictionary[Any, threading.RLock] = weakref.WeakKeyDictionary()
 _LOCKS_GUARD = threading.Lock()
 
-# Frames that can stop mid-call and resume later from a different caller.
-_SUSPENDABLE = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
+# Frames that can stop at a ``yield`` while their caller runs on.
+_GENERATORS = inspect.CO_GENERATOR | inspect.CO_ASYNC_GENERATOR
 # Modules whose frames only relay a ``with`` statement to the scope.
 _RELAY_MODULES = frozenset({"contextlib", __name__})
 
@@ -49,17 +54,25 @@ _RELAY_MODULES = frozenset({"contextlib", __name__})
 class _Scope:
     """One open :func:`attention_mode` scope.
 
-    ``saved`` pairs each layer with the flag to restore. ``anchor`` is the
-    ``id`` of the innermost suspendable frame that was running when the scope
-    opened, or ``None`` when only plain calls were. That frame is alive while
-    it is suspended, so its ``id`` cannot match a frame on another stack. An
-    ``id`` keeps the frame's locals from being held alive by this module.
+    ``saved`` pairs each layer with the flag to restore. ``owner`` is the
+    frame that must be on the stack of any later entry (``None`` when only
+    plain calls opened the scope). ``inner`` holds the generator frames the
+    scope opened in that only ``contextlib`` resumes, innermost first. The
+    frames are held, not their ``id``s, so a finished frame's ``id`` can never
+    be reused by a new frame while the scope is open; :func:`_close` drops
+    them.
     """
 
-    __slots__ = ("anchor", "saved")
+    __slots__ = ("inner", "owner", "saved")
 
-    def __init__(self, anchor: int | None, saved: list[tuple[Any, Any]]) -> None:
-        self.anchor = anchor
+    def __init__(
+        self,
+        owner: FrameType | None,
+        inner: tuple[FrameType, ...],
+        saved: list[tuple[Any, Any]],
+    ) -> None:
+        self.owner = owner
+        self.inner = inner
         self.saved = saved
 
 
@@ -105,41 +118,79 @@ def _is_relay(frame: FrameType) -> bool:
     return frame.f_globals.get("__name__") in _RELAY_MODULES
 
 
-def _anchor(frame: FrameType | None) -> int | None:
-    """Return the ``id`` of the innermost frame that could suspend a new scope.
+def _ownership(frame: FrameType | None) -> tuple[FrameType | None, tuple[FrameType, ...]]:
+    """Return ``(owner, inner)`` for a scope opened with ``frame`` running.
 
-    Relay frames are skipped, and so is the generator of a ``@contextmanager``
-    wrapper (resumed by ``contextlib``): it only pauses inside its caller's
-    ``with`` block, so the caller's stack decides.
+    Walking out from ``frame``, relay and plain frames are skipped: they cannot
+    stop while the scope stays open. A run of generator frames (sync or async)
+    called one by another is left alone only by ``contextlib``, which resumes
+    a ``@contextmanager`` chain (``yield from`` or a loop over an inner
+    generator) for its ``with`` statement: the run joins ``inner`` and the walk
+    goes on. A run that any other caller consumes can stop on its own, so its
+    innermost frame owns the scope. A coroutine stops only together with its
+    awaiter, so the outermost coroutine of an await chain (the task, or an
+    async generator's step) owns the scope, also after a helper it awaited has
+    returned.
     """
+    inner: list[FrameType] = []
+    run: list[FrameType] = []  # generator frames, each called by the next
+    awaiting: FrameType | None = None  # outermost coroutine of the await chain so far
     while frame is not None:
-        caller = frame.f_back
-        if not _is_relay(frame) and frame.f_code.co_flags & _SUSPENDABLE:
-            if caller is None or caller.f_globals.get("__name__") != "contextlib":
-                return id(frame)
-        frame = caller
-    return None
+        name = frame.f_globals.get("__name__")
+        flags = 0 if name in _RELAY_MODULES else frame.f_code.co_flags
+        coroutine = frame.f_code.co_flags & inspect.CO_COROUTINE
+        if run and not flags & _GENERATORS:
+            if name != "contextlib":
+                return run[0], tuple(inner)
+            inner += run
+            run = []
+        elif awaiting is not None and not flags & _GENERATORS:
+            if not coroutine:
+                return awaiting, tuple(inner)
+            if flags:
+                awaiting = frame
+            frame = frame.f_back
+            continue
+        if flags & _GENERATORS:
+            run.append(frame)
+            awaiting = None
+        elif flags & inspect.CO_COROUTINE:
+            awaiting = frame
+        frame = frame.f_back
+    return (run[0] if run else awaiting), tuple(inner)
 
 
 def _refuse_interleaving(scopes: list[_Scope], frame: FrameType | None) -> None:
-    """Raise unless every open scope's anchor runs on the current stack."""
-    anchors = {scope.anchor for scope in scopes if scope.anchor is not None}
-    if not anchors:
+    """Raise unless every open scope is still open along the current stack.
+
+    A scope passes when its innermost generator runs (plain nesting), or when
+    its whole ``contextlib`` chain is paused and its owner runs. A chain that
+    runs while its innermost generator stays paused juggles independent
+    generators, so it fails like an owner that is not running.
+    """
+    if not any(scope.owner is not None or scope.inner for scope in scopes):
         return
-    while frame is not None and anchors:
-        anchors.discard(id(frame))
+    running: set[int] = set()  # all alive, like every frame a scope holds: ids are unique
+    while frame is not None:
+        running.add(id(frame))
         frame = frame.f_back
-    if anchors:
-        raise RuntimeError(
-            "attention_mode: another scope on this model is open in a suspended generator "
-            "or coroutine on this thread; close it before using the model again (never hold "
-            "a scope across a yield or await while other requests use the model)"
-        )
+    for scope in scopes:
+        if scope.inner and id(scope.inner[0]) in running:
+            continue
+        juggled = any(id(inner) in running for inner in scope.inner)
+        if juggled or (scope.owner is not None and id(scope.owner) not in running):
+            raise RuntimeError(
+                "attention_mode: another scope on this model is open in a suspended "
+                "generator or coroutine on this thread; close it before using the model "
+                "again (never hold a scope across a yield or await while other requests "
+                "use the model)"
+            )
 
 
 def _close(scopes: list[_Scope], scope: _Scope) -> None:
     index = scopes.index(scope)
     del scopes[index]
+    scope.owner, scope.inner = None, ()  # release the frames
     if index < len(scopes):
         # Closed before a newer scope: that scope now restores what this one saved.
         scopes[index].saved = scope.saved
@@ -163,7 +214,7 @@ def attention_mode(model: Any, *, diffusion_lm: bool) -> Iterator[None]:
         scopes = _open_scopes(model)
         _refuse_interleaving(scopes, sys._getframe())
         layers = attention_layers(model)
-        scope = _Scope(_anchor(sys._getframe()), [(attn, attn.diffusion_lm) for attn in layers])
+        scope = _Scope(*_ownership(sys._getframe()), [(a, a.diffusion_lm) for a in layers])
         scopes.append(scope)
         try:
             for attn in layers:
