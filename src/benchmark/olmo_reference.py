@@ -1,0 +1,1541 @@
+"""Pinned PR #21 OLMo autoregressive comparison arm (selector ``olmo_pr21_ar``).
+
+The selector resolves the benchmark's OLMo reference arm to the PR #21
+implementation on its actual autoregressive path. The reviewed launcher,
+``applications/omnimodal/launch_part1.py``, produces the Hydra overrides for
+catalog variant ``PRISM-OMNIMODAL-1B-FROZEN``. This module composes them with
+the ``exp=olmo_pr21_ar`` labels, checks every identity field against the pins
+below, and resolves the backend through the existing ``hf_ar`` registry entry.
+It does not change the generic backend resolver or the generic AR controls; the
+only override it adds besides the labels is an explicit ``model.backend=hf_ar``,
+so a run can never fall back to another backend.
+
+The three-model harness has its own selector, ``pr21_three_arm``. It plans the
+OLMo, U2 and Nemotron arms without constructing or importing the diffusion
+adapters, and it never gives a diffusion arm a 1B launch label.
+
+Differences between the arms that cannot be avoided are stated, not hidden.
+The OLMo arm trains the 16 special-token rows of its input table and of its
+untied output head (row-masked, with zero weight decay) besides its projectors
+and decoders; an arm that conditions through a learned query table trains that
+table instead of token rows. ``parameter_report`` gives total, trainable and
+active-per-forward counts by module so the classes can be compared, and records
+an unknown active count as ``unavailable``.
+
+Nothing here imports torch or transformers, and nothing downloads. Hydra and the
+launcher are imported lazily. The checkpoint pins are the Hub metadata for the
+pinned revision; they are checked against bytes only when a local snapshot is
+supplied through ``PRISM_OLMO_SNAPSHOT``. The reference runner records what can
+be derived offline and raises ``NotImplementedError`` for every output that
+needs the Phase 0 six-route OLMo probe on real assets.
+"""
+
+from __future__ import annotations
+
+import contextlib
+import copy
+import hashlib
+import importlib
+import io
+import json
+import os
+import re
+import struct
+import sys
+from collections.abc import Iterable, Mapping, Sequence
+from dataclasses import dataclass, fields, is_dataclass
+from itertools import product
+from pathlib import Path
+from types import MappingProxyType
+from typing import Any, Final, NoReturn
+
+from src.backends import describe_backend, resolve_backend
+
+REPO_ROOT: Final = Path(__file__).resolve().parents[2]
+
+OLMO_PR21_AR: Final = "olmo_pr21_ar"
+PR21_THREE_ARM: Final = "pr21_three_arm"
+SNAPSHOT_ENV: Final = "PRISM_OLMO_SNAPSHOT"
+
+LAUNCHER_PATH: Final = "applications/omnimodal/launch_part1.py"
+LAUNCHER_MODULE: Final = "applications.omnimodal.launch_part1"
+CATALOG_PATH: Final = "experiments/omnimodal_part1.yaml"
+MIXTURE_PATH: Final = "src/conf/data/omnimodal_part1.yaml"
+CONF_DIR: Final = "src/conf"
+CHAT_TEMPLATE_PATH: Final = "src/data/chatml.py"
+
+DEFAULT_PRESET: Final = "joint_6task_tulu3"
+REFERENCE_SEED: Final = 42
+PR21_SEEDS: Final = (42, 43, 44)
+PR21_TASKS: Final = (
+    "alm_core",
+    "alm_edit",
+    "scits_qa",
+    "scits_forecast",
+    "kegg_qa",
+    "dream_expr",
+)
+TEXT_REPLAY_ROUTE: Final = "text_lm"
+PHASE0_OLMO_ROUTES: Final = (*PR21_TASKS, TEXT_REPLAY_ROUTE)
+PR21_PRESETS: Final = (
+    "joint_6task_tulu3",
+    "joint_6task_uniform",
+    *(f"single_{task}" for task in PR21_TASKS),
+    "pair_crystal",
+    "pair_time_series",
+    "pair_dna",
+)
+
+# A backend with any of these capabilities is a diffusion model. Capabilities,
+# not registry status, decide this: a planned backend can become available.
+DIFFUSION_CAPABILITIES: Final = frozenset(
+    {"masked_diffusion_loss", "joint_causal_diffusion_loss", "block_diffusion_generate"}
+)
+AR_CAPABILITIES: Final = ("causal_forward", "autoregressive_generate")
+
+# Run plumbing that may be added on top of the selector without changing the arm.
+_EXTRA_OVERRIDE_ROOTS: Final = frozenset({"wandb", "hydra"})
+UNAVAILABLE: Final = "unavailable"
+_MAX_SAFETENSORS_HEADER: Final = 100 * 1024 * 1024
+_SAFETENSORS_ITEMSIZE: Final = MappingProxyType(
+    {"F64": 8, "F32": 4, "F16": 2, "BF16": 2, "I64": 8, "I32": 4, "I16": 2, "I8": 1, "U8": 1}
+)
+_GROUPED_CHILDREN: Final = ("encoders", "projectors", "decoders")
+
+PHASE0_PROBE: Final = (
+    "the passing Phase 0 six-route OLMo probe (alm_core, alm_edit, scits_qa, "
+    "scits_forecast, kegg_qa, dream_expr, plus the text_lm replay) run on the pinned "
+    "checkpoint with real assets"
+)
+
+
+class OlmoPr21PinError(ValueError):
+    """The request or the checkout does not match the pinned PR #21 OLMo arm."""
+
+
+@dataclass(frozen=True)
+class PinnedFile:
+    """Expected size and digest of one checkpoint file."""
+
+    size: int
+    git_blob_sha1: str | None = None
+    sha256: str | None = None
+
+
+@dataclass(frozen=True)
+class CheckpointPin:
+    """The pinned OLMo checkpoint: Hub id, revision, width and loader files."""
+
+    model_id: str
+    revision: str
+    model_type: str
+    hidden_size: int
+    files: Mapping[str, PinnedFile]
+
+
+@dataclass(frozen=True)
+class TokenizerPin:
+    """The repository tokenizer the OLMo arm must load, with its digests."""
+
+    path: str
+    vocab_size: int
+    vocab_sha256: str
+    files: Mapping[str, str]
+    token_ids: Mapping[str, int]
+
+
+@dataclass(frozen=True)
+class OlmoArmPin:
+    """Everything that identifies the PR #21 OLMo arm."""
+
+    selector: str
+    backend: str
+    catalog: str
+    experiment: str
+    variant: str
+    regime: str
+    scale: str
+    model_preset: str
+    exp_config: str
+    trainable_tokens: tuple[str, ...]
+    modalities: tuple[str, ...]
+    output_decoders: tuple[str, ...]
+    embedding_width: int
+    training: Mapping[str, Any]
+    dense_modules: tuple[str, ...]
+    checkpoint: CheckpointPin
+    tokenizer: TokenizerPin
+
+
+# Hub metadata for allenai/OLMo-1B-0724-hf at the pinned revision. Small files
+# carry their git blob IDs and the shards their LFS sha256; these are checked
+# against bytes only when a local snapshot is supplied.
+OLMO_CHECKPOINT_PIN: Final = CheckpointPin(
+    model_id="allenai/OLMo-1B-0724-hf",
+    revision="d7cbab742d80589e714b1a2d7f838dcd21cbe143",
+    model_type="olmo",
+    hidden_size=2048,
+    files=MappingProxyType(
+        {
+            "config.json": PinnedFile(
+                size=609, git_blob_sha1="44a9d711d25bb69161bce576b89cbb3ec3ef4d6c"
+            ),
+            "generation_config.json": PinnedFile(
+                size=115, git_blob_sha1="87396a6e474a274ae6434e8872ca35ba516d90af"
+            ),
+            "model.safetensors.index.json": PinnedFile(
+                size=9252, git_blob_sha1="84cbda948fad36753c1aa2f138e3fb50c92c82aa"
+            ),
+            "model-00001-of-00002.safetensors": PinnedFile(
+                size=4707070632,
+                sha256="0c3e846f50db22b38cd06e3628b0bfe10f814e01217a5ac837dd2aa39ae18121",
+            ),
+            "model-00002-of-00002.safetensors": PinnedFile(
+                size=412090496,
+                sha256="0b45bdac8c7291f3b566d201ba39560d7d1696bbe43a6a0b50666c052c5b42a1",
+            ),
+        }
+    ),
+)
+
+OLMO_TOKENIZER_PIN: Final = TokenizerPin(
+    path="tokenizers/prism-olmo-1b-omnimodal",
+    vocab_size=50308,
+    vocab_sha256="5cda663263a6ce1a07828ca34633b33b972722ffe3739336b0dbad4f1aaf270d",
+    files=MappingProxyType(
+        {
+            "tokenizer.json": "3557b87c25173714d4422a0d738831656e98430d25d923f8aa1b419957e86c98",
+            "tokenizer_config.json": (
+                "a26f0440a3ceccb4b52543d5bf49c743f7cfa56129cb7dbada52cd7559f1cb79"
+            ),
+            "special_tokens_map.json": (
+                "185bca266ad2ac8d6353782004bee2270066cb789a328e63034281c4d58e4fc7"
+            ),
+        }
+    ),
+    token_ids=MappingProxyType(
+        {
+            "<|padding|>": 1,
+            "<|endoftext|>": 50279,
+            "<ts>": 50280,
+            "<ts/>": 50281,
+            "<dna_ref_start>": 50292,
+            "<dna_ref_end>": 50293,
+            "<dna_var_start>": 50294,
+            "<dna_var_end>": 50295,
+            "<crystal_start>": 50296,
+            "<crystal_end>": 50297,
+            **{f"[atoms_{index}]": 50298 + index for index in range(8)},
+            "<|im_start|>": 50306,
+            "<|im_end|>": 50307,
+        }
+    ),
+)
+
+OLMO_PR21_ARM: Final = OlmoArmPin(
+    selector=OLMO_PR21_AR,
+    backend="hf_ar",
+    catalog=CATALOG_PATH,
+    experiment="PRISM-OMNIMODAL-1B",
+    variant="PRISM-OMNIMODAL-1B-FROZEN",
+    regime="maximal_frozen",
+    scale="1b",
+    model_preset="prism_olmo_1b_omnimodal",
+    exp_config=OLMO_PR21_AR,
+    trainable_tokens=(
+        "<crystal_start>",
+        "<crystal_end>",
+        *(f"[atoms_{index}]" for index in range(8)),
+        "<|im_start|>",
+        "<|im_end|>",
+        "<dna_ref_start>",
+        "<dna_ref_end>",
+        "<dna_var_start>",
+        "<dna_var_end>",
+    ),
+    modalities=("text", "dna", "time_series", "crystal"),
+    output_decoders=("text", "time_series", "dna_expression", "crystal"),
+    embedding_width=2048,
+    training=MappingProxyType(
+        {
+            "batch_size": 1,
+            "gradient_accumulation_steps": 4,
+            "max_steps": 5000,
+            "learning_rate": 5e-05,
+            "lr_connector": 1e-04,
+            "weight_decay": 0.01,
+            "eval_every_n_steps": 250,
+            "save_every_n_steps": 500,
+            "freeze_llm": True,
+            "freeze_vit": True,
+            "freeze_connector": False,
+            "lora_enabled": False,
+        }
+    ),
+    dense_modules=("backbone",),
+    checkpoint=OLMO_CHECKPOINT_PIN,
+    tokenizer=OLMO_TOKENIZER_PIN,
+)
+
+
+@dataclass(frozen=True)
+class TokenizerRecord:
+    """Digests and token IDs read from the tokenizer files on disk."""
+
+    path: str
+    file_sha256: Mapping[str, str]
+    vocab_size: int
+    vocab_sha256: str
+    token_ids: Mapping[str, int]
+
+
+@dataclass(frozen=True)
+class CheckpointRecord:
+    """What a local snapshot of the pinned checkpoint was verified to contain."""
+
+    snapshot: str
+    revision: str
+    refs_main: str
+    weights_hashed: bool
+    files: Mapping[str, Mapping[str, Any]]
+    config: Mapping[str, Any]
+    embeddings: Mapping[str, Mapping[str, Any]]
+
+
+@dataclass(frozen=True)
+class OlmoPr21Resolution:
+    """The resolved ``olmo_pr21_ar`` arm for one preset and seed."""
+
+    selector: str
+    backend: str
+    backend_capabilities: tuple[str, ...]
+    catalog: str
+    experiment: str
+    variant: str
+    regime: str
+    scale: str
+    model_preset: str
+    preset: str
+    seed: int
+    checkpoint_id: str
+    checkpoint_revision: str
+    tokenizer_id: str
+    embedding_width: int
+    launcher_cli: tuple[str, ...]
+    selector_overrides: tuple[str, ...]
+    extra_overrides: tuple[str, ...]
+    hydra_cli: tuple[str, ...]
+    choices: Mapping[str, str]
+    trainable_tokens: tuple[str, ...]
+    trainable_token_ids: tuple[int, ...]
+    training: Mapping[str, Any]
+    tokenizer: TokenizerRecord
+    source_digests: Mapping[str, str]
+    composed_config_json: str
+    composed_config_sha256: str
+    checkpoint_status: str
+    checkpoint: CheckpointRecord | None
+
+    def to_record(self) -> dict[str, Any]:
+        """Return the resolution as plain JSON-compatible data."""
+        record = _plain(self)
+        assert isinstance(record, dict)
+        return record
+
+
+@dataclass(frozen=True)
+class LauncherDryRun:
+    """The reviewed launcher's ``--dry-run`` output, parsed."""
+
+    argv: tuple[str, ...]
+    variant: str
+    preset: str
+    preflight_ok: bool
+    cli: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class BenchmarkArm:
+    """One arm of the three-model harness. Planning data only."""
+
+    name: str
+    backend: str
+    objective: str
+    generation: str
+    required_capabilities: tuple[str, ...]
+    launch_scale: str | None
+    catalog_variant: str | None
+    role: str
+
+
+PR21_ARMS: Final = (
+    BenchmarkArm(
+        name=OLMO_PR21_AR,
+        backend="hf_ar",
+        objective="shifted_ce",
+        generation="autoregressive_greedy",
+        required_capabilities=AR_CAPABILITIES,
+        launch_scale="1b",
+        catalog_variant=OLMO_PR21_ARM.variant,
+        role="reference",
+    ),
+    BenchmarkArm(
+        name="u2_native",
+        backend="u2_native",
+        objective="masked_diffusion",
+        generation="block_diffusion",
+        required_capabilities=("masked_diffusion_loss", "block_diffusion_generate"),
+        launch_scale=None,
+        catalog_variant=None,
+        role="contrast",
+    ),
+    BenchmarkArm(
+        name="nemotron_diffusion_14b",
+        backend="nemotron_diffusion",
+        objective="nemotron_joint_sft",
+        generation="block_diffusion",
+        required_capabilities=("joint_causal_diffusion_loss", "block_diffusion_generate"),
+        launch_scale=None,
+        catalog_variant=None,
+        role="contrast",
+    ),
+)
+SENSITIVITY_RUNS: Final = (("nemotron_diffusion_14b", "nemotron_masked_alignment"),)
+
+
+@dataclass(frozen=True)
+class ThreeArmPlan:
+    """The ``pr21_three_arm`` plan: arms, seeds, tasks and comparison cells."""
+
+    selector: str
+    preset: str
+    arms: tuple[BenchmarkArm, ...]
+    seeds: tuple[int, ...]
+    tasks: tuple[str, ...]
+    task_objectives: Mapping[str, str]
+    task_weights: Mapping[str, float]
+    runs: tuple[tuple[str, int], ...]
+    cells: tuple[tuple[str, int, str], ...]
+    contrasts: tuple[tuple[str, int, str], ...]
+    sensitivity_runs: tuple[tuple[str, str], ...]
+    olmo: Mapping[int, OlmoPr21Resolution]
+
+
+@dataclass(frozen=True)
+class ModuleParameterCount:
+    """Parameter counts for one module of a constructed model.
+
+    ``requires_grad`` counts every element of tensors with ``requires_grad``.
+    ``trainable`` counts what the optimizer can change: a row-masked embedding
+    table contributes only its unmasked rows. ``active_per_forward`` is the
+    total for modules declared dense, 0 for modules without parameters and
+    ``"unavailable"`` otherwise.
+    """
+
+    module: str
+    total: int
+    requires_grad: int
+    trainable: int
+    active_per_forward: int | str
+
+
+def checkpoint_snapshot_from_env(environ: Mapping[str, str] | None = None) -> Path | None:
+    """Return the snapshot directory named by ``PRISM_OLMO_SNAPSHOT``, if set."""
+    value = (os.environ if environ is None else environ).get(SNAPSHOT_ENV, "").strip()
+    return Path(value) if value else None
+
+
+def is_diffusion_backend(name: str) -> bool:
+    """Return True when the registry gives ``name`` any diffusion capability."""
+    return bool(DIFFUSION_CAPABILITIES & describe_backend(name).capabilities)
+
+
+def verify_tokenizer(
+    tokenizer_dir: str | os.PathLike[str] | None = None,
+    *,
+    pin: TokenizerPin = OLMO_TOKENIZER_PIN,
+) -> TokenizerRecord:
+    """Check the tokenizer files' digests, vocabulary and pinned token IDs.
+
+    Reads ``tokenizer.json`` as JSON; never imports a tokenizer library.
+
+    Raises:
+        OlmoPr21PinError: a file is missing or any digest, size or ID differs.
+    """
+    root = REPO_ROOT / pin.path if tokenizer_dir is None else Path(tokenizer_dir)
+    if not root.is_dir():
+        raise OlmoPr21PinError(f"tokenizer directory {_display(root)} does not exist")
+    digests: dict[str, str] = {}
+    for name, expected in pin.files.items():
+        path = root / name
+        if not path.is_file():
+            raise OlmoPr21PinError(f"tokenizer file {name} is missing from {_display(root)}")
+        actual = _sha256_file(path)
+        if actual != expected:
+            raise OlmoPr21PinError(
+                f"tokenizer file {name} has sha256 {actual}; the pinned tokenizer has {expected}"
+            )
+        digests[name] = actual
+
+    vocab = _tokenizer_vocab(json.loads((root / "tokenizer.json").read_text(encoding="utf-8")))
+    if len(vocab) != pin.vocab_size:
+        raise OlmoPr21PinError(
+            f"tokenizer vocabulary has {len(vocab)} tokens; the pin needs {pin.vocab_size}"
+        )
+    fingerprint = _vocab_fingerprint(vocab)
+    if fingerprint != pin.vocab_sha256:
+        raise OlmoPr21PinError(
+            f"tokenizer vocabulary sha256 is {fingerprint}; the pin needs {pin.vocab_sha256}"
+        )
+    wrong = {
+        token: vocab.get(token) for token, tid in pin.token_ids.items() if vocab.get(token) != tid
+    }
+    if wrong:
+        raise OlmoPr21PinError(f"pinned token IDs differ in the tokenizer: {wrong}")
+    return TokenizerRecord(
+        path=_display(root),
+        file_sha256=MappingProxyType(digests),
+        vocab_size=len(vocab),
+        vocab_sha256=fingerprint,
+        token_ids=MappingProxyType(dict(pin.token_ids)),
+    )
+
+
+def verify_checkpoint_snapshot(
+    snapshot_dir: str | os.PathLike[str],
+    *,
+    pin: CheckpointPin = OLMO_CHECKPOINT_PIN,
+    hash_weights: bool = False,
+) -> CheckpointRecord:
+    """Verify a local Hugging Face cache snapshot of the pinned checkpoint.
+
+    The snapshot must sit in the cache layout
+    ``models--<org>--<name>/snapshots/<revision>`` and ``refs/main`` must name the
+    pinned revision, because training loads the model by id through ``refs/main``.
+    Sizes and git blob IDs are always checked; the shards' sha256 only when
+    ``hash_weights`` is True (it reads about 5 GB). The embedding widths come
+    from the safetensors headers. Nothing is downloaded.
+
+    Raises:
+        OlmoPr21PinError: anything differs from the pin.
+    """
+    snapshot = Path(snapshot_dir)
+    if not snapshot.is_dir():
+        raise OlmoPr21PinError(f"checkpoint snapshot {_display(snapshot)} is not a directory")
+    repo_dir = "models--" + pin.model_id.replace("/", "--")
+    if snapshot.parent.name != "snapshots" or snapshot.parent.parent.name != repo_dir:
+        raise OlmoPr21PinError(
+            f"checkpoint snapshot {_display(snapshot)} is not a Hugging Face cache snapshot of "
+            f"{pin.model_id} (expected {repo_dir}/snapshots/{pin.revision}); training loads the "
+            "model by id from that cache"
+        )
+    if snapshot.name != pin.revision:
+        raise OlmoPr21PinError(
+            f"checkpoint snapshot is revision {snapshot.name}; the pin is {pin.revision}"
+        )
+    refs_main = snapshot.parent.parent / "refs" / "main"
+    if not refs_main.is_file():
+        raise OlmoPr21PinError(
+            f"{repo_dir}/refs/main is missing; training resolves the model through it"
+        )
+    ref = refs_main.read_text(encoding="utf-8").strip()
+    if ref != pin.revision:
+        raise OlmoPr21PinError(
+            f"{repo_dir}/refs/main points at {ref}, not the pinned revision {pin.revision}; "
+            "training would load a different checkpoint"
+        )
+
+    files: dict[str, dict[str, Any]] = {}
+    for name, expected in pin.files.items():
+        path = snapshot / name
+        if not path.is_file():
+            raise OlmoPr21PinError(f"checkpoint file {name} is missing from the snapshot")
+        size = path.stat().st_size
+        if size != expected.size:
+            raise OlmoPr21PinError(
+                f"checkpoint file {name} has {size} bytes; the pin has {expected.size}"
+            )
+        entry: dict[str, Any] = {"size": size}
+        if expected.git_blob_sha1 is not None:
+            blob = git_blob_sha1(path)
+            if blob != expected.git_blob_sha1:
+                raise OlmoPr21PinError(
+                    f"checkpoint file {name} has git blob {blob}; the pin has "
+                    f"{expected.git_blob_sha1}"
+                )
+            entry["git_blob_sha1"] = blob
+        if expected.sha256 is not None and hash_weights:
+            digest = _sha256_file(path)
+            if digest != expected.sha256:
+                raise OlmoPr21PinError(
+                    f"checkpoint file {name} has sha256 {digest}; the pin has {expected.sha256}"
+                )
+            entry["sha256"] = digest
+        files[name] = entry
+
+    config = _checkpoint_config(snapshot / "config.json", pin)
+    embeddings = _embedding_shapes(snapshot, pin, tied=bool(config["tie_word_embeddings"]))
+    return CheckpointRecord(
+        snapshot=f"<{SNAPSHOT_ENV}>",
+        revision=pin.revision,
+        refs_main=ref,
+        weights_hashed=hash_weights,
+        files=MappingProxyType(files),
+        config=MappingProxyType(config),
+        embeddings=MappingProxyType(embeddings),
+    )
+
+
+def git_blob_sha1(path: str | os.PathLike[str]) -> str:
+    """Return the git blob ID of a file (what the Hub reports for non-LFS files)."""
+    file_path = Path(path)
+    digest = hashlib.sha1(usedforsecurity=False)
+    digest.update(b"blob %d\0" % file_path.stat().st_size)
+    with file_path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def resolve_olmo_pr21_ar(
+    *,
+    preset: str = DEFAULT_PRESET,
+    seed: int = REFERENCE_SEED,
+    regime: str = "maximal_frozen",
+    scale: str = "1b",
+    extra_overrides: Sequence[str] = (),
+    catalog_path: str | os.PathLike[str] | None = None,
+    snapshot_dir: str | os.PathLike[str] | None = None,
+    hash_weights: bool = False,
+    pin: OlmoArmPin = OLMO_PR21_ARM,
+) -> OlmoPr21Resolution:
+    """Resolve the ``olmo_pr21_ar`` selector to the pinned PR #21 OLMo arm.
+
+    Args:
+        preset: a PR #21 benchmark mixture preset.
+        seed: 42 for reference replication, or a matched repeat seed (43, 44).
+        regime: must be ``maximal_frozen``; LoRA and smoke runs cannot fill the
+            OLMo reference cells.
+        scale: passed to the reviewed launcher, which accepts only ``1b``.
+        extra_overrides: run plumbing only (``wandb.*`` or ``hydra.*``). Anything
+            that changes the arm belongs to a separate corrected run.
+        catalog_path: the catalog to read; defaults to the reviewed catalog.
+        snapshot_dir: a local checkpoint snapshot; defaults to
+            ``PRISM_OLMO_SNAPSHOT``. Without one the checkpoint check is BLOCKED.
+        hash_weights: also hash the weight shards of the snapshot.
+        pin: the arm's pins.
+
+    Raises:
+        OlmoPr21PinError: any field differs from the pin, or the request selects
+            a diffusion model, another regime or another scale.
+    """
+    _check_request(pin, preset=preset, seed=seed, regime=regime)
+    extras = _check_extra_overrides(extra_overrides)
+    launcher = _load_launcher()
+    catalog = REPO_ROOT / pin.catalog if catalog_path is None else Path(catalog_path)
+    if not catalog.is_file():
+        raise OlmoPr21PinError(f"catalog {_display(catalog)} does not exist")
+
+    try:
+        variant, merged, cli = launcher.build_hydra_overrides(
+            preset=preset,
+            regime=regime,
+            seed=seed,
+            scale=scale,
+            catalog_path=catalog,
+            mixture_path=REPO_ROOT / MIXTURE_PATH,
+        )
+        _, parent, _ = launcher.lookup_experiment(catalog, variant)
+    except SystemExit as exc:
+        raise OlmoPr21PinError(
+            f"catalog {_display(catalog)} has no variant for regime {regime!r}"
+        ) from exc
+    except ValueError as exc:
+        raise OlmoPr21PinError(f"the reviewed launcher rejected the request: {exc}") from exc
+    if variant != pin.variant:
+        raise OlmoPr21PinError(f"launcher resolved variant {variant!r}; the pin is {pin.variant!r}")
+    parent_id = parent.get("id") if isinstance(parent, Mapping) else None
+    if parent_id != pin.experiment:
+        raise OlmoPr21PinError(
+            f"variant {variant!r} belongs to {parent_id!r}; the pin is {pin.experiment!r}"
+        )
+    _check_launcher_overrides(merged, pin)
+    launcher_cli = tuple(str(item) for item in cli)
+
+    labels = (f"exp={pin.exp_config}",)
+    selector_overrides = (*labels, f"model.backend={pin.backend}")
+    hydra_cli = (*launcher_cli, *selector_overrides, *extras)
+    source_config, choices = _compose((*launcher_cli, *labels, *extras))
+    _check_composed(source_config, choices, pin, preset=preset, seed=seed)
+
+    run_config, run_choices = _compose(hydra_cli)
+    expected = copy.deepcopy(source_config)
+    expected["model"]["backend"] = pin.backend
+    if run_config != expected or run_choices != choices:
+        raise OlmoPr21PinError(
+            "the selector's overrides changed more than model.backend; the arm must stay the "
+            "PR #21 configuration"
+        )
+    model = run_config["model"]
+    descriptor = resolve_backend(
+        backend=model["backend"],
+        llm_backbone_id=model["backbone_id"],
+        contract_version=model["backend_contract_version"],
+        required_capabilities=AR_CAPABILITIES,
+    )
+    if descriptor.name != pin.backend or is_diffusion_backend(descriptor.name):
+        raise OlmoPr21PinError(f"selector resolved backend {descriptor.name!r}, not {pin.backend}")
+
+    tokenizer = verify_tokenizer(REPO_ROOT / model["tokenizer_id"], pin=pin.tokenizer)
+    snapshot = snapshot_dir if snapshot_dir is not None else checkpoint_snapshot_from_env()
+    checkpoint: CheckpointRecord | None = None
+    if snapshot is None:
+        status = (
+            f"BLOCKED: {SNAPSHOT_ENV} is not set; the checkpoint width, digests and refs/main "
+            "are unverified (the pins are Hub metadata)"
+        )
+    else:
+        checkpoint = verify_checkpoint_snapshot(
+            snapshot, pin=pin.checkpoint, hash_weights=hash_weights
+        )
+        status = "verified" if hash_weights else "verified (weight shards not hashed)"
+
+    composed_json = json.dumps(run_config, sort_keys=True, separators=(",", ":"), default=str)
+    training_node = run_config["training"]
+    training = {key: training_node[key] for key in pin.training}
+    for key in ("scheduler_type", "warmup_steps", "min_lr_ratio"):
+        if key in training_node:
+            training[key] = training_node[key]
+    return OlmoPr21Resolution(
+        selector=pin.selector,
+        backend=descriptor.name,
+        backend_capabilities=tuple(sorted(descriptor.capabilities)),
+        catalog=_display(catalog),
+        experiment=pin.experiment,
+        variant=variant,
+        regime=regime,
+        scale=scale,
+        model_preset=choices["model"],
+        preset=preset,
+        seed=seed,
+        checkpoint_id=model["backbone_id"],
+        checkpoint_revision=model["backbone_revision"],
+        tokenizer_id=model["tokenizer_id"],
+        embedding_width=pin.embedding_width,
+        launcher_cli=launcher_cli,
+        selector_overrides=selector_overrides,
+        extra_overrides=extras,
+        hydra_cli=hydra_cli,
+        choices=MappingProxyType(dict(choices)),
+        trainable_tokens=pin.trainable_tokens,
+        trainable_token_ids=tuple(tokenizer.token_ids[token] for token in pin.trainable_tokens),
+        training=MappingProxyType(training),
+        tokenizer=tokenizer,
+        source_digests=MappingProxyType(_source_digests(catalog, choices)),
+        composed_config_json=composed_json,
+        composed_config_sha256=hashlib.sha256(composed_json.encode("utf-8")).hexdigest(),
+        checkpoint_status=status,
+        checkpoint=checkpoint,
+    )
+
+
+def launcher_dry_run(
+    *,
+    preset: str = DEFAULT_PRESET,
+    seed: int = REFERENCE_SEED,
+    regime: str = "maximal_frozen",
+    scale: str = "1b",
+) -> LauncherDryRun:
+    """Run the reviewed launcher's ``--dry-run`` in-process and parse its output."""
+    launcher = _load_launcher()
+    argv: tuple[str, ...] = ("--dry-run", "--preset", preset, "--regime", regime)
+    argv = (*argv, "--seed", str(seed), "--scale", scale)
+    buffer = io.StringIO()
+    try:
+        with contextlib.redirect_stdout(buffer):
+            code = launcher.main(list(argv))
+    except SystemExit as exc:
+        raise OlmoPr21PinError(f"launcher dry run exited with {exc.code!r}") from exc
+    except ValueError as exc:
+        raise OlmoPr21PinError(f"the reviewed launcher rejected the dry run: {exc}") from exc
+    if code != 0:
+        raise OlmoPr21PinError(f"launcher dry run returned {code}")
+    return parse_launcher_dry_run(buffer.getvalue(), argv=argv)
+
+
+def parse_launcher_dry_run(text: str, *, argv: Sequence[str] = ()) -> LauncherDryRun:
+    """Parse the launcher's dry-run output: a header line, then indented overrides."""
+    lines = text.splitlines()
+    header = None
+    if lines:
+        header = re.fullmatch(r"variant=(\S+) preset=(\S+) preflight_ok=(True|False)", lines[0])
+    if header is None:
+        raise OlmoPr21PinError("launcher dry-run output has no 'variant=... preset=...' header")
+    items = lines[1:]
+    if not all(line.startswith("  ") and len(line) > 2 for line in items):
+        raise OlmoPr21PinError("launcher dry-run output has an unindented override line")
+    return LauncherDryRun(
+        argv=tuple(argv),
+        variant=header.group(1),
+        preset=header.group(2),
+        preflight_ok=header.group(3) == "True",
+        cli=tuple(line[2:] for line in items),
+    )
+
+
+def resolve_pr21_three_arm(
+    *,
+    preset: str = DEFAULT_PRESET,
+    seeds: Sequence[int] = PR21_SEEDS,
+    arms: Sequence[BenchmarkArm] = PR21_ARMS,
+) -> ThreeArmPlan:
+    """Plan the three-model harness (selector ``pr21_three_arm``).
+
+    Resolves the OLMo arm once per seed through ``resolve_olmo_pr21_ar`` and
+    checks the diffusion arms only against the backend registry. It never
+    constructs or imports a model or adapter.
+
+    Raises:
+        OlmoPr21PinError: an arm, seed, task or preset differs from the plan, or a
+            diffusion arm carries a 1B launch label.
+    """
+    seed_tuple = tuple(seeds)
+    if seed_tuple != PR21_SEEDS:
+        raise OlmoPr21PinError(f"the PR #21 benchmark uses seeds {PR21_SEEDS}, not {seed_tuple}")
+    arm_tuple = tuple(arms)
+    if tuple(arm.name for arm in arm_tuple) != tuple(arm.name for arm in PR21_ARMS):
+        raise OlmoPr21PinError("the three-model harness needs exactly the PR #21 arms, in order")
+    for arm in arm_tuple:
+        _check_arm(arm)
+
+    tasks, objectives, weights = _mixture_tasks(preset)
+    runs = tuple(product((arm.name for arm in arm_tuple), seed_tuple))
+    cells = tuple((arm, seed, task) for arm, seed in runs for task in tasks)
+    contrasts = tuple(cell for cell in cells if cell[0] != arm_tuple[0].name)
+    olmo = {seed: resolve_olmo_pr21_ar(preset=preset, seed=seed) for seed in seed_tuple}
+    return ThreeArmPlan(
+        selector=PR21_THREE_ARM,
+        preset=preset,
+        arms=arm_tuple,
+        seeds=seed_tuple,
+        tasks=tasks,
+        task_objectives=MappingProxyType(objectives),
+        task_weights=MappingProxyType(weights),
+        runs=runs,
+        cells=cells,
+        contrasts=contrasts,
+        sensitivity_runs=SENSITIVITY_RUNS,
+        olmo=MappingProxyType(olmo),
+    )
+
+
+def parameter_report(
+    model: Any, *, dense_modules: Iterable[str] = ()
+) -> tuple[ModuleParameterCount, ...]:
+    """Count total, trainable and active-per-forward parameters by module.
+
+    Rows cover each top-level child of ``model``, with ``encoders``,
+    ``projectors`` and ``decoders`` split by entry, then a final ``<all>`` row.
+    A container keeps its own row only for parameters none of its entries own.
+    Shared parameters are counted once, under the first module that owns them.
+    Embedding tables masked by ``configure_trainable_token_embeddings`` count
+    only their trainable rows as trainable. A module's active count is its
+    total when it is listed in ``dense_modules`` (every parameter is used in
+    every forward; for a dense transformer this counts its full embedding
+    tables, the usual convention), 0 when it has no parameters, and
+    ``"unavailable"`` otherwise.
+    """
+    dense = set(dense_modules)
+    masked = _row_masked_tables(model)
+    seen_modules: set[int] = set()
+    seen_params: set[int] = set()
+    rows: list[ModuleParameterCount] = []
+    for name, child in _report_modules(model):
+        if id(child) in seen_modules:
+            continue
+        seen_modules.add(id(child))
+        total = requires_grad = trainable = 0
+        for param in child.parameters():
+            if id(param) in seen_params:
+                continue
+            seen_params.add(id(param))
+            numel = int(param.numel())
+            total += numel
+            if param.requires_grad:
+                requires_grad += numel
+                trainable += masked.get(id(param), numel)
+        if name in _GROUPED_CHILDREN and total == 0:
+            continue
+        is_dense = name in dense or name.split(".")[0] in dense
+        active: int | str = total if is_dense or total == 0 else UNAVAILABLE
+        rows.append(ModuleParameterCount(name, total, requires_grad, trainable, active))
+
+    for param in model.parameters():
+        if id(param) not in seen_params:
+            raise OlmoPr21PinError("a parameter is not owned by any reported module")
+    actives = [row.active_per_forward for row in rows]
+    all_active: int | str = (
+        sum(value for value in actives if isinstance(value, int))
+        if all(isinstance(value, int) for value in actives)
+        else UNAVAILABLE
+    )
+    rows.append(
+        ModuleParameterCount(
+            "<all>",
+            sum(row.total for row in rows),
+            sum(row.requires_grad for row in rows),
+            sum(row.trainable for row in rows),
+            all_active,
+        )
+    )
+    return tuple(rows)
+
+
+REFERENCE_OUTPUTS: Final = (
+    "launcher_dry_run",
+    "resolved_config",
+    "tokenizer_and_template",
+    "example_trace",
+    "trainable_rows",
+    "learning_rates",
+    "token_masks",
+    "shifted_ce",
+    "structured_losses",
+    "representative_predictions",
+    "gradients",
+    "first_update",
+)
+OFFLINE_REFERENCE_OUTPUTS: Final = (
+    "launcher_dry_run",
+    "resolved_config",
+    "tokenizer_and_template",
+    "trainable_rows",
+    "learning_rates",
+)
+
+
+@dataclass(frozen=True)
+class ReferenceRunInputs:
+    """Inputs of one OLMo reference run.
+
+    The same inputs, seeded weights and data draws are used at every milestone.
+    ``snapshot`` is the local checkpoint snapshot the probe loads.
+    """
+
+    resolution: OlmoPr21Resolution
+    routes: tuple[str, ...] = PHASE0_OLMO_ROUTES
+    snapshot: str | None = None
+    weight_seed: int = REFERENCE_SEED
+    draw_seed: int = REFERENCE_SEED
+
+
+class OlmoPr21ReferenceRunner:
+    """Benchmark reference runner for the OLMo arm.
+
+    It packages the Phase 0 six-route OLMo probe. Outputs that can be derived
+    offline (launcher dry run, resolved config, tokenizer and template,
+    trainable rows, configured learning rates) are real. Every other output
+    needs the probe on the pinned checkpoint with real assets and raises
+    ``NotImplementedError`` until that run exists; nothing is synthesized, and
+    no tiny fixture, published score, LoRA run or causal diagnostic of another
+    model can stand in for it.
+    """
+
+    probe: Final = PHASE0_PROBE
+    outputs: Final = REFERENCE_OUTPUTS
+
+    def __init__(self, inputs: ReferenceRunInputs) -> None:
+        if tuple(inputs.routes) != PHASE0_OLMO_ROUTES:
+            raise OlmoPr21PinError(f"the OLMo reference routes are {PHASE0_OLMO_ROUTES}")
+        self.inputs = inputs
+
+    def output_status(self) -> dict[str, str]:
+        """Return ``offline`` or the BLOCKED reason for every reference output."""
+        return {
+            name: "offline" if name in OFFLINE_REFERENCE_OUTPUTS else _blocked_message(name)
+            for name in REFERENCE_OUTPUTS
+        }
+
+    def launcher_dry_run(self) -> LauncherDryRun:
+        """Run the launcher dry run and check it matches the resolution."""
+        resolution = self.inputs.resolution
+        if resolution.catalog != CATALOG_PATH:
+            raise OlmoPr21PinError("the launcher dry run reads only the reviewed catalog")
+        run = launcher_dry_run(
+            preset=resolution.preset,
+            seed=resolution.seed,
+            regime=resolution.regime,
+            scale=resolution.scale,
+        )
+        if run.variant != resolution.variant or run.cli != resolution.launcher_cli:
+            raise OlmoPr21PinError("the launcher dry run differs from the resolved overrides")
+        return run
+
+    def resolved_config(self) -> dict[str, Any]:
+        """Return the composed Hydra config (interpolations unresolved)."""
+        config = json.loads(self.inputs.resolution.composed_config_json)
+        assert isinstance(config, dict)
+        return config
+
+    def tokenizer_and_template(self) -> dict[str, Any]:
+        """Return the tokenizer record and the ChatML template's source digest."""
+        return {
+            "tokenizer": _plain(self.inputs.resolution.tokenizer),
+            "template": {
+                "path": CHAT_TEMPLATE_PATH,
+                "sha256": _sha256_file(REPO_ROOT / CHAT_TEMPLATE_PATH),
+            },
+        }
+
+    def trainable_rows(self) -> dict[str, int]:
+        """Return the row-masked trainable embedding rows, token to row ID."""
+        resolution = self.inputs.resolution
+        return dict(zip(resolution.trainable_tokens, resolution.trainable_token_ids, strict=True))
+
+    def learning_rates(self) -> dict[str, Any]:
+        """Return the configured learning rates and the optimizer group rules."""
+        training = self.inputs.resolution.training
+        connector = training["lr_connector"]
+        decay = training["weight_decay"]
+        return {
+            "learning_rate": training["learning_rate"],
+            "lr_connector": connector,
+            "weight_decay": decay,
+            "groups": {
+                "connector": {"lr": connector, "weight_decay": decay},
+                "decoders": {"lr": connector, "weight_decay": decay},
+                "new_token_embeddings": {"lr": connector, "weight_decay": 0.0},
+            },
+            "source": "configured; the optimizer's groups are recorded by the reference run",
+        }
+
+    def example_trace(self) -> NoReturn:
+        """Example trace of each route. BLOCKED until the Phase 0 probe runs."""
+        raise NotImplementedError(_blocked_message("example_trace"))
+
+    def token_masks(self) -> NoReturn:
+        """Text and modality token masks. BLOCKED until the Phase 0 probe runs."""
+        raise NotImplementedError(_blocked_message("token_masks"))
+
+    def shifted_ce(self) -> NoReturn:
+        """Shifted cross-entropy per route. BLOCKED until the Phase 0 probe runs."""
+        raise NotImplementedError(_blocked_message("shifted_ce"))
+
+    def structured_losses(self) -> NoReturn:
+        """Structured decoder losses. BLOCKED until the Phase 0 probe runs."""
+        raise NotImplementedError(_blocked_message("structured_losses"))
+
+    def representative_predictions(self) -> NoReturn:
+        """Greedy predictions per route. BLOCKED until the Phase 0 probe runs."""
+        raise NotImplementedError(_blocked_message("representative_predictions"))
+
+    def gradients(self) -> NoReturn:
+        """Gradients of the trainable groups. BLOCKED until the Phase 0 probe runs."""
+        raise NotImplementedError(_blocked_message("gradients"))
+
+    def first_update(self) -> NoReturn:
+        """The first optimizer update. BLOCKED until the Phase 0 probe runs."""
+        raise NotImplementedError(_blocked_message("first_update"))
+
+
+def _blocked_message(output: str) -> str:
+    return (
+        f"BLOCKED: the OLMo reference output {output!r} needs {PHASE0_PROBE}; the Aurora "
+        "reference job has not run. Never synthesize this output."
+    )
+
+
+def _check_request(pin: OlmoArmPin, *, preset: str, seed: int, regime: str) -> None:
+    if regime == "lora":
+        raise OlmoPr21PinError(
+            "regime 'lora' is a LoRA run; it cannot fill the OLMo reference cells, which use "
+            f"{pin.variant} ({pin.regime})"
+        )
+    if regime == "smoke":
+        raise OlmoPr21PinError(
+            "regime 'smoke' is an engineering check with a different variant; the OLMo "
+            f"reference arm is {pin.variant} ({pin.regime})"
+        )
+    if regime != pin.regime:
+        raise OlmoPr21PinError(f"unsupported regime {regime!r}; the OLMo arm is {pin.regime!r}")
+    if preset not in PR21_PRESETS:
+        raise OlmoPr21PinError(
+            f"preset {preset!r} is not a PR #21 benchmark preset; expected one of {PR21_PRESETS}"
+        )
+    if type(seed) is not int or seed not in PR21_SEEDS:
+        raise OlmoPr21PinError(
+            f"seed {seed!r} is not a PR #21 benchmark seed; use 42 for reference replication "
+            "and 43 or 44 for matched repeats"
+        )
+
+
+def _check_extra_overrides(extra_overrides: Sequence[str]) -> tuple[str, ...]:
+    if isinstance(extra_overrides, str):
+        raise OlmoPr21PinError("extra_overrides must be a sequence of strings, not one string")
+    extras = tuple(extra_overrides)
+    if not extras:
+        return ()
+    if not all(isinstance(item, str) for item in extras):
+        raise OlmoPr21PinError("extra_overrides must be strings")
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+    from hydra.core.override_parser.types import OverrideType
+
+    try:
+        parsed = OverridesParser.create().parse_overrides(list(extras))
+    except Exception as exc:
+        raise OlmoPr21PinError(f"could not parse extra overrides: {exc}") from exc
+    for text, override in zip(extras, parsed, strict=True):
+        key = override.key_or_group
+        if key == "model.backend":
+            value = override.value()
+            if (
+                isinstance(value, str)
+                and value in _known_backends()
+                and is_diffusion_backend(value)
+            ):
+                raise OlmoPr21PinError(
+                    f"{text!r} selects a diffusion model; {OLMO_PR21_ARM.variant} is the 1B OLMo "
+                    "autoregressive launch and never carries a diffusion model. Use the "
+                    f"{PR21_THREE_ARM!r} harness for the diffusion arms"
+                )
+            raise OlmoPr21PinError(f"{text!r}: the selector already pins model.backend=hf_ar")
+        allowed = (
+            key.split(".", 1)[0] in _EXTRA_OVERRIDE_ROOTS
+            and "." in key
+            and override.type == OverrideType.CHANGE
+            and override.package is None
+            and not override.is_sweep_override()
+        )
+        if not allowed:
+            raise OlmoPr21PinError(
+                f"extra override {text!r} would change the pinned arm; only plain wandb.* and "
+                "hydra.* settings are allowed, and any other change is a separate corrected run"
+            )
+    return extras
+
+
+def _known_backends() -> frozenset[str]:
+    from src.backends import list_backends
+
+    return frozenset(list_backends())
+
+
+def _load_launcher() -> Any:
+    root = str(REPO_ROOT)
+    if root not in sys.path:
+        sys.path.append(root)
+    try:
+        launcher = importlib.import_module(LAUNCHER_MODULE)
+    except ImportError as exc:
+        raise OlmoPr21PinError(
+            f"cannot import the reviewed launcher {LAUNCHER_PATH}: {exc}"
+        ) from exc
+    location = getattr(launcher, "__file__", None)
+    if location is None or Path(location).resolve() != (REPO_ROOT / LAUNCHER_PATH).resolve():
+        raise OlmoPr21PinError(f"{LAUNCHER_MODULE} is not this checkout's {LAUNCHER_PATH}")
+    return launcher
+
+
+def _check_launcher_overrides(merged: Mapping[str, Any], pin: OlmoArmPin) -> None:
+    for key in ("model.backend", "model.backend_options", "model.backend_contract_version"):
+        if key not in merged:
+            continue
+        value = merged[key]
+        if (
+            key == "model.backend"
+            and isinstance(value, str)
+            and value in _known_backends()
+            and is_diffusion_backend(value)
+        ):
+            raise OlmoPr21PinError(
+                f"catalog variant {pin.variant} sets model.backend={value!r}, a diffusion model; "
+                "a diffusion model must never be labeled as the 1B OLMo launch"
+            )
+        raise OlmoPr21PinError(
+            f"catalog variant {pin.variant} sets {key}; the reviewed PR #21 catalog does not"
+        )
+
+
+def _compose(overrides: Sequence[str]) -> tuple[dict[str, Any], dict[str, str]]:
+    from hydra import compose, initialize_config_dir
+    from hydra.core.global_hydra import GlobalHydra
+    from omegaconf import OmegaConf
+
+    if GlobalHydra.instance().is_initialized():
+        raise OlmoPr21PinError(
+            "Hydra is already initialized in this process; resolve the selector before "
+            "starting a Hydra app and pass its hydra_cli to that app"
+        )
+    try:
+        with initialize_config_dir(version_base="1.2", config_dir=str(REPO_ROOT / CONF_DIR)):
+            cfg = compose(config_name="config", overrides=list(overrides), return_hydra_config=True)
+    except Exception as exc:
+        raise OlmoPr21PinError(f"Hydra composition failed: {exc}") from exc
+    container = OmegaConf.to_container(cfg, resolve=False)
+    if not isinstance(container, dict):
+        raise OlmoPr21PinError("Hydra composition did not produce a mapping")
+    config: dict[str, Any] = {}
+    for key, value in container.items():
+        if not isinstance(key, str):
+            raise OlmoPr21PinError(f"Hydra composition produced a non-string key {key!r}")
+        config[key] = value
+    hydra_node = config.pop("hydra")
+    raw_choices = hydra_node["runtime"]["choices"]
+    choices = {
+        str(group): str(choice)
+        for group, choice in raw_choices.items()
+        if not str(group).startswith("hydra/")
+    }
+    return config, choices
+
+
+_MISSING: Final = object()
+
+
+def _lookup(container: Mapping[str, Any], dotted: str) -> Any:
+    node: Any = container
+    for part in dotted.split("."):
+        if not isinstance(node, Mapping) or part not in node:
+            return _MISSING
+        node = node[part]
+    return node
+
+
+def _same(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, (list, tuple)):
+        return (
+            isinstance(actual, list)
+            and len(actual) == len(expected)
+            and all(_same(a, e) for a, e in zip(actual, expected, strict=True))
+        )
+    if isinstance(expected, Mapping):
+        return (
+            isinstance(actual, Mapping)
+            and set(actual) == set(expected)
+            and all(_same(actual[key], value) for key, value in expected.items())
+        )
+    return type(actual) is type(expected) and actual == expected
+
+
+def _check_composed(
+    config: Mapping[str, Any],
+    choices: Mapping[str, str],
+    pin: OlmoArmPin,
+    *,
+    preset: str,
+    seed: int,
+) -> None:
+    backend = _lookup(config, "model.backend")
+    if isinstance(backend, str) and backend in _known_backends() and is_diffusion_backend(backend):
+        raise OlmoPr21PinError(
+            f"the composed config selects diffusion backend {backend!r}; {pin.variant} is the 1B "
+            "OLMo autoregressive launch and never carries a diffusion model"
+        )
+    if choices.get("model") != pin.model_preset:
+        raise OlmoPr21PinError(
+            f"the catalog selects model preset {choices.get('model')!r}; the OLMo arm is "
+            f"{pin.model_preset!r}"
+        )
+    if choices.get("exp") != pin.exp_config:
+        raise OlmoPr21PinError(f"the exp group is {choices.get('exp')!r}, not {pin.exp_config!r}")
+
+    ids = pin.tokenizer.token_ids
+    width = pin.embedding_width
+    expected: dict[str, Any] = {
+        "model.backend": None,
+        "model.backend_contract_version": 1,
+        "model.backbone_id": pin.checkpoint.model_id,
+        "model.backbone_revision": pin.checkpoint.revision,
+        "model.tokenizer_id": pin.tokenizer.path,
+        "model.freeze_backbone": True,
+        "model.freeze_encoders": True,
+        "model.trainable_token_ids": list(pin.trainable_tokens),
+        "model.modalities": list(pin.modalities),
+        "model.output_decoders": list(pin.output_decoders),
+        "model.is_interleaved_qa": True,
+        "model.d_text": width,
+        "model.decoder_configs.time_series.bridge.output_dim": width,
+        "model.modality_start_end_token_indices.time_series": [ids["<ts>"], ids["<ts/>"]],
+        "model.modality_start_end_token_indices.crystal": [
+            ids["<crystal_start>"],
+            ids["<crystal_end>"],
+        ],
+        "model.modality_start_end_token_indices.dna_reference": [
+            "<dna_ref_start>",
+            "<dna_ref_end>",
+        ],
+        "model.modality_start_end_token_indices.dna_variant": [
+            "<dna_var_start>",
+            "<dna_var_end>",
+        ],
+        "model.decoder_configs.crystal.atom_token_ids": [
+            ids[f"[atoms_{index}]"] for index in range(8)
+        ],
+        **{f"training.{key}": value for key, value in pin.training.items()},
+        "data.mixture_config": MIXTURE_PATH,
+        "data.mixture_preset": preset,
+        "system.seed": seed,
+        "exp.id": pin.selector,
+        "exp.variant": pin.variant,
+    }
+    mismatches = []
+    for path, value in expected.items():
+        actual = _lookup(config, path)
+        if not _same(actual, value):
+            shown = "<missing>" if actual is _MISSING else repr(actual)
+            mismatches.append(f"{path} is {shown}, expected {value!r}")
+    if _lookup(config, "model.backend_options") not in (_MISSING, None):
+        mismatches.append("model.backend_options is set; the OLMo arm has none")
+    if mismatches:
+        raise OlmoPr21PinError(
+            "the composed config does not match the pinned OLMo arm: " + "; ".join(mismatches)
+        )
+
+
+def _check_arm(arm: BenchmarkArm) -> None:
+    descriptor = describe_backend(arm.backend)
+    missing = set(arm.required_capabilities) - descriptor.capabilities
+    if missing:
+        raise OlmoPr21PinError(
+            f"arm {arm.name!r}: backend {arm.backend!r} lacks capabilities {sorted(missing)}"
+        )
+    diffusion = is_diffusion_backend(arm.backend)
+    if arm.role == "reference":
+        if diffusion or arm.backend != OLMO_PR21_ARM.backend:
+            raise OlmoPr21PinError(f"the reference arm {arm.name!r} must be the hf_ar OLMo arm")
+        return
+    if not diffusion:
+        raise OlmoPr21PinError(f"contrast arm {arm.name!r} is not a diffusion backend")
+    if arm.launch_scale is not None or arm.catalog_variant is not None:
+        raise OlmoPr21PinError(
+            f"diffusion arm {arm.name!r} carries launch label "
+            f"{arm.launch_scale!r}/{arm.catalog_variant!r}; a diffusion model is never a 1B launch"
+        )
+
+
+def _mixture_tasks(preset: str) -> tuple[tuple[str, ...], dict[str, str], dict[str, float]]:
+    # CI installs no PyYAML stubs; the other src modules that import yaml are under ignore_errors.
+    import yaml  # type: ignore[import-untyped]
+
+    from src.data.hierarchical_mixture import resolve_hierarchical_preset
+
+    if preset not in PR21_PRESETS:
+        raise OlmoPr21PinError(f"preset {preset!r} is not a PR #21 benchmark preset")
+    mixture = yaml.safe_load((REPO_ROOT / MIXTURE_PATH).read_text(encoding="utf-8"))
+    sources = mixture["sources"]
+    scientific = {
+        name: str(source["objective"])
+        for name, source in sources.items()
+        if source.get("modality") != "text"
+    }
+    if set(scientific) != set(PR21_TASKS) or TEXT_REPLAY_ROUTE in scientific:
+        raise OlmoPr21PinError(
+            f"the mixture's scientific sources are {sorted(scientific)}; the benchmark tasks are "
+            f"{sorted(PR21_TASKS)}"
+        )
+    weights = resolve_hierarchical_preset(mixture, preset)
+    objectives = {task: scientific[task] for task in PR21_TASKS}
+    return PR21_TASKS, objectives, {name: float(value) for name, value in weights.items()}
+
+
+def _checkpoint_config(path: Path, pin: CheckpointPin) -> dict[str, Any]:
+    config = json.loads(path.read_text(encoding="utf-8"))
+    if not isinstance(config, dict):
+        raise OlmoPr21PinError("checkpoint config.json is not a JSON object")
+    if config.get("model_type") != pin.model_type:
+        raise OlmoPr21PinError(
+            f"checkpoint model_type is {config.get('model_type')!r}; the pin is {pin.model_type!r}"
+        )
+    hidden = config.get("hidden_size")
+    if type(hidden) is not int or hidden != pin.hidden_size:
+        raise OlmoPr21PinError(
+            f"checkpoint hidden_size is {hidden!r}; the OLMo arm needs {pin.hidden_size}-wide "
+            "embeddings"
+        )
+    tied = config.get("tie_word_embeddings", False)
+    if not isinstance(tied, bool):
+        raise OlmoPr21PinError("checkpoint tie_word_embeddings is not a boolean")
+    keys = (
+        "architectures",
+        "vocab_size",
+        "num_hidden_layers",
+        "intermediate_size",
+        "num_attention_heads",
+        "num_key_value_heads",
+        "torch_dtype",
+    )
+    observed = {key: config.get(key) for key in keys}
+    return {
+        "model_type": pin.model_type,
+        "hidden_size": hidden,
+        "tie_word_embeddings": tied,
+        **observed,
+    }
+
+
+def _embedding_shapes(
+    snapshot: Path, pin: CheckpointPin, *, tied: bool
+) -> dict[str, dict[str, Any]]:
+    index = json.loads((snapshot / "model.safetensors.index.json").read_text(encoding="utf-8"))
+    weight_map = index.get("weight_map") if isinstance(index, dict) else None
+    if not isinstance(weight_map, dict):
+        raise OlmoPr21PinError("checkpoint index has no weight_map")
+    names = ["model.embed_tokens.weight"] + ([] if tied else ["lm_head.weight"])
+    shapes: dict[str, dict[str, Any]] = {}
+    headers: dict[str, dict[str, Any]] = {}
+    for name in names:
+        shard = weight_map.get(name)
+        if not isinstance(shard, str) or shard not in pin.files:
+            raise OlmoPr21PinError(f"checkpoint index maps {name} to {shard!r}, not a pinned shard")
+        if shard not in headers:
+            headers[shard] = _safetensors_header(snapshot / shard)
+        entry = headers[shard].get(name)
+        if not isinstance(entry, dict):
+            raise OlmoPr21PinError(f"shard {shard} has no tensor {name}")
+        shape = entry.get("shape")
+        dtype = entry.get("dtype")
+        offsets = entry.get("data_offsets")
+        if (
+            not isinstance(shape, list)
+            or len(shape) != 2
+            or not all(type(dim) is int and dim > 0 for dim in shape)
+        ):
+            raise OlmoPr21PinError(f"{name} has shape {shape!r}; expected a 2-D table")
+        if shape[1] != pin.hidden_size:
+            raise OlmoPr21PinError(
+                f"{name} is {shape[1]} wide; the OLMo arm needs {pin.hidden_size}-wide embeddings"
+            )
+        itemsize = _SAFETENSORS_ITEMSIZE.get(str(dtype))
+        if (
+            itemsize is None
+            or not isinstance(offsets, list)
+            or len(offsets) != 2
+            or offsets[1] - offsets[0] != shape[0] * shape[1] * itemsize
+        ):
+            raise OlmoPr21PinError(f"{name} has inconsistent dtype or data offsets in {shard}")
+        shapes[name] = {"shard": shard, "dtype": dtype, "shape": list(shape)}
+    return shapes
+
+
+def _safetensors_header(path: Path) -> dict[str, Any]:
+    with path.open("rb") as handle:
+        prefix = handle.read(8)
+        if len(prefix) != 8:
+            raise OlmoPr21PinError(f"{path.name} is too short to be a safetensors file")
+        (length,) = struct.unpack("<Q", prefix)
+        if length <= 0 or length > _MAX_SAFETENSORS_HEADER:
+            raise OlmoPr21PinError(f"{path.name} has an implausible header length {length}")
+        raw = handle.read(length)
+    if len(raw) != length:
+        raise OlmoPr21PinError(f"{path.name} has a truncated header")
+    header = json.loads(raw)
+    if not isinstance(header, dict):
+        raise OlmoPr21PinError(f"{path.name} header is not a JSON object")
+    return header
+
+
+def _tokenizer_vocab(data: Any) -> dict[str, int]:
+    model = data.get("model") if isinstance(data, dict) else None
+    base = model.get("vocab") if isinstance(model, dict) else None
+    if not isinstance(base, dict):
+        raise OlmoPr21PinError("tokenizer.json has no model vocabulary")
+    vocab = {str(token): int(tid) for token, tid in base.items()}
+    for added in data.get("added_tokens", []):
+        token, tid = added.get("content"), added.get("id")
+        if not isinstance(token, str) or type(tid) is not int:
+            raise OlmoPr21PinError("tokenizer.json has a malformed added token")
+        if vocab.get(token, tid) != tid:
+            raise OlmoPr21PinError(f"added token {token!r} conflicts with the model vocabulary")
+        vocab[token] = tid
+    if sorted(vocab.values()) != list(range(len(vocab))):
+        raise OlmoPr21PinError("tokenizer vocabulary IDs are not unique and contiguous")
+    return vocab
+
+
+def _vocab_fingerprint(vocab: Mapping[str, int]) -> str:
+    encoded = json.dumps(dict(vocab), sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+    return hashlib.sha256(encoded.encode("utf-8")).hexdigest()
+
+
+def _sha256_file(path: Path) -> str:
+    digest = hashlib.sha256()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _source_digests(catalog: Path, choices: Mapping[str, str]) -> dict[str, str]:
+    paths = [
+        REPO_ROOT / LAUNCHER_PATH,
+        REPO_ROOT / "tools/_launch_common.py",
+        catalog,
+        REPO_ROOT / CONF_DIR / "config.yaml",
+        REPO_ROOT / CONF_DIR / "model" / f"{choices['model']}.yaml",
+        REPO_ROOT / CONF_DIR / "training" / f"{choices['training']}.yaml",
+        REPO_ROOT / CONF_DIR / "exp" / f"{choices['exp']}.yaml",
+        REPO_ROOT / MIXTURE_PATH,
+        REPO_ROOT / CHAT_TEMPLATE_PATH,
+        REPO_ROOT / "src/data/hierarchical_mixture.py",
+        REPO_ROOT / "src/training/freeze_policy.py",
+        REPO_ROOT / "src/training/trainer_zone_a.py",
+        REPO_ROOT / "src/decoders/lm_head.py",
+        REPO_ROOT / "src/model.py",
+    ]
+    return {_display(path): _sha256_file(path) for path in paths}
+
+
+def _display(path: str | os.PathLike[str]) -> str:
+    resolved = Path(path).resolve()
+    try:
+        return resolved.relative_to(REPO_ROOT).as_posix()
+    except ValueError:
+        return f"<external>/{resolved.name}"
+
+
+def _row_masked_tables(model: Any) -> dict[int, int]:
+    token_ids = tuple(getattr(model, "_trainable_token_id_list", ()) or ())
+    backbone = getattr(model, "backbone", None)
+    if not token_ids or backbone is None:
+        return {}
+    tables: dict[int, int] = {}
+    input_weight = getattr(_call(backbone, "get_input_embeddings"), "weight", None)
+    if input_weight is None:
+        return {}
+    rows = len(token_ids)
+    tables[id(input_weight)] = rows * int(input_weight.shape[1])
+    output_weight = getattr(_call(backbone, "get_output_embeddings"), "weight", None)
+    if (
+        output_weight is not None
+        and output_weight is not input_weight
+        and output_weight.shape[0] == input_weight.shape[0]
+    ):
+        tables[id(output_weight)] = rows * int(output_weight.shape[1])
+    return tables
+
+
+def _call(obj: Any, method: str) -> Any:
+    function = getattr(obj, method, None)
+    return function() if callable(function) else None
+
+
+def _report_modules(model: Any) -> list[tuple[str, Any]]:
+    modules: list[tuple[str, Any]] = []
+    for name, child in model.named_children():
+        if name in _GROUPED_CHILDREN:
+            entries = list(child.named_children())
+            modules.extend((f"{name}.{key}", sub) for key, sub in entries)
+            modules.append((name, child))
+        else:
+            modules.append((name, child))
+    return modules
+
+
+def _plain(value: Any) -> Any:
+    if is_dataclass(value) and not isinstance(value, type):
+        return {item.name: _plain(getattr(value, item.name)) for item in fields(value)}
+    if isinstance(value, Mapping):
+        return {str(key): _plain(item) for key, item in value.items()}
+    if isinstance(value, (list, tuple)):
+        return [_plain(item) for item in value]
+    return value
