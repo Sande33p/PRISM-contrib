@@ -63,9 +63,12 @@ Interpretations of the released behaviour (each is a deliberate choice):
   combination is rejected.
 * ``temperature > 0`` needs an explicit ``torch.Generator``; the global RNG is
   never used. Greedy decoding never draws.
-* ``cancel`` is checked before every forward except the trailing extension.
-  The block in progress is dropped, earlier complete blocks are kept, and the
-  remaining examples report ``"cancelled"`` with no forward.
+* ``cancel`` is checked before each example waits for the model lock, again
+  right after the lock is acquired (so a request cancelled while it waited
+  runs no forward, not even the prefill), and before every later forward
+  except the trailing extension. The block in progress is dropped, earlier
+  complete blocks are kept, and the remaining examples report ``"cancelled"``
+  with no forward.
 * The model must be in eval mode with the ``bidirectional`` paradigm,
   ``mask_token_id`` must equal the model's, and prompts must already have the
   embedding width, dtype and device (nothing is cast).
@@ -262,6 +265,10 @@ def _cancel_probe(cancel: Any) -> Callable[[], bool]:
     if callable(cancel):
         return lambda: bool(cancel())
     raise TypeError("cancel must be None, an object with is_set(), or a zero-argument callable")
+
+
+def _cancelled_before_any_forward(rows: torch.Tensor, route: Route) -> GenerationTrace:
+    return GenerationTrace((), "cancelled", 0, 0, route=route, prompt_rows=int(rows.shape[0]))
 
 
 def _check_eval(model: Any) -> None:
@@ -636,6 +643,9 @@ def _diffuse(
     forwards = _Forwards(model, rows, sampling)
     with attention_mode(model, diffusion_lm=True):
         try:
+            if is_cancelled():
+                # Cancelled while this request waited for the model lock.
+                return _cancelled_before_any_forward(rows, "diffusion")
             seed_logits = forwards.prefill()
             seed: int | None = None
             if seed_logits is not None:
@@ -747,8 +757,10 @@ def diffusion_generate(
         generator: Source of every draw when ``sampling.temperature > 0``
             (required then); unused for greedy decoding.
         cancel: ``None``, an object with ``is_set()`` (such as
-            ``threading.Event``) or a zero-argument callable, checked before
-            every forward except the trailing block extension.
+            ``threading.Event``) or a zero-argument callable. It is checked
+            before each example waits for the model lock, again once the lock
+            is held (before the prefill), and before every later forward
+            except the trailing block extension.
         record_steps: Keep a :class:`DiffusionStep` per refinement forward.
 
     Returns:
@@ -785,9 +797,7 @@ def diffusion_generate(
     with torch.no_grad():
         for rows in prompts:
             if is_cancelled():
-                traces.append(
-                    GenerationTrace((), "cancelled", 0, 0, prompt_rows=int(rows.shape[0]))
-                )
+                traces.append(_cancelled_before_any_forward(rows, "diffusion"))
                 continue
             traces.append(
                 _diffuse(
@@ -825,6 +835,9 @@ def _causal_one(
     cache = _new_cache()
     with attention_mode(model, diffusion_lm=False):
         try:
+            if is_cancelled():
+                # Cancelled while this request waited for the model lock.
+                return _cancelled_before_any_forward(rows, "causal_diagnostic")
             positions = torch.arange(prompt_rows, device=device)
             forwards += 1
             hidden = model.encoder(
@@ -905,8 +918,9 @@ def causal_generate_diagnostic(
             :func:`diffusion_generate`.
         max_new_tokens: Exact answer-token limit per example.
         eos_token_ids: IDs that end an answer; empty disables EOS stops.
-        cancel: As for :func:`diffusion_generate`, checked before every decode
-            forward.
+        cancel: As for :func:`diffusion_generate`: checked before each example
+            waits for the model lock, again once the lock is held (before the
+            prefill), and before every decode forward.
 
     Returns:
         One :class:`GenerationTrace` per prompt, in order.
@@ -932,11 +946,7 @@ def causal_generate_diagnostic(
     with torch.no_grad():
         for rows in prompts:
             if is_cancelled():
-                traces.append(
-                    GenerationTrace(
-                        (), "cancelled", 0, 0, route=route, prompt_rows=int(rows.shape[0])
-                    )
-                )
+                traces.append(_cancelled_before_any_forward(rows, route))
                 continue
             traces.append(_causal_one(model, rows, limit=limit, eos=eos, is_cancelled=is_cancelled))
     return traces
