@@ -56,7 +56,7 @@ class BackendContractTests(unittest.TestCase):
                 _U2_NATIVE,
             ),
             "nemotron_diffusion": (
-                "planned",
+                "existing",
                 _DIFFUSION_CAPABILITIES,
             ),
         }

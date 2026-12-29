@@ -80,6 +80,8 @@ updates:
       - "deepspeed.txt"
       - "environment.yml"
       - "materials.txt"
+      # pip freeze of the transformers-5 test environment (pins pytest too).
+      - "nemotron-tf5.lock.txt"
       - "perlmutter.txt"
       - "polaris.txt"
     schedule:

@@ -8,6 +8,7 @@ import pytest
 import torch
 import torch.nn as nn
 import transformers
+import yaml
 from hydra import compose, initialize_config_dir
 from hydra.errors import ConfigCompositionException
 from omegaconf import OmegaConf
@@ -227,6 +228,11 @@ def test_explicit_hf_load_failure_does_not_fall_back(loaders):
     loaders.encoder.assert_not_called()
 
 
+def _uses_shared_backend_default(path):
+    """Presets naming their own adapter backend are checked by that backend's tests."""
+    return "backend" not in (yaml.safe_load(path.read_text()) or {})
+
+
 @pytest.mark.parametrize(
     "preset",
     [
@@ -241,6 +247,7 @@ def test_explicit_hf_load_failure_does_not_fall_back(loaders):
         if path.stem == "prism_auroragpt_2b"
         else path.stem
         for path in sorted((CONF / "model").glob("*.yaml"))
+        if _uses_shared_backend_default(path)
     ],
 )
 def test_existing_hydra_presets_accept_shared_backend_defaults_and_overrides(preset):

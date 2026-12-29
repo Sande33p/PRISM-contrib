@@ -24,7 +24,7 @@ from collections.abc import Mapping
 import torch
 import torch.nn as nn
 
-from .backends import resolve_backend
+from .backends import has_execution_factory, resolve_backend
 from .config import ModelConfig
 from .decoders import (
     DECODERS,
@@ -216,6 +216,14 @@ class UnifiedTransformer(nn.Module):
             llm_backbone_id=config.llm_backbone_id,
             contract_version=config.backend_contract_version,
         )
+        if has_execution_factory(backend_descriptor.name):
+            # Adapter-built backends have no path through this class yet; never
+            # build the local stack in their place.
+            raise NotImplementedError(
+                f"backend {backend_descriptor.name!r} is built by "
+                "src.backends.factory.create_language_backend; UnifiedTransformer "
+                "cannot run it yet; no fallback"
+            )
         self.config = config
         if Modality.CRYSTAL in config.modalities and not config.is_interleaved_qa:
             raise ValueError("Crystal input currently requires interleaved QA mode")
