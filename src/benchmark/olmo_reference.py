@@ -181,7 +181,11 @@ _LOCATION_LEAD: Final = re.compile(r"~?/+")
 # digits, Unicode ones included, '.', '-' and '_'; no '%', so no
 # percent-encoded name; in JSON text a non-ASCII letter is a '\uXXXX' escape,
 # or a surrogate pair of them, its backslash doubled at each further level of
-# JSON, and ``_is_public_host`` checks that each escaped character is a letter
+# JSON, so the run of backslashes before its 'u' is a power of two: 1, 2, 4,
+# 8. Any other run holds a literal backslash at some level of JSON (3, 6, 12
+# for one, 5, 10 for two) and makes the host not public, which keeps the raw,
+# serialized and decoded forms of one value on the same verdict.
+# ``_is_public_host`` checks both, and that each escaped character is a letter
 # or digit), an IPv4 address or a bracketed IPv6 address
 # (``_is_public_host``; an RFC 6874 zone is written '%25<zone>'), then an
 # optional numeric port. The authority must end where a path, query or
@@ -210,7 +214,8 @@ _SCAN_PATH: Final = re.compile(f"(?P<url>{_PUBLIC_URL})|{_PATH_LOCATION.pattern}
 # The bracket a location may give back at its end when it did not open it.
 _OPENS: Final = MappingProxyType({")": "(", "]": "[", "}": "{"})
 # A JSON '\uXXXX' escape in a host name, at any level of JSON: its run of
-# backslashes and its UTF-16 code unit, in either letter case.
+# backslashes and its UTF-16 code unit, in either letter case. The run is a
+# power of two unless it holds a literal backslash (``_is_pure_escape``).
 _HOST_ESCAPE: Final = re.compile(r"(\\+)u([0-9A-Fa-f]{4})")
 # A URI scheme at the start of a ``${oc.env:VAR,default}`` default.
 _SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
@@ -2074,20 +2079,40 @@ def _is_private(text: str, roots: tuple[str, ...]) -> bool:
     )
 
 
+def _is_pure_escape(escape: re.Match[str]) -> bool:
+    """Whether a ``_HOST_ESCAPE`` match is a JSON escape with no literal backslash.
+
+    One level of JSON doubles every backslash, so an escape at level d has
+    2**(d-1) backslashes before its 'u': 1, 2, 4, 8. Any other run is
+    (2k+1)*2**(d-1) backslashes for some k of at least one (3, 6, 12 for one
+    backslash, 5, 10 for two): at level d it is k escaped backslashes and
+    then the escape, so the host holds a literal backslash, which is no host
+    name character.
+    """
+    run = len(escape.group(1))
+    return run & (run - 1) == 0
+
+
 def _escaped_characters(name: str) -> Iterator[int]:
     """Yield the code point of each JSON escape in a host name, left to right.
 
-    A high surrogate escape followed at once by a low surrogate escape with
-    the same run of backslashes is one code point, as ``json.loads`` reads
-    the pair at that level of JSON. Any other escape is one code point on its
-    own, a lone or reversed surrogate included.
+    An escape whose run of backslashes is not a power of two
+    (``_is_pure_escape``) yields the literal backslash it holds, U+005C, and
+    is never half of a pair. A high surrogate escape followed at once by a
+    low surrogate escape with the same run of backslashes, a power of two, is
+    one code point, as ``json.loads`` reads the pair at that level of JSON.
+    Any other escape is one code point on its own, a lone or reversed
+    surrogate included.
     """
     escapes = list(_HOST_ESCAPE.finditer(name))
     index = 0
     while index < len(escapes):
         escape = escapes[index]
-        code = int(escape.group(2), 16)
         index += 1
+        if not _is_pure_escape(escape):
+            yield ord("\\")
+            continue
+        code = int(escape.group(2), 16)
         if 0xD800 <= code < 0xDC00 and index < len(escapes):
             low = escapes[index]
             low_code = int(low.group(2), 16)
@@ -2109,8 +2134,13 @@ def _is_public_host(url: re.Match[str]) -> bool:
     letter or digit (``str.isalnum``), as each raw non-ASCII character in it
     is. A surrogate pair is read as the one character it encodes; a lone
     surrogate, an escaped separator or any other escaped character that is
-    no letter or digit makes the host not public. The escapes are decoded
-    for this verdict only; where the URL ends does not change.
+    no letter or digit makes the host not public. So does an escape whose
+    run of backslashes is not a power of two: one level of JSON doubles each
+    backslash, so any other run holds a literal backslash at some level
+    (``_is_pure_escape``). This keeps the raw, serialized and decoded forms
+    of one value on the same verdict. The escapes are decoded for this
+    verdict only; where the URL ends does not change. The redactor and the
+    publication gate both decide with this function.
     """
     name = url.group("name")
     if name is not None:

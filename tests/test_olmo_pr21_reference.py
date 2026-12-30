@@ -1398,6 +1398,346 @@ def test_punctuation_right_after_a_host_makes_the_url_not_public(value):
     _published_as(value, "https:<private-path>", "<site-default>")
 
 
+# PRI-169, PRI-170 and PRI-171 (round t): one level of JSON doubles every
+# backslash, so a '\uXXXX' escape at level d of JSON has 2**(d-1) backslashes
+# before its 'u'. Any other run holds a literal backslash at some level (k of
+# them before a character give (2k+1)*2**(d-1): 3, 6, 12 for one, 5, 10, 20 for
+# two), and a backslash is no host name character. The pure runs to 17, written
+# out by hand.
+PURE_RUNS = (1, 2, 4, 8, 16)
+# The run-length matrix's host names, a run of backslashes before each escape:
+# a BMP letter, an ASCII letter (written by hand, since json.dumps never
+# escapes one) and U+20000 as a surrogate pair.
+RUN_HOSTS = {
+    "bmp": "ex{run}u00fcmple.org",
+    "ascii": "ex{run}u0061mple.org",
+    "pair": "ex{run}ud840{run}udc00mple.org",
+}
+# Run plumbing keys an extra override may set, so that up to eight values share
+# one resolution: the wandb settings are in the composed config, the hydra ones
+# only in the extras and the CLI.
+PLUMBING_KEYS = (
+    "wandb.entity",
+    "wandb.project",
+    "wandb.mode",
+    "hydra.job.name",
+    "hydra.sweep.dir",
+    "hydra.sweep.subdir",
+    "hydra.output_subdir",
+    "hydra.run.dir",
+)
+
+
+def _escape_runs(text: str) -> list[int]:
+    """The length of each run of backslashes before a 'u' and four hex digits, in order."""
+    return [len(run) for run in re.findall(r"(\\+)u[0-9A-Fa-f]{4}", text)]
+
+
+def _forms(value: str) -> tuple[str, ...]:
+    """``value`` raw, json.dumps's string and object of it, a bare JSON string and prose."""
+    return (value, json.dumps(value), json.dumps({"u": value}), f'"{value}"', f"see {value} now")
+
+
+def _no_sentinel(public: dict) -> None:
+    """No part of the sentinel is in the override, the CLI, the config or anywhere else."""
+    for field in (
+        public["extra_overrides"][0],
+        public["hydra_cli"][-1],
+        public["public_config_json"],
+    ):
+        assert "zq7" not in field
+    assert "zq7" not in json.dumps(public)
+
+
+def _exported(texts: tuple[str, ...], *, public: bool) -> None:
+    """Export each of ``texts`` as one ``PLUMBING_KEYS`` override, up to eight at once.
+
+    The private record keeps each exactly. The public record passes the gate
+    and holds each unchanged if ``public``; otherwise each keeps only its URL's
+    scheme and no part of the sentinel.
+    """
+    keys = PLUMBING_KEYS[: len(texts)]
+    overrides = [f"{key}='{text}'" for key, text in zip(keys, texts, strict=True)]
+    config = {
+        key.removeprefix("wandb."): text
+        for key, text in zip(keys, texts, strict=True)
+        if key.startswith("wandb.")
+    }
+    resolved = _resolve(extra_overrides=tuple(overrides))
+    private = resolved.private_record()
+    assert private["extra_overrides"] == private["hydra_cli"][-len(texts) :] == overrides
+    exact = json.loads(private["composed_config_json"])["wandb"]
+    assert {key: exact[key] for key in config} == config
+    record = resolved.public_record()
+    ref.check_publishable(record)
+    published = json.loads(record["public_config_json"])["wandb"]
+    if public:
+        assert record["extra_overrides"] == record["hydra_cli"][-len(texts) :] == overrides
+        assert {key: published[key] for key in config} == config
+        return
+    shown = (*record["extra_overrides"], *record["hydra_cli"][-len(texts) :])
+    for item in (*shown, *(published[key] for key in config)):
+        assert "zq7" not in item and "https:<private-path>" in item
+    assert "zq7" not in record["public_config_json"]
+    assert "zq7" not in json.dumps(record)
+
+
+@pytest.mark.parametrize("run", range(1, 18))
+@pytest.mark.parametrize("kind", RUN_HOSTS)
+def test_a_host_escape_is_public_only_when_its_backslash_run_is_a_power_of_two(kind, run):
+    # SF-169-1 and SF-170-1: json.dumps doubles a run, which keeps it a power
+    # of two or not, so each form of one value has the same verdict.
+    pure = run in PURE_RUNS
+    value = "https://" + RUN_HOSTS[kind].format(run="\\" * run) + ("/a" if pure else SENTINEL)
+    assert _escape_runs(value) == [run] * (2 if kind == "pair" else 1)
+    assert [_passes_the_gate(text) for text in _forms(value)] == [pure] * 5
+    if pure:
+        _published_as(value, value, value)
+    else:
+        _refused_raw(value)
+        _no_sentinel(_published_as(value, "https:<private-path>", "<site-default>"))
+
+
+# The host characters of the encoder cases: a BMP letter, a CJK ideograph and a
+# supplementary letter and digit, which json.dumps writes as surrogate pairs
+# (U+1D7CE is MATHEMATICAL BOLD DIGIT ZERO).
+ENCODED_CHARACTERS = (chr(0x00FC), chr(0x4E2D), chr(0x20000), chr(0x1D7CE))
+# The runs json.dumps writes before a character's escape at levels 1 to 4 of
+# JSON when k literal backslashes are right before it, written out by hand. A
+# surrogate pair's low half has none before it, so its runs are those of k = 0.
+ENCODED_RUNS = {0: (1, 2, 4, 8), 1: (3, 6, 12, 24), 2: (5, 10, 20, 40)}
+
+
+@pytest.mark.parametrize("backslashes", sorted(ENCODED_RUNS))
+@pytest.mark.parametrize(
+    "char", ENCODED_CHARACTERS, ids=[f"U+{ord(char):04X}" for char in ENCODED_CHARACTERS]
+)
+def test_an_encoded_host_has_the_verdict_of_its_decoded_url_at_every_level(char, backslashes):
+    # json.dumps's own text, an object or a bare string at each level, has the
+    # verdict of the URL it decodes to: public exactly when no literal
+    # backslash is before the character. Exported, each is published unchanged
+    # or keeps no part of the sentinel.
+    public = backslashes == 0
+    url = "https://ex" + "\\" * backslashes + char + "mple.org" + ("/a" if public else SENTINEL)
+    assert _passes_the_gate(url) is public
+    as_object = as_string = url
+    texts = []
+    for level, run in enumerate(ENCODED_RUNS[backslashes]):
+        as_object, as_string = json.dumps({"u": as_object}), json.dumps(as_string)
+        runs = [run, ENCODED_RUNS[0][level]] if ord(char) > 0xFFFF else [run]
+        for text in (as_object, as_string):
+            assert char not in text and _escape_runs(text) == runs
+            assert [_passes_the_gate(item) for item in (text, f"see {text} now")] == [public] * 2
+            texts.append(text)
+    for _ in ENCODED_RUNS[backslashes]:
+        as_object, as_string = json.loads(as_object)["u"], json.loads(as_string)
+    assert as_object == as_string == url
+    _exported(tuple(texts), public=public)
+
+
+# PRI-169's and PRI-170's values: a literal backslash right before a host's
+# letter escape, a run of three, each with the URL json.loads reads from it,
+# which holds that backslash. The BMP one is json.dumps's own text for that
+# URL; json.dumps never escapes an ASCII letter, so that one is written by
+# hand; the surrogate pair has a backslash before each half, so the halves are
+# not adjacent once decoded and are no U+20000.
+THREE_RUNS = {
+    "bmp": (
+        "https://ex" + "\\" * 3 + "u00fcmple.org" + SENTINEL,
+        "https://ex\\" + chr(0xFC) + "mple.org" + SENTINEL,
+    ),
+    "ascii": (
+        "https://ex" + "\\" * 3 + "u0061mple.org" + SENTINEL,
+        "https://ex\\ample.org" + SENTINEL,
+    ),
+    "pair": (
+        "https://ex" + "\\" * 3 + "ud840" + "\\" * 3 + "udc00mple.org" + SENTINEL,
+        "https://ex\\" + chr(0xD840) + "\\" + chr(0xDC00) + "mple.org" + SENTINEL,
+    ),
+}
+# The forms the reviewers named, each with how to read the URL back out of it:
+# raw text, a whole JSON object, one nested in another, a bare JSON string (it
+# starts with '"', so it is never read as nested JSON) and prose.
+THREE_RUN_FORMS = {
+    "raw": (lambda url: url, lambda text: text),
+    "object": (lambda url: '{"u":"' + url + '"}', lambda text: json.loads(text)["u"]),
+    "nested": (
+        lambda url: json.dumps({"note": '{"u":"' + url + '"}'}),
+        lambda text: json.loads(json.loads(text)["note"])["u"],
+    ),
+    "string": (lambda url: f'"{url}"', json.loads),
+    "prose": (
+        lambda url: f"see {url} now",
+        lambda text: text.removeprefix("see ").removesuffix(" now"),
+    ),
+}
+
+
+@pytest.mark.parametrize("form", THREE_RUN_FORMS)
+@pytest.mark.parametrize("kind", THREE_RUNS)
+def test_a_literal_backslash_before_a_host_escape_is_redacted_in_every_form(kind, form):
+    # SF-169-1 and SF-170-1: the host is not public raw, decoded or in any
+    # form, and as a wandb.entity override only the URL's scheme is published,
+    # in the extras and the CLI as in the config.
+    value, decoded = THREE_RUNS[kind]
+    write, read = THREE_RUN_FORMS[form]
+    text = write(value)
+    assert json.loads(f'"{value}"') == decoded and _escape_runs(value)[0] == 3
+    assert [_passes_the_gate(item) for item in (value, decoded, text)] == [False] * 3
+    extra = f"wandb.entity='{text}'"
+    resolved = _resolve(extra_overrides=(extra,))
+    private = resolved.private_record()
+    assert private["extra_overrides"] == [extra] and private["hydra_cli"][-1] == extra
+    assert json.loads(private["composed_config_json"])["wandb"]["entity"] == text
+    public = resolved.public_record()
+    ref.check_publishable(public)
+    _no_sentinel(public)
+    assert read(json.loads(public["public_config_json"])["wandb"]["entity"]) == (
+        "https:<private-path>"
+    )
+    for item in (public["extra_overrides"][0], public["hydra_cli"][-1]):
+        assert item.startswith("wandb.entity='") and item.endswith("'")
+        # In the nested object the location also takes the backslash before
+        # the inner closing quote, so that override is no JSON once redacted.
+        if form != "nested":
+            assert read(item[len("wandb.entity='") : -1]) == "https:<private-path>"
+
+
+# PRI-169's reproduction, json.dumps's own object for the BMP URL, and the same
+# object with the ASCII letter escape, written by hand.
+PRI169_OBJECTS = {
+    "bmp": json.dumps({"u": THREE_RUNS["bmp"][1]}),
+    "ascii": '{"u": "' + THREE_RUNS["ascii"][0] + '"}',
+}
+
+
+@pytest.mark.parametrize("kind", PRI169_OBJECTS)
+def test_pri169s_object_override_is_redacted_in_the_extras_and_the_cli(kind):
+    value = PRI169_OBJECTS[kind]
+    assert value == '{"u": "' + THREE_RUNS[kind][0] + '"}'
+    with pytest.raises(ref.OlmoPr21PublicationError):
+        ref.check_publishable({"value": value})
+    extra = "wandb.entity='" + value + "'"
+    resolved = _resolve(extra_overrides=(extra,))
+    private = resolved.private_record()
+    assert private["extra_overrides"] == [extra] and private["hydra_cli"][-1] == extra
+    assert json.loads(private["composed_config_json"])["wandb"]["entity"] == value
+    public = resolved.public_record()
+    entity = json.loads(public["public_config_json"])["wandb"]["entity"]
+    assert json.loads(entity) == {"u": "https:<private-path>"}
+    shown = """wandb.entity='{"u": "https:<private-path>"}'"""
+    assert public["extra_overrides"] == [shown] and public["hydra_cli"][-1] == shown
+    ref.check_publishable(public)
+    _no_sentinel(public)
+
+
+@pytest.mark.parametrize("kind", THREE_RUNS)
+def test_pri170s_override_is_redacted_when_resolved_directly(monkeypatch, kind):
+    # PRI-170's spelling, resolve_olmo_pr21_ar itself with no snapshot set; its
+    # value is the pair. The gate refuses each value raw and decoded once.
+    value, decoded = THREE_RUNS[kind]
+    for text in (value, decoded):
+        with pytest.raises(ref.OlmoPr21PublicationError):
+            ref.check_publishable({"value": text})
+    monkeypatch.delenv(SNAPSHOT_ENV, raising=False)
+    _clear_hydra()
+    extra = f"wandb.entity='{value}'"
+    resolved = ref.resolve_olmo_pr21_ar(extra_overrides=(extra,))
+    private = resolved.private_record()
+    assert private["extra_overrides"] == [extra] and private["hydra_cli"][-1] == extra
+    assert json.loads(private["composed_config_json"])["wandb"]["entity"] == value
+    public = resolved.public_record()
+    ref.check_publishable(public)
+    shown = "wandb.entity='https:<private-path>'"
+    assert public["extra_overrides"] == [shown] and public["hydra_cli"][-1] == shown
+    assert json.loads(public["public_config_json"])["wandb"]["entity"] == "https:<private-path>"
+    _no_sentinel(public)
+
+
+# SF-171-1 (PRI-171): a high and a low surrogate escape are one character only
+# when both have the same run and it is a power of two. Equal runs that hold a
+# literal backslash (the run-length matrix has each to 17) and unequal runs,
+# pure or not, leave a lone surrogate or a backslash, which no host holds.
+UNPAIRED_SURROGATE_RUNS = (
+    (3, 3),
+    (5, 5),
+    (6, 6),
+    (7, 7),
+    (1, 2),
+    (2, 1),
+    (2, 4),
+    (4, 2),
+    (3, 1),
+    (6, 2),
+)
+
+
+@pytest.mark.parametrize(
+    ("high", "low"),
+    UNPAIRED_SURROGATE_RUNS,
+    ids=[f"{high}-{low}" for high, low in UNPAIRED_SURROGATE_RUNS],
+)
+def test_surrogate_escapes_are_one_character_only_at_one_pure_run(high, low):
+    value = "https://ex" + "\\" * high + "ud840" + "\\" * low + "udc00mple.org" + SENTINEL
+    assert _escape_runs(value) == [high, low]
+    assert [_passes_the_gate(text) for text in _forms(value)] == [False] * 5
+    _refused_raw(value)
+    _no_sentinel(_published_as(value, "https:<private-path>", "<site-default>"))
+    _exported(_forms(value), public=False)
+
+
+@pytest.mark.parametrize(
+    ("text", "decoded", "runs", "public"),
+    [
+        # Round t's point 2: '"exü\u00fcmple"' is valid JSON for 'exüümple', so
+        # one more level of json.dumps writes the raw letter as a run of one and
+        # the escape as a run of two in one host, which is public at each level.
+        (
+            '"https://exü\\u00fcmple.org/a"',
+            "https://exüümple.org/a",
+            ([1, 2], [2, 4], [4, 8]),
+            True,
+        ),
+        (
+            '"https://ex\\u00fcümple.org/a"',
+            "https://exüümple.org/a",
+            ([2, 1], [4, 2], [8, 4]),
+            True,
+        ),
+        (
+            '"https://ex' + chr(0x20000) + '\\ud840\\udc00mple.org/a"',
+            "https://ex" + chr(0x20000) * 2 + "mple.org/a",
+            ([1, 1, 2, 2], [2, 2, 4, 4], [4, 4, 8, 8]),
+            True,
+        ),
+        # A raw letter, then an escaped backslash before one: runs of one and five.
+        (
+            '"https://exü\\\\ümple.org' + SENTINEL + '"',
+            "https://exü\\ümple.org" + SENTINEL,
+            ([1, 5], [2, 10], [4, 20]),
+            False,
+        ),
+    ],
+    ids=["1-2", "2-1", "pair", "1-5"],
+)
+def test_each_escape_in_a_host_is_judged_on_its_own_run(text, decoded, runs, public):
+    assert json.loads(text) == decoded
+    assert [_passes_the_gate(item) for item in (text, decoded)] == [public] * 2
+    as_object = as_string = text
+    texts = [text]
+    for level in runs:
+        as_object, as_string = json.dumps({"u": as_object}), json.dumps(as_string)
+        for item in (as_object, as_string):
+            assert _escape_runs(item) == level
+            assert [_passes_the_gate(form) for form in (item, f"see {item} now")] == [public] * 2
+            texts.append(item)
+    if public:
+        _published_as(text, text, text)
+    else:
+        _refused_raw(text)
+    _exported(tuple(texts), public=public)
+
+
 def _compose(overrides) -> dict:
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
