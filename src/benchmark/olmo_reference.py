@@ -54,7 +54,7 @@ import os
 import re
 import struct
 import sys
-from collections.abc import Iterable, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from dataclasses import dataclass, fields, is_dataclass
 from itertools import product
 from pathlib import Path
@@ -121,6 +121,10 @@ AR_CAPABILITIES: Final = ("causal_forward", "autoregressive_generate")
 
 # Run plumbing that may be added on top of the selector without changing the arm.
 _EXTRA_OVERRIDE_ROOTS: Final = frozenset({"wandb", "hydra"})
+# The one Hydra 1.3 setting that changes the job's working directory: when it is
+# true, ``run_job`` changes into the run's output directory before calling
+# ``train.main``. ``hydra.job`` set as a whole can carry it.
+_CHDIR_KEY: Final = "hydra.job.chdir"
 UNAVAILABLE: Final = "unavailable"
 _MAX_SAFETENSORS_HEADER: Final = 100 * 1024 * 1024
 _SAFETENSORS_ITEMSIZE: Final = MappingProxyType(
@@ -134,11 +138,19 @@ _LOADER_SUFFIXES: Final = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".ggu
 # ``${oc.env:VAR,default}``: the variable name is public; an absolute default is
 # a site path.
 _ENV_DEFAULT: Final = re.compile(r"\$\{oc\.env:([A-Za-z_][A-Za-z0-9_]*),([^{}]*)\}")
-# An absolute or home-relative path that starts a string or follows a separator,
-# up to the next separator. ``//`` (a URL's authority) does not start one.
-_ABSOLUTE_PATH: Final = re.compile(
-    r"(?:^|(?<=[\s=,:;'\"(\[{]))~?/[^\s,;'\"(){}\[\]/][^\s,;'\"(){}\[\]]*"
+# A location: an absolute or home-relative path, with any number of leading
+# slashes, that starts a string or follows a separator, up to the next
+# separator. ':' is a separator, so a URI's scheme stays outside the match:
+# 'file:///x' matches '///x' and 's3://b/k' matches '//b/k'. Every location is a
+# site path except the '//host...' of an http or https URL (``_is_public_url``).
+_LOCATION: Final = re.compile(
+    r"(?:^|(?<=[\s=,:;'\"(\[{]))~?/+[^\s,;'\"(){}\[\]/][^\s,;'\"(){}\[\]]*"
 )
+# A public URL's scheme, ending where its '//' starts. A letter, digit or '+.-'
+# before it would make it part of another scheme.
+_PUBLIC_SCHEME: Final = re.compile(r"(?<![A-Za-z0-9+.\-])https?:\Z", re.IGNORECASE)
+# A URI scheme at the start of a ``${oc.env:VAR,default}`` default.
+_SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 
 PHASE0_PROBE: Final = (
     "the passing Phase 0 six-route OLMo probe (alm_core, alm_edit, scits_qa, "
@@ -393,8 +405,11 @@ class OlmoPr21Resolution:
 
         Every override string and every leaf of the embedded config is
         redacted: an absolute ``${oc.env:VAR,<path>}`` default becomes
-        ``<site-default>`` and any other absolute path ``<private-path>``. The
-        config is published as ``public_config_json`` with its own digest,
+        ``<site-default>`` and any other absolute path ``<private-path>``. A
+        path with repeated leading slashes is absolute, and a ``file:``, ``s3:``
+        or other URI that is not ``http`` or ``https`` names a site location,
+        so it keeps only its scheme (``file:<private-path>``). The config is
+        published as ``public_config_json`` with its own digest,
         ``public_config_sha256``; ``private_config_sha256`` is the digest of the
         exact config, which this record does not hold. Nothing executable is
         changed.
@@ -912,12 +927,20 @@ def admit_olmo_pr21_ar(
     The admission holds when it is made: the snapshot must stay unchanged
     until the run has loaded it.
 
+    The run must start in the repository root and stay there: the verified
+    tokenizer is a path relative to it. So no extra override may set
+    ``hydra.job.chdir`` to anything but a plain ``false``, or set ``hydra.job``
+    as a whole, and the composed run must leave ``hydra.job.chdir`` unset or
+    false. Planning (``resolve_olmo_pr21_ar``) does not check this, as it
+    executes nothing.
+
     Args:
         preset: as for ``resolve_olmo_pr21_ar``.
         seed: as for ``resolve_olmo_pr21_ar``.
         regime: as for ``resolve_olmo_pr21_ar``.
         scale: as for ``resolve_olmo_pr21_ar``.
-        extra_overrides: as for ``resolve_olmo_pr21_ar``.
+        extra_overrides: as for ``resolve_olmo_pr21_ar``, and none may change
+            the working directory.
         catalog_path: as for ``resolve_olmo_pr21_ar``.
         snapshot_dir: the checkpoint snapshot the run loads; defaults to
             ``PRISM_OLMO_SNAPSHOT``.
@@ -925,7 +948,8 @@ def admit_olmo_pr21_ar(
 
     Raises:
         OlmoPr21PinError: there is no snapshot (BLOCKED), a file differs from
-            its pin, or the binding would change anything but the backbone load.
+            its pin, the run could change its working directory, or the binding
+            would change anything but the backbone load.
     """
     source = snapshot_dir if snapshot_dir is not None else checkpoint_snapshot_from_env()
     if source is None:
@@ -939,6 +963,7 @@ def admit_olmo_pr21_ar(
             "the checkpoint snapshot path may hold only letters, digits and '._-/'; it is "
             "passed as a Hydra override value, which must parse back unchanged"
         )
+    _refuse_working_directory_change(extra_overrides, pin)
     resolution = resolve_olmo_pr21_ar(
         preset=preset,
         seed=seed,
@@ -957,7 +982,16 @@ def admit_olmo_pr21_ar(
 
     binding = (f"+{BINDING_KEY}={snapshot}",)
     executable_cli = (*resolution.hydra_cli, *binding)
-    config, choices = _compose(executable_cli)
+    config, choices, hydra_node = _compose_with_hydra(executable_cli)
+    # Checked again on the composed run, whatever set it: the catalog and the
+    # config tree included. Unset means false, as src/train.py declares
+    # version_base 1.2.
+    chdir = _lookup(hydra_node, _CHDIR_KEY.split(".", 1)[1])
+    if chdir is not None and chdir is not False:
+        shown = "" if chdir is _MISSING else f"={chdir!r}"
+        raise OlmoPr21PinError(
+            _working_directory_refusal(f"the composed run's {_CHDIR_KEY}{shown}", pin)
+        )
     executable_json = _config_json(config)
     model = config.get("model")
     bound = model.pop(BINDING_KEY.split(".", 1)[1], _MISSING) if isinstance(model, dict) else None
@@ -1377,6 +1411,37 @@ def _check_extra_overrides(extra_overrides: Sequence[str]) -> tuple[str, ...]:
     return extras
 
 
+def _refuse_working_directory_change(extra_overrides: Sequence[str], pin: OlmoArmPin) -> None:
+    """Refuse an extra override that could move an admitted run out of the root.
+
+    Only a plain ``hydra.job.chdir=false`` passes, in any letter case. A true
+    value, an interpolation (an environment variable can make it true at
+    launch), any other spelling and ``hydra.job`` set as a whole are refused.
+    """
+    extras = _check_extra_overrides(extra_overrides)
+    if not extras:
+        return
+    from hydra.core.override_parser.overrides_parser import OverridesParser
+
+    parsed = OverridesParser.create().parse_overrides(list(extras))
+    for text, override in zip(extras, parsed, strict=True):
+        key = override.key_or_group
+        plain_false = (
+            override.value() is False and override.get_value_string().strip().lower() == "false"
+        )
+        if key == "hydra.job" or (key == _CHDIR_KEY and not plain_false):
+            raise OlmoPr21PinError(_working_directory_refusal(f"extra override {text!r}", pin))
+
+
+def _working_directory_refusal(what: str, pin: OlmoArmPin) -> str:
+    return (
+        f"{what} could make Hydra change the working directory before train.main runs; the "
+        f"verified tokenizer {pin.tokenizer.path!r} is a path relative to the repository root, "
+        "so the run could load a tokenizer this admission never checked. An admitted run "
+        f"leaves {_CHDIR_KEY} unset or sets it to false"
+    )
+
+
 def _known_backends() -> frozenset[str]:
     from src.backends import list_backends
 
@@ -1425,6 +1490,14 @@ def _check_launcher_overrides(merged: Mapping[str, Any], pin: OlmoArmPin) -> Non
 
 
 def _compose(overrides: Sequence[str]) -> tuple[dict[str, Any], dict[str, str]]:
+    config, choices, _ = _compose_with_hydra(overrides)
+    return config, choices
+
+
+def _compose_with_hydra(
+    overrides: Sequence[str],
+) -> tuple[dict[str, Any], dict[str, str], dict[str, Any]]:
+    """Compose the run config; return it, its choices and Hydra's own node."""
     from hydra import compose, initialize_config_dir
     from hydra.core.global_hydra import GlobalHydra
     from omegaconf import OmegaConf
@@ -1454,7 +1527,7 @@ def _compose(overrides: Sequence[str]) -> tuple[dict[str, Any], dict[str, str]]:
         for group, choice in raw_choices.items()
         if not str(group).startswith("hydra/")
     }
-    return config, choices
+    return config, choices, hydra_node
 
 
 _MISSING: Final = object()
@@ -1824,9 +1897,13 @@ def check_publishable(record: Any, *, private_roots: Iterable[str] = ()) -> None
     """Reject a record meant for publication that still holds a private path.
 
     Every key and string is checked, and a string that holds JSON is parsed and
-    checked too. An absolute or home-relative path is rejected, and so is any
-    occurrence of a private root: this checkout, the home directory and
-    ``private_roots``. The error names where the path is, never the path.
+    checked too. An absolute or home-relative path is rejected, with any number
+    of leading slashes and whatever URI scheme precedes it (``file:``, ``s3:``);
+    only the host and path of an ``http`` or ``https`` URL are public. The check
+    fails closed: a doubled slash anywhere outside a public URL is rejected even
+    where no path starts, and so is any occurrence of a private root: this
+    checkout, the home directory and ``private_roots``. The error names where
+    the path is, never the path.
 
     Raises:
         OlmoPr21PublicationError: a private path is present.
@@ -1861,7 +1938,55 @@ def _check_public(value: Any, where: str, roots: tuple[str, ...], problems: list
 
 
 def _is_private(text: str, roots: tuple[str, ...]) -> bool:
-    return _ABSOLUTE_PATH.search(text) is not None or any(root in text for root in roots)
+    return (
+        next(_site_paths(text), None) is not None
+        or "//" in _outside_public_urls(text)
+        or any(root in text for root in roots)
+    )
+
+
+def _is_public_url(match: re.Match[str]) -> bool:
+    """Whether a ``_LOCATION`` match is the ``//host...`` of an http(s) URL."""
+    found = match.group(0)
+    return (
+        found.startswith("//")
+        and not found.startswith("///")
+        and _PUBLIC_SCHEME.search(match.string, max(0, match.start() - 6), match.start())
+        is not None
+    )
+
+
+def _site_paths(text: str, start: int = 0, end: int | None = None) -> Iterator[tuple[int, int]]:
+    """Yield the spans of the site paths in ``text[start:end]``, left to right.
+
+    A site path is any ``_LOCATION`` but a public URL's ``//host...``. The rest
+    of a public URL is searched too, so a path after a separator in its query
+    (``?file=/x``) is still found.
+    """
+    for match in _LOCATION.finditer(text, start, len(text) if end is None else end):
+        if _is_public_url(match):
+            yield from _site_paths(text, match.start() + 2, match.end())
+        else:
+            yield match.span()
+
+
+def _outside_public_urls(text: str) -> str:
+    """Return ``text`` with the ``//host...`` of every public URL cut out."""
+    kept: list[str] = []
+    last = 0
+    for match in _LOCATION.finditer(text):
+        if _is_public_url(match):
+            kept.append(text[last : match.start()])
+            last = match.end()
+    kept.append(text[last:])
+    return " ".join(kept)
+
+
+def _is_site_location(text: str) -> bool:
+    """Whether ``text`` is one site path as a whole, a URI scheme before it allowed."""
+    scheme = _SCHEME.match(text)
+    start = scheme.end() if scheme else 0
+    return list(_site_paths(text, start)) == [(start, len(text))]
 
 
 def _nested_json(text: str) -> Any:
@@ -1874,7 +1999,7 @@ def _nested_json(text: str) -> Any:
 
 
 def _private_roots(record: Any) -> set[str]:
-    """Return every absolute path in ``record``, nested JSON included."""
+    """Return every site path in ``record``, nested JSON included."""
     roots: set[str] = set()
     if isinstance(record, Mapping):
         for key, item in record.items():
@@ -1883,7 +2008,7 @@ def _private_roots(record: Any) -> set[str]:
         for item in record:
             roots |= _private_roots(item)
     elif isinstance(record, str):
-        roots.update(match.group(0) for match in _ABSOLUTE_PATH.finditer(record))
+        roots.update(record[start:end] for start, end in _site_paths(record))
         nested = _nested_json(record)
         if nested is not _MISSING:
             roots |= _private_roots(nested)
@@ -1893,18 +2018,28 @@ def _private_roots(record: Any) -> set[str]:
 def _redact_text(text: str, named: Mapping[str, str]) -> str:
     """Replace the private paths in one string, leaving the rest as it is.
 
-    ``named`` maps exact private values to their placeholders. An absolute
-    ``${oc.env:VAR,<path>}`` default becomes ``<site-default>``, keeping the
-    variable name, and any other absolute path becomes ``<private-path>``.
+    ``named`` maps exact private values to their placeholders. A
+    ``${oc.env:VAR,<default>}`` default that is a site path as a whole becomes
+    ``<site-default>``, keeping the variable name, and any other site path
+    becomes ``<private-path>``. A site path is an absolute or home-relative
+    path with any number of leading slashes; a URI scheme before it stays
+    (``file:<private-path>``, ``s3:<private-path>``). The host and path of an
+    ``http`` or ``https`` URL are public and kept.
     """
     for value, placeholder in named.items():
         text = text.replace(value, placeholder)
     text = _ENV_DEFAULT.sub(_env_default_placeholder, text)
-    return _ABSOLUTE_PATH.sub(PRIVATE_PATH, text)
+    kept: list[str] = []
+    last = 0
+    for start, end in _site_paths(text):
+        kept += [text[last:start], PRIVATE_PATH]
+        last = end
+    kept.append(text[last:])
+    return "".join(kept)
 
 
 def _env_default_placeholder(match: re.Match[str]) -> str:
-    if _ABSOLUTE_PATH.fullmatch(match.group(2).strip()) is None:
+    if not _is_site_location(match.group(2).strip()):
         return match.group(0)
     return f"${{oc.env:{match.group(1)},{SITE_DEFAULT}}}"
 
