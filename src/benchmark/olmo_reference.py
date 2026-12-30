@@ -49,6 +49,7 @@ import copy
 import hashlib
 import importlib
 import io
+import ipaddress
 import json
 import os
 import re
@@ -125,6 +126,22 @@ _EXTRA_OVERRIDE_ROOTS: Final = frozenset({"wandb", "hydra"})
 # true, ``run_job`` changes into the run's output directory before calling
 # ``train.main``. ``hydra.job`` set as a whole can carry it.
 _CHDIR_KEY: Final = "hydra.job.chdir"
+# The Hydra settings an admitted run may take as extra overrides: plain run
+# plumbing that runs no code, sets no environment variable and keeps the
+# working directory, each set to a plain value with no interpolation.
+#   hydra.run.dir    where the run writes its outputs; the repository's
+#                    launchers pass it, and with chdir false the run does not
+#                    move there.
+#   hydra.job.chdir  a plain false only, which keeps the working directory as
+#                    unset does (checked first, by the round-o chdir rule).
+# Every other Hydra setting is refused. Hydra acts on them when it starts,
+# before train.main: hydra.callbacks are instantiated (a lazy callback can call
+# os.chdir), the launcher and sweeper are instantiated, job_logging and
+# hydra_logging go to logging.config.dictConfig (which can call a factory),
+# job.env_set and job.env_copy set the environment, searchpath adds config
+# sources, mode=MULTIRUN starts the sweeper, and output_subdir picks where
+# Hydra writes its own files.
+_HYDRA_PLUMBING: Final = frozenset({"hydra.run.dir", _CHDIR_KEY})
 UNAVAILABLE: Final = "unavailable"
 _MAX_SAFETENSORS_HEADER: Final = 100 * 1024 * 1024
 _SAFETENSORS_ITEMSIZE: Final = MappingProxyType(
@@ -141,14 +158,32 @@ _ENV_DEFAULT: Final = re.compile(r"\$\{oc\.env:([A-Za-z_][A-Za-z0-9_]*),([^{}]*)
 # A location: an absolute or home-relative path, with any number of leading
 # slashes, that starts a string or follows a separator, up to the next
 # separator. ':' is a separator, so a URI's scheme stays outside the match:
-# 'file:///x' matches '///x' and 's3://b/k' matches '//b/k'. Every location is a
-# site path except the '//host...' of an http or https URL (``_is_public_url``).
+# 'file:///x' matches '///x' and 's3://b/k' matches '//b/k'. '?', '#' and '&'
+# are separators too, so a location can start a URL's query or fragment, or
+# follow a 'key=value&' in it. After two or more slashes a bracketed host may
+# come first ('file://[::1]/x', '//[::1]/x'). Every location is a site path; a
+# public URL (``_PUBLIC_URL``) is matched before it and is not one.
 _LOCATION: Final = re.compile(
-    r"(?:^|(?<=[\s=,:;'\"(\[{]))~?/+[^\s,;'\"(){}\[\]/][^\s,;'\"(){}\[\]]*"
+    r"(?:^|(?<=[\s=,:;'\"(\[{?#&]))~?"
+    r"(?:/+[^\s,;'\"(){}\[\]/]|//+\[[^\s/\[\]]*\])[^\s,;'\"(){}\[\]]*"
 )
-# A public URL's scheme, ending where its '//' starts. A letter, digit or '+.-'
-# before it would make it part of another scheme.
-_PUBLIC_SCHEME: Final = re.compile(r"(?<![A-Za-z0-9+.\-])https?:\Z", re.IGNORECASE)
+# A public URL: 'http' or 'https' in any letter case, with no letter, digit or
+# '+.-' before it (that would make it part of another scheme), then '//', an
+# authority and a path. The authority is optional user info, a host name, an
+# IPv4 address or a bracketed IPv6 address (``_is_public_host``; an RFC 6874
+# zone is written '%25<zone>'), then an optional port. It must end where a
+# path, query, fragment or separator starts, so 'https:///x' and
+# 'https://user@/x' are not public URLs. Only the scheme, authority and path
+# are public: the query and fragment are scanned like the text around the URL.
+_PUBLIC_URL: Final = (
+    r"(?<![A-Za-z0-9+.\-])(?i:https?)://"
+    r"(?:[^\s/?#\[\]@,;'\"(){}]*@)?"
+    r"(?:\[(?P<ipv6>[0-9A-Fa-f:.]+(?:%25[A-Za-z0-9._~\-]+)?)\]|[^\s/?#\[\]@,;'\"(){}:]+)"
+    r"(?::[0-9]*)?(?=[/?#\s,;'\"(){}\[\]]|\Z)"
+    r"(?P<path>/[^\s?#,;'\"(){}\[\]]*)?"
+)
+# Public URLs and locations, a URL tried first wherever one starts.
+_SCAN: Final = re.compile(f"(?P<url>{_PUBLIC_URL})|{_LOCATION.pattern}")
 # A URI scheme at the start of a ``${oc.env:VAR,default}`` default.
 _SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 
@@ -931,8 +966,12 @@ def admit_olmo_pr21_ar(
     tokenizer is a path relative to it. So no extra override may set
     ``hydra.job.chdir`` to anything but a plain ``false``, or set ``hydra.job``
     as a whole, and the composed run must leave ``hydra.job.chdir`` unset or
-    false. Planning (``resolve_olmo_pr21_ar``) does not check this, as it
-    executes nothing.
+    false. Hydra's own hooks act before ``train.main`` too, and a lazy callback
+    can change the working directory there. So an extra override under hydra
+    may set only plain run plumbing (``hydra.run.dir`` to a plain value with no
+    interpolation, or that plain false chdir), and the composed run must leave
+    ``hydra.callbacks`` and ``hydra.job.env_set`` empty. Planning
+    (``resolve_olmo_pr21_ar``) checks none of this, as it executes nothing.
 
     Args:
         preset: as for ``resolve_olmo_pr21_ar``.
@@ -940,7 +979,7 @@ def admit_olmo_pr21_ar(
         regime: as for ``resolve_olmo_pr21_ar``.
         scale: as for ``resolve_olmo_pr21_ar``.
         extra_overrides: as for ``resolve_olmo_pr21_ar``, and none may change
-            the working directory.
+            the working directory or set a Hydra hook.
         catalog_path: as for ``resolve_olmo_pr21_ar``.
         snapshot_dir: the checkpoint snapshot the run loads; defaults to
             ``PRISM_OLMO_SNAPSHOT``.
@@ -948,8 +987,9 @@ def admit_olmo_pr21_ar(
 
     Raises:
         OlmoPr21PinError: there is no snapshot (BLOCKED), a file differs from
-            its pin, the run could change its working directory, or the binding
-            would change anything but the backbone load.
+            its pin, the run could change its working directory, Hydra's own
+            hooks would act before the run, or the binding would change
+            anything but the backbone load.
     """
     source = snapshot_dir if snapshot_dir is not None else checkpoint_snapshot_from_env()
     if source is None:
@@ -992,6 +1032,15 @@ def admit_olmo_pr21_ar(
         raise OlmoPr21PinError(
             _working_directory_refusal(f"the composed run's {_CHDIR_KEY}{shown}", pin)
         )
+    # Hydra's own hooks whose default is empty, also checked on the composed
+    # run: callbacks are instantiated when Hydra starts, and job.env_set sets
+    # the environment before train.main runs.
+    for name in ("callbacks", "job.env_set"):
+        hook = _lookup(hydra_node, name)
+        if hook is not _MISSING and hook not in (None, {}):
+            raise OlmoPr21PinError(
+                _hydra_hook_refusal(f"the composed run's hydra.{name}={hook!r}", pin)
+            )
     executable_json = _config_json(config)
     model = config.get("model")
     bound = model.pop(BINDING_KEY.split(".", 1)[1], _MISSING) if isinstance(model, dict) else None
@@ -1417,11 +1466,19 @@ def _refuse_working_directory_change(extra_overrides: Sequence[str], pin: OlmoAr
     Only a plain ``hydra.job.chdir=false`` passes, in any letter case. A true
     value, an interpolation (an environment variable can make it true at
     launch), any other spelling and ``hydra.job`` set as a whole are refused.
+
+    Then every other override of a Hydra setting must be plain run plumbing:
+    a ``_HYDRA_PLUMBING`` key, changed with no prefix or package, set to a
+    plain value with no interpolation. Hydra's own hooks (callbacks, launcher,
+    sweeper, logging, job environment, search path, mode) act when Hydra
+    starts, before ``train.main`` runs, and a lazy callback can change the
+    working directory there, so each is refused in any spelling.
     """
     extras = _check_extra_overrides(extra_overrides)
     if not extras:
         return
     from hydra.core.override_parser.overrides_parser import OverridesParser
+    from hydra.core.override_parser.types import OverrideType
 
     parsed = OverridesParser.create().parse_overrides(list(extras))
     for text, override in zip(extras, parsed, strict=True):
@@ -1431,6 +1488,44 @@ def _refuse_working_directory_change(extra_overrides: Sequence[str], pin: OlmoAr
         )
         if key == "hydra.job" or (key == _CHDIR_KEY and not plain_false):
             raise OlmoPr21PinError(_working_directory_refusal(f"extra override {text!r}", pin))
+    for text, override in zip(extras, parsed, strict=True):
+        key = override.key_or_group
+        # A package can move any group into the hydra node, so it counts too.
+        if override.package is None and re.split(r"[./]", key, maxsplit=1)[0] != "hydra":
+            continue
+        plumbing = (
+            key in _HYDRA_PLUMBING
+            and override.type == OverrideType.CHANGE
+            and override.package is None
+            and not override.is_sweep_override()
+            # A chdir override got here only as a plain false.
+            and (key == _CHDIR_KEY or _is_plain_text(override))
+        )
+        if not plumbing:
+            raise OlmoPr21PinError(_hydra_hook_refusal(f"extra override {text!r}", pin))
+
+
+def _is_plain_text(override: Any) -> bool:
+    """Whether a parsed override's value is a plain string, as written.
+
+    No interpolation, and no grammar function such as ``str(...)``: the text
+    is the value itself, bare or in one pair of quotes.
+    """
+    value = override.value()
+    if not isinstance(value, str) or "${" in value:
+        return False
+    return override.get_value_string().strip() in (value, f"'{value}'", f'"{value}"')
+
+
+def _hydra_hook_refusal(what: str, pin: OlmoArmPin) -> str:
+    return (
+        f"{what} would let Hydra act before train.main runs: its own settings (callbacks, "
+        "launcher, sweeper, logging, job environment, search path, mode) can run code, set the "
+        "environment or change the working directory. The verified tokenizer "
+        f"{pin.tokenizer.path!r} is a path relative to the repository root, so an admission "
+        "keeps Hydra's own hooks out of the run: an extra override under hydra may only set "
+        f"hydra.run.dir to a plain value with no interpolation, or {_CHDIR_KEY} to a plain false"
+    )
 
 
 def _working_directory_refusal(what: str, pin: OlmoArmPin) -> str:
@@ -1899,9 +1994,11 @@ def check_publishable(record: Any, *, private_roots: Iterable[str] = ()) -> None
     Every key and string is checked, and a string that holds JSON is parsed and
     checked too. An absolute or home-relative path is rejected, with any number
     of leading slashes and whatever URI scheme precedes it (``file:``, ``s3:``);
-    only the host and path of an ``http`` or ``https`` URL are public. The check
-    fails closed: a doubled slash anywhere outside a public URL is rejected even
-    where no path starts, and so is any occurrence of a private root: this
+    only the scheme, authority and path of an ``http`` or ``https`` URL are
+    public, a bracketed IPv6 host included. Its query and fragment are checked
+    like any other text. The check fails closed: a doubled slash anywhere
+    outside a public URL's scheme, authority and path is rejected even where
+    no path starts, and so is any occurrence of a private root: this
     checkout, the home directory and ``private_roots``. The error names where
     the path is, never the path.
 
@@ -1945,39 +2042,63 @@ def _is_private(text: str, roots: tuple[str, ...]) -> bool:
     )
 
 
-def _is_public_url(match: re.Match[str]) -> bool:
-    """Whether a ``_LOCATION`` match is the ``//host...`` of an http(s) URL."""
-    found = match.group(0)
-    return (
-        found.startswith("//")
-        and not found.startswith("///")
-        and _PUBLIC_SCHEME.search(match.string, max(0, match.start() - 6), match.start())
-        is not None
-    )
+def _is_public_host(url: re.Match[str]) -> bool:
+    """Whether a ``_PUBLIC_URL`` match's bracketed host, if it has one, is IPv6."""
+    ipv6 = url.group("ipv6")
+    if ipv6 is None:
+        return True
+    try:
+        ipaddress.IPv6Address(ipv6)
+    except ValueError:
+        return False
+    return True
+
+
+def _scan(
+    text: str, start: int, end: int
+) -> Iterator[tuple[re.Match[str] | None, tuple[int, int]]]:
+    """Yield each public URL and each location in ``text[start:end]``, left to right.
+
+    A public URL comes with its match, a location with ``None``. A URL whose
+    bracketed host is not an IPv6 address is not public: it is a location from
+    its ``//`` on.
+    """
+    pos = start
+    while (match := _SCAN.search(text, pos, end)) is not None:
+        if match.group("url") is None or _is_public_host(match):
+            yield (None if match.group("url") is None else match), match.span()
+            pos = match.end()
+            continue
+        slashes = match.start() + match.group(0).index("//")
+        location = _LOCATION.match(text, slashes, end)
+        pos = match.end() if location is None else location.end()
+        yield None, (slashes, pos)
 
 
 def _site_paths(text: str, start: int = 0, end: int | None = None) -> Iterator[tuple[int, int]]:
     """Yield the spans of the site paths in ``text[start:end]``, left to right.
 
-    A site path is any ``_LOCATION`` but a public URL's ``//host...``. The rest
-    of a public URL is searched too, so a path after a separator in its query
-    (``?file=/x``) is still found.
+    A site path is any location outside a public URL's scheme, authority and
+    path. A URL's query and fragment are not public, so a path that starts in
+    them (``?/x``, ``#//x``, ``?a=1&~/x``) is found like any other. Its path is
+    searched too, so a location after a separator in it (``/a=/x``) is found,
+    but a doubled slash in it (``/a//b``) is part of the public path.
     """
-    for match in _LOCATION.finditer(text, start, len(text) if end is None else end):
-        if _is_public_url(match):
-            yield from _site_paths(text, match.start() + 2, match.end())
-        else:
-            yield match.span()
+    for url, span in _scan(text, start, len(text) if end is None else end):
+        if url is None:
+            yield span
+        elif url.group("path") is not None:
+            yield from _site_paths(text, *url.span("path"))
 
 
 def _outside_public_urls(text: str) -> str:
-    """Return ``text`` with the ``//host...`` of every public URL cut out."""
+    """Return ``text`` with every public URL's scheme, authority and path cut out."""
     kept: list[str] = []
     last = 0
-    for match in _LOCATION.finditer(text):
-        if _is_public_url(match):
-            kept.append(text[last : match.start()])
-            last = match.end()
+    for url, (start, end) in _scan(text, 0, len(text)):
+        if url is not None:
+            kept.append(text[last:start])
+            last = end
     kept.append(text[last:])
     return " ".join(kept)
 
@@ -1986,7 +2107,8 @@ def _is_site_location(text: str) -> bool:
     """Whether ``text`` is one site path as a whole, a URI scheme before it allowed."""
     scheme = _SCHEME.match(text)
     start = scheme.end() if scheme else 0
-    return list(_site_paths(text, start)) == [(start, len(text))]
+    # Searched from the start, so an http or https URL is seen as one.
+    return list(_site_paths(text)) == [(start, len(text))]
 
 
 def _nested_json(text: str) -> Any:
@@ -2023,8 +2145,9 @@ def _redact_text(text: str, named: Mapping[str, str]) -> str:
     ``<site-default>``, keeping the variable name, and any other site path
     becomes ``<private-path>``. A site path is an absolute or home-relative
     path with any number of leading slashes; a URI scheme before it stays
-    (``file:<private-path>``, ``s3:<private-path>``). The host and path of an
-    ``http`` or ``https`` URL are public and kept.
+    (``file:<private-path>``, ``s3:<private-path>``). The scheme, authority and
+    path of an ``http`` or ``https`` URL are public and kept; a site path in
+    its query or fragment is not.
     """
     for value, placeholder in named.items():
         text = text.replace(value, placeholder)
