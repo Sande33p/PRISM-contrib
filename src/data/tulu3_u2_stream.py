@@ -165,6 +165,8 @@ class Tulu3U2Stream:
     resume at a window above 0. A stream that runs out starts again (epoch + 1).
     """
 
+    label = "Tulu 3"
+
     def __init__(
         self,
         *,
@@ -209,7 +211,7 @@ class Tulu3U2Stream:
             except StopIteration:
                 if state["yielded_this_epoch"] == 0 or attempt == 1:
                     raise ValueError(
-                        f"the Tulu 3 stream of rank {rank} has no usable rows"
+                        f"the {self.label} stream of rank {rank} has no usable rows"
                     ) from None
                 del self._iters[rank]
                 state["epoch"] += 1
@@ -217,7 +219,7 @@ class Tulu3U2Stream:
             state["yielded_this_epoch"] += 1
             state["position"] += 1
             return row
-        raise ValueError(f"the Tulu 3 stream of rank {rank} has no usable rows")
+        raise ValueError(f"the {self.label} stream of rank {rank} has no usable rows")
 
     def _start(self, rank: int, window: int) -> None:
         self.trace_dir.mkdir(parents=True, exist_ok=True)
@@ -244,7 +246,7 @@ class Tulu3U2Stream:
         """Return the next row of the record's rank stream, in the loader's row shape."""
         if record.source not in self.tasks:
             raise ValueError(
-                f"task {record.source!r} is not served by the Tulu 3 stream {list(self.tasks)}"
+                f"task {record.source!r} is not served by the {self.label} stream {list(self.tasks)}"
             )
         rank = record.lane % self.ranks
         if rank not in self._state:

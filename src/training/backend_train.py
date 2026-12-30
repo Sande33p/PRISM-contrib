@@ -57,6 +57,7 @@ ALLOWED_OPTIONS = frozenset(
         "example_store",
         "text_route_only",
         "text_stream",
+        "native_streams",
         "u2_projector",
         "projector_seed",
         "projector_state",
@@ -189,14 +190,25 @@ def build_provider(config: aw.WorkflowConfig) -> BackendExampleProvider | _Strea
     if isinstance(reference, str):
         fallback = BackendExampleProvider(aw._resolve(reference)(config))
     stream_options = options.get("text_stream")
-    if stream_options is not None:
-        from src.data import tulu3_u2_stream as ts
-
+    native_options = options.get("native_streams")
+    if stream_options is not None or native_options is not None:
+        streams: list[Any] = []
         try:
-            stream = ts.stream_from_options(stream_options, config)
+            if stream_options is not None:
+                from src.data import tulu3_u2_stream as ts
+
+                streams.append(ts.stream_from_options(stream_options, config))
+            if native_options is not None:
+                from src.data import modality_u2_streams as ms
+
+                streams.append(ms.stream_from_options(native_options, config))
+            if len(streams) > 1:
+                from src.data import modality_u2_streams as ms
+
+                streams = [ms.CombinedStream(streams)]
         except ValueError as exc:
             raise BackendTrainError(str(exc)) from exc
-        return _StreamRoutedProvider(stream, fallback)
+        return _StreamRoutedProvider(streams[0], fallback)
     if fallback is None:
         raise BackendTrainError("options['example_loader'] (module:callable) is required")
     return fallback
@@ -377,27 +389,35 @@ class ModelArmAdapter:
             out.append(Observation(0, rows, "evidence"))
         specs = row["observations"]
         if specs:
-            from src.frontend.observation import to_backend_observation
+            from src.frontend.observation import DNA_SEQUENCE_ROLES, to_backend_observation
             from src.frontend.shared import SlotBinding
             from src.layout.plan import ObservationSlot
 
             inputs: dict[str, Any] = {}
             bindings = []
-            for slot, spec in enumerate(specs):
+            for spec in specs:
                 turn = spec["turn"]
                 if turn >= len(turns) or turns[turn].target:
                     raise BackendTrainError(f"observation turn {turn} is not a context turn")
                 modality = spec["modality"]
-                inputs[modality] = _to_device(spec["input"], self.device)
-                bindings.append(
-                    SlotBinding(
-                        0,
-                        modality,
-                        0,
-                        ObservationSlot(0, turn, slot, f"{modality}{slot}"),
-                        turns[turn].role,
+                value = _to_device(spec["input"], self.device)
+                inputs[modality] = value
+                # A dna input holding the reference and/or variant sequence is one input
+                # with one record per role, reference first, as in the AR path.
+                names = [modality]
+                if modality == "dna" and isinstance(value, Mapping):
+                    names = [role for role in DNA_SEQUENCE_ROLES if role in value] or names
+                for name in names:
+                    slot = len(bindings)
+                    bindings.append(
+                        SlotBinding(
+                            0,
+                            name,
+                            0,
+                            ObservationSlot(0, turn, slot, f"{name}{slot}"),
+                            turns[turn].role,
+                        )
                     )
-                )
             records = self.model.observation_records(inputs, bindings)
             out.extend(
                 to_backend_observation(
