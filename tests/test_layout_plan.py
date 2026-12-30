@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import ast
 import dataclasses
 import json
 import subprocess
@@ -166,6 +167,62 @@ def test_pr21_alm_prompt_treats_the_same_strings_as_structural() -> None:
     from src.data.alm_tasks import format_alm_edit_prompt
 
     for token in ("<crystal_start>", "<crystal_end>", "[atoms_0]", "[atoms_7]", "<atoms>"):
+        record = {"user_prompt": "Edit it.", "assistant_anchor": f"Done {token}"}
+        with pytest.raises(ValueError, match="reserved tokens|<atoms> marker"):
+            format_alm_edit_prompt(record, None, max_crystal_atoms=8, max_merged_length=64)
+        with pytest.raises(ValueError, match="reserved structural string"):
+            TextSegment(f"Done {token}")
+
+
+def _string_constants(*nodes: ast.AST) -> set[str]:
+    return {n.value for n in nodes if isinstance(n, ast.Constant) and isinstance(n.value, str)}
+
+
+def _alm_prompt_reserved_literals() -> tuple[set[str], set[str]]:
+    """Return ``(markers, searched)``, read from PR #21's ALM Edit formatter source.
+
+    ``markers`` are the string constants of ``format_alm_edit_prompt``'s
+    ``markers`` tuple; ``searched`` are the string literals it looks for with
+    ``in`` or ``.count(...)`` (``<atoms>``).
+    """
+    tree = ast.parse((ROOT / "src" / "data" / "alm_tasks.py").read_text())
+    (formatter,) = [
+        node
+        for node in ast.walk(tree)
+        if isinstance(node, ast.FunctionDef) and node.name == "format_alm_edit_prompt"
+    ]
+    markers: set[str] = set()
+    searched: set[str] = set()
+    for node in ast.walk(formatter):
+        if isinstance(node, ast.Assign) and any(
+            isinstance(target, ast.Name) and target.id == "markers" for target in node.targets
+        ):
+            markers |= _string_constants(*ast.walk(node.value))
+        elif isinstance(node, ast.Compare):
+            operands = [node.left, *node.comparators]
+            needles = [operands[i] for i, op in enumerate(node.ops) if isinstance(op, ast.In)]
+            searched |= _string_constants(*needles)
+        elif (
+            isinstance(node, ast.Call)
+            and isinstance(node.func, ast.Attribute)
+            and node.func.attr == "count"
+        ):
+            searched |= _string_constants(*node.args)
+    return markers, searched
+
+
+def test_pr21_alm_prompt_reserved_literals_are_discovered_from_the_formatter() -> None:
+    # The formatter's own literals enter the oracle, so a new prompt-only
+    # marker it reserves is checked against TextSegment without editing here.
+    from src.data.alm_tasks import format_alm_edit_prompt
+
+    markers, searched = _alm_prompt_reserved_literals()
+    assert {"<crystal_start>", "<crystal_end>"} <= markers
+    assert "<atoms>" in searched
+    # The formatter builds the [atoms_{i}] family with an f-string over
+    # range(8); it is expanded here by hand, not discovered.
+    atom_tokens = {f"[atoms_{i}]" for i in range(8)}
+    for token in sorted(markers | searched | atom_tokens):
         record = {"user_prompt": "Edit it.", "assistant_anchor": f"Done {token}"}
         with pytest.raises(ValueError, match="reserved tokens|<atoms> marker"):
             format_alm_edit_prompt(record, None, max_crystal_atoms=8, max_merged_length=64)
