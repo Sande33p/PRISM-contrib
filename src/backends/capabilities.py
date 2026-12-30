@@ -60,7 +60,7 @@ _BACKENDS: Mapping[str, BackendDescriptor] = MappingProxyType(
         "u2_native": BackendDescriptor(
             "u2_native",
             capabilities=_U2_NATIVE_CAPABILITIES,
-            status="planned",
+            status="existing",
         ),
         "nemotron_diffusion": BackendDescriptor(
             "nemotron_diffusion",

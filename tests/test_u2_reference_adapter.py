@@ -758,7 +758,7 @@ class ImportBoundaryTests(unittest.TestCase):
         self.assertEqual(completed.returncode, 0, completed.stderr)
 
     def test_global_u2_registry_remains_planned_and_unavailable(self):
-        for backend in ("u2_reference", "u2_native"):
+        for backend in ("u2_reference",):
             self.assertEqual(describe_backend(backend).status, "planned")
             with self.assertRaises(NotImplementedError):
                 resolve_backend(backend=backend)
