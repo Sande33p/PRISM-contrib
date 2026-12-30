@@ -192,7 +192,7 @@ def test_text_route_preset_matches_restriction():
     pytest.importorskip("torch")
     from src.training.u2_example_store import text_route_mixture
 
-    mixture = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_part1.yaml").read_text())
+    mixture = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_u2.yaml").read_text())
     expected = text_route_mixture(mixture, "joint_6task_tulu3")["presets"]["joint_6task_tulu3"]
     ours = mixture["presets"]["u2_text_route_tulu3"]
     assert json.dumps(ours, sort_keys=True) == json.dumps(expected, sort_keys=True)
@@ -304,3 +304,14 @@ def test_readiness_cli_exit_codes(tmp_path: Path):
     )
     assert res.returncode == 1
     assert json.loads(res.stdout)["ready"] is False
+
+
+def test_u2_mixture_file_keeps_the_part1_sources():
+    import yaml
+
+    part1 = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_part1.yaml").read_text())
+    u2 = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_u2.yaml").read_text())
+    assert u2["sources"] == part1["sources"]
+    assert set(u2["presets"]) == set(part1["presets"]) | {"u2_text_route_tulu3"}
+    for name, preset in part1["presets"].items():
+        assert u2["presets"][name] == preset

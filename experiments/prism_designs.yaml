@@ -1321,7 +1321,7 @@ experiments:
     common_overrides:
       model: u2_native_omnimodal
       training: u2_production
-      data.mixture_config: "src/conf/data/omnimodal_part1.yaml"
+      data.mixture_config: "src/conf/data/omnimodal_u2.yaml"
       data.mixture_preset: "u2_text_route_tulu3"
       data.sample_every: "microbatch"
       training.max_steps: 5000

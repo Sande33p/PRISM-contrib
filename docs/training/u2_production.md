@@ -15,7 +15,7 @@ the library encoders) train, under DDP on the trainable modules only.
 |---|---|
 | Model group (u2_native backend plus the four modalities) | `src/conf/model/u2_native_omnimodal.yaml` |
 | Training group (matched budget, `training.u2.*` options) | `src/conf/training/u2_production.yaml` |
-| Text-route mixture preset `u2_text_route_tulu3` | `src/conf/data/omnimodal_part1.yaml` |
+| Text-route mixture preset `u2_text_route_tulu3` | `src/conf/data/omnimodal_u2.yaml` |
 | Design `PRISM-U2-PRODUCTION` and its variants | `experiments/prism_designs.yaml` |
 | Launcher | `tools/launch_aurora_unified.py --storage u2` (dispatches to `tools/launch_aurora_web.py`; `tools/launch_aurora_daos.py` takes the same flags) |
 | Data readiness check (login node, read-only) | `tools/u2_data_readiness.py` |
@@ -31,7 +31,7 @@ Variants of the design (each 6 XPU ranks per node, walltime 06:00:00):
 
 ## 1. Data prep
 
-The loaders read six roots, named as in `src/conf/data/omnimodal_part1.yaml`:
+The loaders read six roots, named as in `src/conf/data/omnimodal_u2.yaml`:
 
 | Variable | Layout the loaders expect |
 |---|---|
