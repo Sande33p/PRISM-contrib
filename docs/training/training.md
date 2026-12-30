@@ -65,3 +65,46 @@ CLI override of any Hydra key is supported, e.g.
 `training=molmo_stage1 training.batch_size=2 training.max_steps=200`.
 
 See `experiments/prism_designs.yaml` for the full set of named designs.
+
+## Training an adapter-built backend (`model=u2_native`)
+
+`src/train.py` also trains the U2 diffusion backend. With `model=u2_native` the entry point
+skips the AR tokenizer, collators and trainers and hands the run to
+`src/training/backend_train.py`, which builds `UnifiedTransformer` with the backend on this
+rank's device and drives the arm workflow (`src/training/arm_workflow.py`): the S6b schedule
+plan from the frozen split manifest, the S7 reduction (counts pass, one backward per
+microbatch, clip, clear inactive gradients) and the replay trace. Any other adapter-built
+backend (for example `nemotron_diffusion`) is still refused with a precise error.
+
+What trains: the library projectors, the encoders `freeze_encoders` leaves open, and
+optionally the U2 continuous projector (`options.u2_projector`). The backbone is frozen, is
+never wrapped for data parallelism and has no optimizer. Data parallelism averages the
+gradients of the trainable tensors only (one `torch.distributed.all_reduce` per window,
+equal to DDP over the accumulation steps); rank 0 broadcasts the starting values.
+
+Settings live in a `u2_train` mapping. It is absent from the shipped Hydra files, so pass
+keys with `+`:
+
+```bash
+USE_NATIVE_DDP=1 mpiexec -n 12 python src/train.py model=u2_native \
+    +u2_train.config=path/to/arm_run.yaml \
+    +u2_train.output_dir=/shared/run \
+    [+u2_train.resume=/shared/run/checkpoints/step-000500] \
+    [+u2_train.until_window=100]
+```
+
+`config` is an arm-workflow YAML or JSON file (regime, windows, accumulation, learning
+rates, `manifest_path`, `options.example_loader`, ...); inline `+u2_train.<key>=...` values
+override it. The arm is fixed by the backend. `ranks` is the plan's reference topology and
+must equal the world size (six per Aurora node), or the process must run alone, in which
+case it simulates the reference ranks in turn on its device. Checkpoints go to
+`<output_dir>/checkpoints/step-NNNNNN` on a shared filesystem: rank 0 writes `state.pt` and
+`meta.json`, every rank writes its own `trace_rank<r>.json`, and a resume verifies the
+identity, config, plan and manifest digests and every rank's trace.
+
+Examples are looked up by the plan's example ID through `options.example_loader` (a
+`module:callable` factory, for example `src.training.u2_example_store:make_loader`). A row
+carries the U2 text fields and optionally `features` (frozen encoder features for the U2
+projector) and `observations` (raw image, time-series, crystal or DNA inputs that go through
+`UnifiedTransformer.observation_records`). Only text-route tasks are supported; structured
+decoders are not part of this path.

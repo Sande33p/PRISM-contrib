@@ -31,6 +31,7 @@ from src.data.vla_collate import VLACollator
 from src.hf_cache import load_cached_tokenizer
 from src.modalities import Modality
 from src.model import UnifiedTransformer
+from src.training.backend_train import ADAPTER_TRAINING_BACKENDS
 from src.training.distributed import (
     load_model_weights_only,
     setup_distributed,
@@ -61,19 +62,20 @@ def _backend_options(value):
 
 
 def _require_ar_training_backend(model_config: ModelConfig) -> None:
-    """Refuse adapter-built backends before any model, tokenizer or data setup.
+    """Refuse adapter-built backends that have no workflow, before any setup.
 
     Everything after model construction here is AR-specific: the backbone
     helpers, the AR or dummy tokenizer, the collators and the trainers. An
-    adapter-built backend has no workflow in this entry point yet, so it fails
-    precisely instead of falling back to that setup.
+    adapter-built backend without a workflow in ``src.training.backend_train``
+    fails precisely instead of falling back to that setup; one with a workflow
+    passes and ``main`` hands it to that module before any AR step.
     """
     name = resolve_backend(
         backend=model_config.backend,
         llm_backbone_id=model_config.llm_backbone_id,
         contract_version=model_config.backend_contract_version,
     ).name
-    if has_execution_factory(name):
+    if has_execution_factory(name) and name not in ADAPTER_TRAINING_BACKENDS:
         raise NotImplementedError(
             f"src/train.py has no training workflow for adapter-built backend {name!r}; "
             "it would otherwise build the AR tokenizer, collators and trainers (no fallback)"
@@ -644,6 +646,26 @@ def build_streaming_dataset(
     )
 
 
+def _train_adapter_backend(cfg, model_config, rank, world_size, device, output_dir, seed):
+    """Train an adapter-built backend with its own workflow (no AR tokenizer or trainers)."""
+    from src.training.backend_train import train_adapter_backend
+
+    try:
+        return train_adapter_backend(
+            cfg,
+            model_config,
+            rank=rank,
+            world_size=world_size,
+            device=device,
+            output_dir=output_dir,
+            seed=seed,
+        )
+    finally:
+        if dist.is_available() and dist.is_initialized():
+            dist.barrier()
+            dist.destroy_process_group()
+
+
 @hydra.main(config_path="conf", config_name="config", version_base="1.2")
 def main(cfg: DictConfig):
     if _is_main_env():
@@ -711,7 +733,10 @@ def main(cfg: DictConfig):
 
     model_config = build_model_config(cfg, rank=rank)
     _require_ar_training_backend(model_config)
-
+    if has_execution_factory(model_config.backend or ""):
+        return _train_adapter_backend(
+            cfg, model_config, rank, world_size, device, hydra_out, seed
+        )
 
     # Allow override of dimensions if specified in cfg (not implemented fully in hydra yaml yet, relying on defaults)
 
