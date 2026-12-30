@@ -691,7 +691,11 @@ def conditions_equal(left: DecoderCondition, right: DecoderCondition) -> bool:
         return False
     if (left.token_ids is None) != (right.token_ids is None):
         return False
-    if left.token_ids is not None and not torch.equal(left.token_ids, right.token_ids):
+    if (
+        left.token_ids is not None
+        and right.token_ids is not None
+        and not torch.equal(left.token_ids, right.token_ids)
+    ):
         return False
     return (
         left.modality_spans == right.modality_spans
