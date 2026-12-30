@@ -29,7 +29,14 @@ import torch
 import torch.nn.functional as F
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf
-from src.backends import u2_adapter, u2_checkpoint, u2_native, u2_options, u2_text_renderer
+from src.backends import (
+    u2_adapter,
+    u2_checkpoint,
+    u2_native,
+    u2_options,
+    u2_preflight,
+    u2_text_renderer,
+)
 from src.backends.capabilities import describe_backend, resolve_backend
 from src.backends.execution import (
     BackendBatch,
@@ -1460,21 +1467,57 @@ def complete_report(vocab_size):
     )
 
 
+def pin_checkpoint(tmp_path, files):
+    """Write ``files`` to ``tmp_path/nvidia`` and pin a manifest that v1's verifier admits.
+
+    Returns the manifest's SHA256.
+    """
+    (tmp_path / "nvidia").mkdir()
+    items = []
+    for name, raw in files.items():
+        (tmp_path / "nvidia" / name).write_bytes(raw)
+        sha256 = hashlib.sha256(raw).hexdigest()
+        items.append({"path": f"nvidia/{name}", "bytes": len(raw), "sha256": sha256})
+    payload = {
+        "schema": 1,
+        "repository": "internlm/InternLumina-U2",
+        "revision": u2_checkpoint.CHECKPOINT_REVISION,
+        "files": items,
+        "total_bytes": sum(len(raw) for raw in files.values()),
+    }
+    return pinned(tmp_path / "assets.json", payload)[1]
+
+
+TOY_CONFIG = b'{"vocab_size": 64}\n'
+
+
+def verified_config(tmp_path, config):
+    """Pin a checkpoint of the synthetic tokenizer and ``config``; return the manifest pin."""
+    return pin_checkpoint(tmp_path, {"tokenizer.json": SYNTHETIC_TOKENIZER, "config.json": config})
+
+
 def test_a_vocabulary_option_the_verified_config_contradicts_is_refused_before_loading(
     tmp_path, monkeypatch
 ):
-    stages = LoaderStages(monkeypatch)
+    sha = verified_config(tmp_path, TOY_CONFIG)
+    stages = LoaderStages(monkeypatch, real=("checkpoint",))
     message = VOCAB_REFUSAL + "65, its config.json has 64"
+    options = manifest_options(tmp_path, asset_manifest_sha256=sha, vocab_size=65)
     with pytest.raises(U2AssetError, match=f"^{re.escape(message)}$"):
-        u2_adapter._load_assets(manifest_options(tmp_path, vocab_size=65), CPU)
+        u2_adapter._load_assets(options, CPU)
     assert stages.names()[-2:] == ["preflight_u2", "require_metadata"]
     assert stages.names().count("load_checkpoint") == 0
-    # A real complete report: the toy's 64 against the 157184 of U2's config.
-    stages = LoaderStages(monkeypatch)
+    # The verified toy config gives 64; the stubbed complete report says 157184.
+    stages = LoaderStages(monkeypatch, real=("checkpoint",))
     stages.report = complete_report(157184)
-    message = VOCAB_REFUSAL + "64, its config.json has 157184"
+    u2_adapter._load_assets(manifest_options(tmp_path, asset_manifest_sha256=sha), CPU)
+    assert stages.names().count("load_checkpoint") == 1
+    stages = LoaderStages(monkeypatch, real=("checkpoint",))
+    stages.report = complete_report(157184)
+    message = VOCAB_REFUSAL + "157184, its config.json has 64"
+    options = manifest_options(tmp_path, asset_manifest_sha256=sha, vocab_size=157184)
     with pytest.raises(U2AssetError, match=f"^{re.escape(message)}$"):
-        u2_adapter._load_assets(manifest_options(tmp_path), CPU)
+        u2_adapter._load_assets(options, CPU)
     assert stages.names()[-1] == "preflight_u2"
     assert stages.names().count("load_checkpoint") == 0
 
@@ -1486,6 +1529,277 @@ def test_a_vocabulary_option_the_verified_config_confirms_loads_once(tmp_path, m
     assert stages.names()[-2:] == ["preflight_u2", "load_checkpoint"]
     assert stages.names().count("load_checkpoint") == 1
     assert stages.events[-1][-1] is stages.report and loaded.bound is stages.bound
+
+
+# v1's split config: the required keys of validate_split_config (u2_checkpoint.py:794-816).
+U2_CONFIG = {
+    "model_type": "llada2_moe",
+    "num_codebooks": 8,
+    "torch_dtype": "bfloat16",
+    "vocab_size": 157184,
+    "num_hidden_layers": 20,
+    "first_k_dense_replace": 1,
+    "num_experts": 256,
+    "num_shared_experts": 1,
+    "hidden_size": 2048,
+    "intermediate_size": 5120,
+    "moe_intermediate_size": 512,
+    "num_attention_heads": 16,
+    "num_key_value_heads": 4,
+    "head_dim": 128,
+    "num_experts_per_tok": 8,
+    "n_group": 8,
+    "topk_group": 4,
+    "max_position_embeddings": 16384,
+    "_moe_implementation": "fused",
+    "use_cache": False,
+    "use_sliding_window": False,
+}
+SPLIT_REFUSAL = "incompatible split/eight-channel/model-dimension config"
+
+
+def u2_config(**changes):
+    """``U2_CONFIG`` with ``changes`` as JSON bytes; a change to None drops the key."""
+    config = {**U2_CONFIG, **changes}
+    return json.dumps({key: value for key, value in config.items() if value is not None}).encode()
+
+
+def u2_checkpoint_files(config):
+    """Synthetic metadata around ``config`` that the real preflight reports complete.
+
+    As in ``test_u2_preflight``'s bundle: no weights; the shard is a placeholder
+    that preflight hashes and never parses, and the code files never run.
+    """
+    tokenizer = {
+        "model": {"vocab": {"hello": 1}},
+        "added_tokens": [
+            {"content": token, "id": token_id}
+            for token, token_id in u2_preflight.SPECIAL_TOKEN_IDS.items()
+        ],
+    }
+    index = {"weight_map": {"model.layers.0.mlp.experts.0.gate_proj.weight": "part.safetensors"}}
+    code = b"raise RuntimeError('must never import')\n"
+    return {
+        "config.json": config,
+        "tokenizer.json": json.dumps(tokenizer).encode(),
+        "tokenizer_config.json": b'{"tokenizer_class": "FixtureTokenizer"}',
+        "model.safetensors.index.json": json.dumps(index).encode(),
+        "part.safetensors": b"not real weights",
+        "configuration_internluminau2.py": code,
+        "modeling_internluminau2.py": code,
+        "tokenbridge.py": code,
+        "parallel_plan.py": code,
+    }
+
+
+def preflight_sources(tmp_path, monkeypatch):
+    """Stand-ins for the pinned sources under ``tmp_path/source``; returns their list.
+
+    As in ``test_u2_preflight``'s bundle, only the expected content hashes change.
+    """
+    hashes = {}
+    for name in u2_preflight.SOURCE_HASHES:
+        path = tmp_path / "source" / name
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_bytes(b"raise RuntimeError('must never execute')\n")
+        hashes[name] = hashlib.sha256(path.read_bytes()).hexdigest()
+    monkeypatch.setattr(u2_preflight, "SOURCE_HASHES", hashes)
+    return [
+        {"path": name, "sha256": sha256, "revision": u2_preflight.SOURCE_REVISION}
+        for name, sha256 in hashes.items()
+    ]
+
+
+class StrictLoadStages(LoaderStages):
+    """``LoaderStages`` whose load stub runs v1's strict config path on the verified files.
+
+    ``refused_by`` names the v1 step that was running when the load stub raised;
+    it is None, and ``config`` holds the parsed config, when both steps passed.
+    """
+
+    refused_by = config = None
+
+    def load_checkpoint(self, files, source, *, device, dtype, preflight):
+        loaded = super().load_checkpoint(
+            files, source, device=device, dtype=dtype, preflight=preflight
+        )
+        # The strict loader's own config steps (u2_checkpoint.py:886-887).
+        self.refused_by = "json_object"
+        config = u2_checkpoint.json_object(files.read("config.json"))
+        self.refused_by = "validate_split_config"
+        u2_checkpoint.validate_split_config(config)
+        self.refused_by, self.config = None, config
+        return loaded
+
+
+class RealPreflightStages(StrictLoadStages):
+    """``StrictLoadStages`` that also runs the real ``preflight_u2`` and keeps its report."""
+
+    def preflight_u2(self, source_root, checkpoint_root, requirements, *, source_manifest):
+        super().preflight_u2(
+            source_root, checkpoint_root, requirements, source_manifest=source_manifest
+        )
+        self.report = u2_preflight.preflight_u2(
+            source_root, checkpoint_root, requirements, source_manifest=source_manifest
+        )
+        return self.report
+
+
+@pytest.mark.parametrize("option", (157184, 157185))
+def test_the_early_vocabulary_check_reads_the_verified_config_not_preflights_read(
+    option, tmp_path, monkeypatch
+):
+    # PRI-173's schedule: preflight hashes the pinned config (157184), the file
+    # holds 157185 only while preflight's own JSON read runs, and the pinned
+    # bytes are back before the strict loader's verified read.
+    config = u2_config()
+    transient = u2_config(vocab_size=157185)
+    files = u2_checkpoint_files(config)
+    sha = pin_checkpoint(tmp_path, files)
+    digest = u2_text_renderer.tokenizer_digest(
+        {name: files[name] for name in u2_adapter.TOKENIZER_ARTIFACT_NAMES if name in files}
+    )
+    config_path = (tmp_path / "nvidia" / "config.json").resolve()
+    read_metadata, reads = u2_preflight._metadata_bytes, []
+
+    def parse_during_update(path):
+        if Path(path).resolve() != config_path:
+            return read_metadata(path)
+        config_path.write_bytes(transient)
+        try:
+            reads.append(read_metadata(path))
+            return reads[-1]
+        finally:
+            config_path.write_bytes(config)
+
+    monkeypatch.setattr(u2_preflight, "_metadata_bytes", parse_during_update)
+    stages = RealPreflightStages(monkeypatch, digest=digest, real=("checkpoint",))
+    options = manifest_options(
+        tmp_path,
+        preflight=preflight_sources(tmp_path, monkeypatch),
+        asset_manifest_sha256=sha,
+        tokenizer_digest=digest,
+        vocab_size=option,
+    )
+    if option == 157184:  # the verified config's value: not refused early, loaded once
+        u2_adapter._load_assets(options, CPU)
+        assert stages.refused_by is None and stages.config["vocab_size"] == 157184
+    else:  # only preflight's own read agrees: refused before loading
+        message = VOCAB_REFUSAL + "157185, its config.json has 157184"
+        with pytest.raises(U2AssetError, match=f"^{re.escape(message)}$"):
+            u2_adapter._load_assets(options, CPU)
+        assert stages.names()[-1] == "preflight_u2"
+    assert stages.names().count("load_checkpoint") == int(option == 157184)
+    # The schedule ran: preflight matched the pinned hash, parsed the transient
+    # bytes once and reported complete metadata with their vocabulary.
+    assert reads == [transient] and config_path.read_bytes() == config
+    (evidence,) = [
+        item
+        for item in stages.report.files
+        if (item.area, item.path) == ("checkpoint", "config.json")
+    ]
+    assert evidence.matches_expected is True
+    assert evidence.sha256 == hashlib.sha256(config).hexdigest()
+    assert stages.report.metadata_complete is True and stages.report.vocab_size == 157185
+
+
+# Verified configs the early check leaves to v1, with the strict step that
+# refuses each and its message. The stubbed report says 157184 and the option is
+# the toy's 64, so a check that read the report, or refused these configs
+# itself, would refuse them before loading.
+LOADER_REFUSALS = {
+    "vocab-missing": (u2_config(vocab_size=None), "validate_split_config", SPLIT_REFUSAL),
+    "vocab-boolean": (u2_config(vocab_size=True), "validate_split_config", SPLIT_REFUSAL),
+    "vocab-string": (u2_config(vocab_size="157184"), "validate_split_config", SPLIT_REFUSAL),
+    "vocab-float": (u2_config(vocab_size=157184.0), "validate_split_config", SPLIT_REFUSAL),
+    "array-root": (b"[" + u2_config() + b"]", "json_object", "expected JSON object"),
+    "truncated": (u2_config()[:-1], "json_object", "malformed JSON input"),
+    # A lenient parser would keep the last value, 157184.
+    "duplicate-vocab": (
+        b'{"vocab_size": 64, ' + u2_config()[1:],
+        "json_object",
+        "duplicate JSON key: vocab_size",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", tuple(LOADER_REFUSALS))
+def test_a_config_the_strict_loader_refuses_is_not_refused_early(case, tmp_path, monkeypatch):
+    config, step, message = LOADER_REFUSALS[case]
+    sha = verified_config(tmp_path, config)
+    stages = StrictLoadStages(monkeypatch, real=("checkpoint",))
+    stages.report = complete_report(157184)
+    load = "u2_native checkpoint load failed: "
+    with pytest.raises(U2AssetError, match=f"^{re.escape(load + message)}$") as info:
+        u2_adapter._load_assets(manifest_options(tmp_path, asset_manifest_sha256=sha), CPU)
+    assert type(info.value.__cause__) is u2_checkpoint.CheckpointError
+    assert stages.names()[-1] == "load_checkpoint"
+    assert stages.names().count("load_checkpoint") == 1 and stages.refused_by == step
+
+
+@pytest.mark.parametrize("case", ("int-digits", "nesting"))
+def test_a_config_past_the_parser_limits_is_not_refused_early(case, tmp_path, monkeypatch):
+    # json_object lets these escape as they are: a plain ValueError past the
+    # int-digit limit and a RecursionError past the nesting limit.
+    config = b'{"vocab_size": ' + b"1" * 5000 + b"}" if case == "int-digits" else DEEP_JSON
+    with pytest.raises((ValueError, RecursionError)) as parser:  # the stdlib parser's refusal
+        json.loads(config)
+    sha = verified_config(tmp_path, config)
+    stages = StrictLoadStages(monkeypatch, real=("checkpoint",))
+    stages.report = complete_report(157184)
+    with pytest.raises(parser.type) as info:
+        u2_adapter._load_assets(manifest_options(tmp_path, asset_manifest_sha256=sha), CPU)
+    if case == "int-digits":
+        assert type(info.value) is U2AssetError and type(info.value.__cause__) is ValueError
+        assert str(info.value) == "u2_native checkpoint load failed: " + str(parser.value)
+    else:  # a RuntimeError, so the stage passes it through unrenamed
+        assert type(info.value) is RecursionError
+    assert stages.names().count("load_checkpoint") == 1 and stages.refused_by == "json_object"
+
+
+# The verified config.json changed (same size, other bytes) or removed after
+# verification, with v1's refusal of the verified read.
+READ_FAILURES = {
+    "changed": (lambda path: path.write_bytes(b'{"vocab_size": 65}\n'), "artifact changed"),
+    "removed": (lambda path: path.unlink(), "required regular artifact missing"),
+}
+
+
+class ChangedAfterVerification(LoaderStages):
+    """``LoaderStages`` that applies ``change`` to ``config.json`` after checkpoint verification."""
+
+    change = None
+
+    def verify_manifest(self, root, manifest, *, expected_sha256, kind, variant_prefix=None):
+        files = super().verify_manifest(
+            root,
+            manifest,
+            expected_sha256=expected_sha256,
+            kind=kind,
+            variant_prefix=variant_prefix,
+        )
+        if kind == "checkpoint":
+            self.change(Path(root) / "config.json")
+        return files
+
+
+@pytest.mark.parametrize("case", tuple(READ_FAILURES))
+def test_a_config_read_failure_is_refused_in_asset_verification_before_loading(
+    case, tmp_path, monkeypatch
+):
+    change, reason = READ_FAILURES[case]
+    sha = verified_config(tmp_path, TOY_CONFIG)
+    stages = ChangedAfterVerification(monkeypatch, real=("checkpoint",))
+    stages.change = change
+    message = f"{ASSET_STAGE}{reason}: config.json"
+    with pytest.raises(U2AssetError, match=f"^{re.escape(message)}$") as info:
+        u2_adapter._load_assets(manifest_options(tmp_path, asset_manifest_sha256=sha), CPU)
+    assert type(info.value.__cause__) is u2_checkpoint.CheckpointError
+    assert stages.names() == [
+        "verify_manifest:source",
+        "require_import_runtime",
+        "verify_manifest:checkpoint",
+    ]
 
 
 # The backend: identity checks, identity record, module shell and codec.

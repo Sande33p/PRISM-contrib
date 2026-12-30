@@ -70,6 +70,8 @@ from .text_contracts import TextRequest
 from .u2_checkpoint import (
     CheckpointError,
     UnsupportedRuntimeError,
+    VerifiedFiles,
+    json_object,
     load_checkpoint,
     require_import_runtime,
     safe_path,
@@ -171,6 +173,8 @@ def _pinned_json(path: Path, expected_sha256: str, name: str) -> Any:
         return _strict_json(raw)
     except (UnicodeError, ValueError, RecursionError) as exc:
         # RecursionError: nesting deeper than the JSON parser's recursion limit.
+        # Like every source-option refusal, this names the option, not a stage:
+        # no stage has started yet (see _check_source_manifests).
         raise U2AssetError(f"u2_native option {name!r} is not strict JSON: {exc}") from exc
 
 
@@ -200,6 +204,11 @@ def _check_source_manifests(options: U2NativeOptions) -> None:
     reads; ``imported_source_manifest`` is the trust manifest (an object with
     a ``files`` object) that ``verify_manifest(kind="source")`` checks.
     """
+    # The option checks here (unreadable, unpinned, not strict JSON, wrong shape)
+    # run before any loading stage starts, so they name the offending option
+    # instead of a stage. That is the deliberate exception to stage naming: the
+    # option is what the user has to fix. Only the entry check at the end runs
+    # under a stage, the stage of the verifier it guards.
     preflight = _pinned_json(
         Path(_given(options.source_manifest, "source_manifest")),
         _given(options.source_manifest_sha256, "source_manifest_sha256"),
@@ -260,6 +269,32 @@ def _check_checkpoint_items(options: U2NativeOptions) -> None:
         _require_objects(enumerate(data["files"]), "asset manifest files")
 
 
+def _verified_vocab_size(files: VerifiedFiles) -> int | None:
+    """Return the root ``vocab_size`` of the verified ``config.json``, or None.
+
+    ``files.read`` rechecks the size and SHA256 of the bytes against the
+    verified asset manifest, and v1's ``json_object`` parses them, as the
+    strict loader does before it validates the config and builds the model
+    from it. A failed read raises, for the caller's stage to name. A config
+    that the manifest does not list, that does not parse to a JSON object, or
+    whose ``vocab_size`` is missing or not an int (``bool`` excluded) gives
+    None: preflight, the strict loader and ``validate_split_config`` refuse
+    those with their own messages.
+    """
+    if "config.json" not in files.files:
+        return None
+    raw = files.read("config.json")
+    try:
+        config = json_object(raw)
+    except (ValueError, RecursionError):
+        # CheckpointError (a ValueError) for malformed JSON or a non-object root,
+        # a plain ValueError past the int-digit limit, RecursionError past the
+        # nesting limit: v1 refuses each of these itself.
+        return None
+    value = config.get("vocab_size")
+    return value if type(value) is int else None
+
+
 @dataclass(frozen=True, eq=False)
 class _Loaded:
     """A strict-loaded checkpoint with its token contract and recorded identity."""
@@ -275,7 +310,7 @@ def _load_assets(options: U2NativeOptions, device: torch.device) -> _Loaded:
     """Verify and strict-load the pinned assets in the v1 engtest and parity order.
 
     Malformed manifest entries, and a ``vocab_size`` option that contradicts
-    the verified config, are refused before any weight loads.
+    the verified ``config.json`` bytes, are refused before any weight loads.
     """
     _check_source_manifests(options)
     source_root = Path(_given(options.source_root, "source_root"))
@@ -304,6 +339,7 @@ def _load_assets(options: U2NativeOptions, device: torch.device) -> _Loaded:
             variant_prefix="nvidia/",
         )
         artifacts = {k: files.read(k) for k in TOKENIZER_ARTIFACT_NAMES if k in files.files}
+        config_vocab = _verified_vocab_size(files)
     with _stage("tokenizer identity"):
         digest = tokenizer_digest(artifacts)
     if options.tokenizer_digest is not None and digest != options.tokenizer_digest:
@@ -324,16 +360,19 @@ def _load_assets(options: U2NativeOptions, device: torch.device) -> _Loaded:
             source_manifest=Path(_given(options.source_manifest, "source_manifest")),
         )
         report.require_metadata()
-    # The vocabulary is known before any weight loads: preflight read it from
-    # config.json after checking that file's SHA256 against the verified asset
-    # manifest, and the strict loader builds the model from that config. So a
-    # contradictory option is refused here; U2Backend still checks the loaded
-    # identity. The mask, BOA and EOA IDs are compared only after loading: the
-    # report carries no token IDs.
-    if options.vocab_size != report.vocab_size:
+    # The vocabulary is known before any weight loads: config_vocab comes from
+    # the verified config.json bytes, read and parsed in the asset verification
+    # stage with the same verified read and parser as the strict loader, which
+    # builds the model from that config. Preflight's own read of config.json is
+    # not consulted. So a contradictory option is refused here; U2Backend still
+    # checks the loaded identity. A config with no parseable int vocab_size is
+    # left to preflight and the loader. The mask, BOA and EOA IDs are compared
+    # only after loading: v1 takes them from the loaded runtime identity and
+    # tokenizer, not from config.json.
+    if config_vocab is not None and options.vocab_size != config_vocab:
         raise U2AssetError(
             f"u2_native options differ from the verified checkpoint metadata: option "
-            f"'vocab_size' is {options.vocab_size}, its config.json has {report.vocab_size}"
+            f"'vocab_size' is {options.vocab_size}, its config.json has {config_vocab}"
         )
     with _stage("checkpoint load"):
         bound, _generator = load_checkpoint(
