@@ -204,6 +204,24 @@ cannot say what fraction that is for the real shards, so read the `skipped` coun
 high. BioReason's 1024 per span cannot be used here (2048 > 768). A real submission still
 needs the approvals listed at the end of this document.
 
+### Run config for every production design
+
+The Route A trainer needs `+u2_train.config=<yaml>`. The family's `common_overrides` now pass
+`configs/u2_production.yaml` to the text-route, Intern-S2, six-task and smoke designs; the
+KEGG and combined smokes override it with their own file (a test checks that each dry-run
+train command carries the flag exactly once).
+
+### Combined smoke run
+
+`PRISM-U2-PRODUCTION-COMBINED-SMOKE` (1 node, six ranks, 30 minutes, 10 steps, save 5, eval
+10) runs the four text-route tasks of the preset `u2_text_route_tulu3` together: `text_lm`
+(Tulu text), `alm_core` (with the Orb cache), `scits_qa` and `kegg_qa`. Its stream options are
+in `configs/u2_combined_smoke.yaml`, with small caps and `max_dna_length` 128. Besides the
+`PRISM_U2_*` variables it reads `PRISM_TULU3_ROOT`, `PRISM_ALM_ROOT`, `PRISM_ALM_ORB_CACHE`,
+`PRISM_SCITS_ROOT`, `PRISM_KEGG_ROOT` and `PRISM_KEGG_DNA_TOKENIZER` from the job environment
+(the ALM and SciTS streams expand `${VAR}` in their paths like the KEGG stream does). The
+manifest digest in the config is a placeholder until the frozen split manifest is pinned.
+
 ## 2. Environment
 
 Build the shared venv once, on Aurora, from the checked-in lockfile:

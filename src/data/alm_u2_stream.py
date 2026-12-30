@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import json
 import math
+import os
 import re
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
@@ -162,8 +163,9 @@ def factories_from_options(
     """Return one dataset factory per reference rank from ``native_streams.alm_core``."""
     from src.data.omnimodal_builder import DEFAULT_ORB_SHA256, _pair_cached_shards
 
-    root = options.get("alm_root")
-    cache = options.get("orb_cache")
+    # ``${VAR}`` in a path is read from the job environment, so a run config holds no path.
+    root = os.path.expandvars(options["alm_root"]) if options.get("alm_root") else None
+    cache = os.path.expandvars(options["orb_cache"]) if options.get("orb_cache") else None
     if not root or not cache:
         raise ValueError("native_streams.alm_core.alm_root and .orb_cache are required")
     task = options.get("task", "describe")

@@ -315,3 +315,20 @@ def test_u2_mixture_file_keeps_the_part1_sources():
     assert set(u2["presets"]) == set(part1["presets"]) | {"u2_text_route_tulu3"}
     for name, preset in part1["presets"].items():
         assert u2["presets"][name] == preset
+
+
+def _production_design_ids() -> list[str]:
+    doc = yaml.safe_load(DESIGNS.read_text())
+    entry = next(d for d in doc["experiments"] if d["id"] == "PRISM-U2-PRODUCTION")
+    return [entry["id"], *[v["id"] for v in entry["variants"]]]
+
+
+@pytest.mark.parametrize("design", _production_design_ids())
+def test_every_production_design_passes_the_run_config(tmp_path: Path, design: str):
+    env = _asset_env(tmp_path)
+    args = _u2_args("--design", design, "--output-dir", str(tmp_path / "out"))
+    res = _run("launch_aurora_unified.py", tmp_path, args, env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    train = res.stdout.splitlines()[-1]
+    assert "+u2_train.config=configs/u2_" in train
+    assert train.count("+u2_train.config=") == 1

@@ -184,7 +184,8 @@ def factories_from_options(
     options: Mapping[str, Any], *, ranks: int
 ) -> dict[int, Callable[[], ScitsU2Dataset]]:
     """Return one dataset factory per reference rank from ``native_streams.scits_qa``."""
-    root = options.get("root")
+    # ``${VAR}`` in a path is read from the job environment, so a run config holds no path.
+    root = os.path.expandvars(options["root"]) if options.get("root") else None
     if not root:
         raise ValueError("native_streams.scits_qa.root is required")
     shard_dir = Path(root) / (options.get("subdir") or "text")

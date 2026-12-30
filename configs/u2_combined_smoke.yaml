@@ -1,0 +1,66 @@
+# Combined U2 smoke run for src/train.py (Route A trainer), loaded with
+#   model=u2_native_omnimodal +u2_train.config=configs/u2_combined_smoke.yaml
+# One short run over the four text-route tasks of the mixture preset u2_text_route_tulu3:
+# Tulu text (text_lm), ALM core with the Orb cache (alm_core), SciTS QA (scits_qa) and KEGG
+# (kegg_qa). Frozen backbone and encoders; only the projectors train. The regime
+# joint_6task_tulu3 with text_route_only drops the structured-decoder tasks and renormalizes.
+#
+# The data roots and the NT tokenizer directory are ${...} placeholders read from the job
+# environment when the streams open (PRISM_ALM_ROOT, PRISM_ALM_ORB_CACHE, PRISM_SCITS_ROOT,
+# PRISM_KEGG_ROOT, PRISM_KEGG_DNA_TOKENIZER; the text stream reads PRISM_TULU3_ROOT); this
+# file holds no path. The manifest digest is a placeholder that makes the run refuse to start
+# until the frozen split manifest is pinned.
+#
+# max_dna_length 128: the two DNA spans take 256 of U2's 768 positions (the KEGG stream
+# refuses 2 * max_dna_length >= 768). The caps below are small so that one row fits.
+arm: u2_native
+regime: joint_6task_tulu3
+seed: 42
+windows: 10
+accumulation: 2
+per_rank_batch: 1
+ranks: 6
+sample_every: microbatch
+learning_rate: 5.0e-05
+lr_connector: 1.0e-04
+weight_decay: 0.01
+scheduler_type: cosine
+warmup_steps: 2
+grad_clip: 1.0
+save_every: 5
+eval_every: 10
+dry_run: false
+manifest_path: data/split_manifest.json
+manifest_digest: REPLACE_WITH_MANIFEST_SHA256
+plan_digest: null
+adapter: src.training.u2_arm_adapter:build_adapter
+provider: src.training.u2_arm_adapter:build_provider
+options:
+  text_route_only: true
+  text_stream:
+    tasks: [text_lm]
+    eval_fraction: 0.01
+    max_chars: 1500
+  native_streams:
+    alm_core:
+      alm_root: ${PRISM_ALM_ROOT}
+      orb_cache: ${PRISM_ALM_ORB_CACHE}
+      task: describe
+      subdir: understanding/describe/train
+      max_atoms: 64
+      max_chars: 1200
+    scits_qa:
+      root: ${PRISM_SCITS_ROOT}
+      subdir: text
+      max_steps: 128
+      max_chars: 1200
+      resampled: true
+      shuffle_buffer: 1000
+    kegg_qa:
+      root: ${PRISM_KEGG_ROOT}
+      dna_tokenizer: ${PRISM_KEGG_DNA_TOKENIZER}
+      max_dna_length: 128
+      answer_style: reasoning_answer
+      max_chars: 1200
+      seed: 0
+      shuffle_buffer: 1000
