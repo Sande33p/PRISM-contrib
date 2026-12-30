@@ -5,8 +5,10 @@ separately built tiny model, given the same masks and probabilities. Examples
 with continuous rows are scored by a naive native computation: native
 embeddings (the mask embedding on corrupted rows), the observation rows as
 given, the bidirectional encoder, the diffusion head, then FP32 cross entropy
-over ``p``. The corruption itself is re-derived here from an identically
-seeded generator, so no expected value comes from the backend under test.
+over ``p``. The corruption itself is re-derived here from the documented
+keyed per-answer rule (``tests/nemotron_corruption_oracle.py``: one batch seed
+from the compile generator, then one generator per example ID and target turn),
+so no expected value comes from the backend under test.
 """
 
 from __future__ import annotations
@@ -19,6 +21,7 @@ import torch
 import torch.nn.functional as F
 from src.backends.execution import Example, Observation, Turn, combine_terms
 from src.backends.nemotron_modes import current_modes, model_lock
+from tests import nemotron_corruption_oracle as keyed
 from tests.nemotron_text_fixture import (
     embed_rows,
     expected_ids,
@@ -71,27 +74,27 @@ def _labels_and_answer(layout):
     return torch.tensor(labels, dtype=torch.long), torch.tensor(answer, dtype=torch.bool)
 
 
-def _redraw(seed, answers, eps):
-    """Re-derive the corruption: per example one U[0, 1) time, then one uniform per row.
+def _redraw(seed, names, answers, eps):
+    """Re-derive the corruption with the documented keyed rule.
 
-    Returns ``(time, keep, selected, uniforms)`` per example, in example order,
-    where ``keep = eps + (1 - eps) * time`` and a row is selected when it is an
-    answer row whose uniform falls below ``keep``.
+    ``names`` holds one ``(example_id, target turn)`` per example. Returns
+    ``(time, keep, selected, uniforms)`` per example, in example order, where
+    ``keep = (1 - eps) * time + eps``, ``uniforms`` holds one draw per answer
+    row and a row is selected when it is an answer row whose uniform falls
+    below ``keep``.
     """
-    generator = torch.Generator().manual_seed(seed)
+    batch_seed, _ = keyed.batch_seed(seed)
     found = []
-    for answer in answers:
-        time = torch.rand((), generator=generator, dtype=torch.float32)
-        keep = eps + (1.0 - eps) * time
-        uniforms = torch.rand(int(answer.shape[0]), generator=generator, dtype=torch.float32)
-        found.append((time, keep, (uniforms < keep) & answer, uniforms))
+    for (key, turn), answer in zip(names, answers, strict=True):
+        draw = keyed.answer_draw(batch_seed, key, turn, int(answer.sum()), eps)
+        found.append((draw.t, draw.p, keyed.sequence_mask(answer.tolist(), draw), draw.uniforms))
     return found
 
 
-def _first_seed(answers, eps, accept):
+def _first_seed(names, answers, eps, accept):
     """The first seed whose re-derived corruption satisfies ``accept``."""
     for seed in range(200):
-        if accept(_redraw(seed, answers, eps)):
+        if accept(_redraw(seed, names, answers, eps)):
             return seed
     raise AssertionError("no seed in range(200) gives the corruption this test needs")
 
@@ -157,8 +160,9 @@ def test_token_only_examples_match_the_released_labeled_forward(tmp_path):
     layouts = [_token_layout(prompt, answer) for prompt, answer in texts]
     specs = [_labels_and_answer(layout) for layout in layouts]
     answers = [answer for _, answer in specs]
-    seed = _first_seed(answers, eps, lambda draws: all(bool(d[2].any()) for d in draws))
-    redrawn = _redraw(seed, answers, eps)
+    names = [(f"e{i}", 1) for i in range(len(texts))]
+    seed = _first_seed(names, answers, eps, lambda draws: all(bool(d[2].any()) for d in draws))
+    redrawn = _redraw(seed, names, answers, eps)
 
     examples = [_token_example(f"e{i}", *text) for i, text in enumerate(texts)]
     batch = backend.compile(examples, mode="train", rng=torch.Generator().manual_seed(seed))
@@ -228,8 +232,9 @@ def test_continuous_rows_match_a_naive_native_forward(tmp_path):
         expected_ids("a dog.", "<|im_end|>"),
     ]
     labels, answer = _labels_and_answer((pieces, 5))
-    seed = _first_seed([answer], eps, lambda draws: int(draws[0][2].sum()) >= 3)
-    ((_, keep, selected, _),) = _redraw(seed, [answer], eps)
+    names = [("obs", 3)]
+    seed = _first_seed(names, [answer], eps, lambda draws: int(draws[0][2].sum()) >= 3)
+    ((_, keep, selected, _),) = _redraw(seed, names, [answer], eps)
 
     batch = backend.compile([example], mode="train", rng=torch.Generator().manual_seed(seed))
     (sequence,) = batch.payload.sequences
@@ -279,8 +284,11 @@ def test_only_answer_rows_are_selected_and_mapped_in_order(tmp_path):
     specs = [_labels_and_answer(layout) for layout in layouts]
     answers = [answer for _, answer in specs]
     # A seed whose draw chooses every row, so only the answer rule limits the selection.
-    seed = _first_seed(answers, eps, lambda draws: all(bool((d[3] < d[1]).all()) for d in draws))
-    redrawn = _redraw(seed, answers, eps)
+    names = [("a", 3), ("b", 1)]
+    seed = _first_seed(
+        names, answers, eps, lambda draws: all(bool((d[3] < d[1]).all()) for d in draws)
+    )
+    redrawn = _redraw(seed, names, answers, eps)
 
     batch = backend.compile(examples, mode="train", rng=torch.Generator().manual_seed(seed))
     for sequence, draw, (labels, answer) in zip(
@@ -312,7 +320,7 @@ def test_zero_selections_give_an_exact_zero_that_reaches_the_observation(tmp_pat
         (Observation(0, image, "image"),),
     )
     _, answer = _labels_and_answer(_observed_layout(image, "hi", "y"))
-    seed = _first_seed([answer], eps, lambda draws: not bool(draws[0][2].any()))
+    seed = _first_seed([("z", 1)], [answer], eps, lambda draws: not bool(draws[0][2].any()))
 
     batch = backend.compile([example], mode="train", rng=torch.Generator().manual_seed(seed))
     assert not bool(batch.payload.draws[0].masked.any())
@@ -346,8 +354,9 @@ def test_observation_gradient_matches_the_oracle_and_the_backbone_gets_none(tmp_
     )
     pieces, answer_piece = _observed_layout(leaf, "see", "a red cup.")
     labels, answer = _labels_and_answer((pieces, answer_piece))
-    seed = _first_seed([answer], eps, lambda draws: int(draws[0][2].sum()) >= 3)
-    ((_, keep, selected, _),) = _redraw(seed, [answer], eps)
+    names = [("g", 1)]
+    seed = _first_seed(names, [answer], eps, lambda draws: int(draws[0][2].sum()) >= 3)
+    ((_, keep, selected, _),) = _redraw(seed, names, [answer], eps)
 
     batch = backend.compile([example], mode="train", rng=torch.Generator().manual_seed(seed))
     assert torch.equal(batch.payload.draws[0].masked, selected)
@@ -377,8 +386,9 @@ def test_examples_contribute_independently_of_each_other(tmp_path):
     other_labels, other_answer = _labels_and_answer((other_pieces, other_piece))
     _, first_answer = _labels_and_answer(_observed_layout(first, "hi", "one more"))
     answers = [first_answer, other_answer]
-    seed = _first_seed(answers, eps, lambda draws: all(bool(d[2].any()) for d in draws))
-    redrawn = _redraw(seed, answers, eps)
+    names = [("a", 1), ("b", 1)]
+    seed = _first_seed(names, answers, eps, lambda draws: all(bool(d[2].any()) for d in draws))
+    redrawn = _redraw(seed, names, answers, eps)
     (_, first_keep, first_selected, _), (_, other_keep, other_selected, _) = redrawn
     other_score = _naive_score(oracle, other_pieces, other_labels, other_selected, other_keep)
 
@@ -428,8 +438,9 @@ def test_attention_flags_are_restored_after_success_and_after_a_failure(tmp_path
     oracle = pristine_model().requires_grad_(False)
     model = backend.module
     labels, answer = _labels_and_answer(_token_layout("hi", "yo there"))
-    seed = _first_seed([answer], eps, lambda draws: bool(draws[0][2].any()))
-    ((_, keep, selected, _),) = _redraw(seed, [answer], eps)
+    names = [("f", 1)]
+    seed = _first_seed(names, [answer], eps, lambda draws: bool(draws[0][2].any()))
+    ((_, keep, selected, _),) = _redraw(seed, names, [answer], eps)
     expected, _ = _released_score(oracle, labels, selected, keep, answer)
     batch = backend.compile(
         [_token_example("f", "hi", "yo there")],
@@ -478,8 +489,9 @@ def test_bf16_backbone_keeps_an_exact_fp32_count(tmp_path):
     assert len(answer_text) == 300
     _, answer = _labels_and_answer(_token_layout("hi", answer_text))
     # An odd count above 256 has no bfloat16 representation.
-    seed = _first_seed([answer], eps, lambda draws: int(draws[0][2].sum()) % 2 == 1)
-    ((_, _, selected, _),) = _redraw(seed, [answer], eps)
+    names = [("long", 1)]
+    seed = _first_seed(names, [answer], eps, lambda draws: int(draws[0][2].sum()) % 2 == 1)
+    ((_, _, selected, _),) = _redraw(seed, names, [answer], eps)
     count = int(selected.sum())
     assert count > 256
     assert float(torch.tensor(float(count), dtype=torch.bfloat16)) != count

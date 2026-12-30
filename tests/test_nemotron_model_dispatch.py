@@ -14,7 +14,8 @@ training policies (loss, gradients and ``last_loss_components``),
 
 Expected values never come from the code under test. A separately built tiny
 model with the same weights is the native oracle, the corruption is re-derived
-from identically seeded generators, the block sampler and the joint objective
+from the documented keyed per-answer rule (``tests/nemotron_corruption_oracle.py``),
+the block sampler and the joint objective
 run on hand-built rows (each is checked against the released reference by its
 own tests), and expected IDs come from the fixture tables. The tests need the
 released code under transformers 5; elsewhere they skip with a ``BLOCKED:``
@@ -36,6 +37,7 @@ from src.backends import nemotron_adapter, nemotron_code
 from src.backends.execution import Example, Observation, Prompt, Turn
 from src.backends.nemotron_options import NemotronOptions, SamplingOptions
 from src.decoders.base import OutputDecoder
+from tests import nemotron_corruption_oracle as keyed
 from tests.nemotron_text_fixture import (
     CHARACTERS,
     FIRST_CHARACTER_ID,
@@ -194,21 +196,23 @@ def _labels_and_answer(pieces):
     return torch.tensor(labels, dtype=torch.long), torch.tensor(answer, dtype=torch.bool)
 
 
-def _redraw(seed, answers, eps):
-    """Re-derive the corruption: per example one U[0, 1) time, then one uniform per row."""
-    generator = torch.Generator().manual_seed(seed)
+def _redraw(seed, names, answers, eps):
+    """Re-derive the corruption with the documented keyed rule.
+
+    ``names`` holds one ``(example_id, target turn)`` per example; returns
+    ``(keep, selected)`` per example with ``selected`` over the whole sequence.
+    """
+    batch_seed, _ = keyed.batch_seed(seed)
     found = []
-    for answer in answers:
-        time = torch.rand((), generator=generator, dtype=torch.float32)
-        keep = eps + (1.0 - eps) * time
-        uniforms = torch.rand(int(answer.shape[0]), generator=generator, dtype=torch.float32)
-        found.append((keep, (uniforms < keep) & answer))
+    for (key, turn), answer in zip(names, answers, strict=True):
+        draw = keyed.answer_draw(batch_seed, key, turn, int(answer.sum()), eps)
+        found.append((draw.p, keyed.sequence_mask(answer.tolist(), draw)))
     return found
 
 
-def _first_seed(answers, eps, accept):
+def _first_seed(names, answers, eps, accept):
     for seed in range(200):
-        if accept(_redraw(seed, answers, eps)):
+        if accept(_redraw(seed, names, answers, eps)):
             return seed
     raise AssertionError("no seed in range(200) gives the corruption this test needs")
 
@@ -344,8 +348,9 @@ def test_masked_alignment_forward_matches_a_naive_native_oracle(assets):
     ]
     targets = [_labels_and_answer(pieces) for pieces in layouts]
     answers = [answer for _, answer in targets]
-    seed = _first_seed(answers, eps, lambda draws: all(int(s.sum()) >= 2 for _, s in draws))
-    redrawn = _redraw(seed, answers, eps)
+    names = [("obs", 1), ("txt", 1)]
+    seed = _first_seed(names, answers, eps, lambda draws: all(int(s.sum()) >= 2 for _, s in draws))
+    redrawn = _redraw(seed, names, answers, eps)
 
     model.train()
     torch_state = torch.get_rng_state()
@@ -379,7 +384,7 @@ def test_masked_alignment_forward_matches_a_naive_native_oracle(assets):
 
 
 def test_joint_sft_forward_matches_the_objective_on_native_rows(assets):
-    from src.backends.nemotron_joint_sft import JointSftSequence, joint_sft_terms
+    from src.backends.nemotron_joint_sft import BlockCorruption, JointSftSequence, joint_sft_terms
 
     model = _model(
         assets,
@@ -395,12 +400,15 @@ def test_joint_sft_forward_matches_the_objective_on_native_rows(assets):
         _chat_example("obs", rows, prompt="see", answer="a red cup."),
         _chat_example("txt", prompt="hi", answer="yo"),
     ]
-    sequences = []
-    for pieces in (
-        _chat_pieces(leaf, prompt="see", answer="a red cup."),
-        _chat_pieces(prompt="hi", answer="yo"),
+    sequences, records = [], []
+    batch_seed, _ = keyed.batch_seed(5)
+    for key, pieces in (
+        ("obs", _chat_pieces(leaf, prompt="see", answer="a red cup.")),
+        ("txt", _chat_pieces(prompt="hi", answer="yo")),
     ):
         labels, answer = _labels_and_answer(pieces)
+        draw = keyed.answer_draw(batch_seed, key, 1, int(answer.sum()), 0.002)
+        records.append(BlockCorruption(draw.t, keyed.sequence_mask(answer.tolist(), draw)))
         sequences.append(
             JointSftSequence(
                 clean_embeds=embed_rows(oracle, *pieces),
@@ -409,7 +417,7 @@ def test_joint_sft_forward_matches_the_objective_on_native_rows(assets):
                 positions=torch.arange(int(labels.shape[0])),
             )
         )
-    # Compiling under joint SFT draws nothing, so the objective sees a fresh generator.
+    # compile draws one batch seed; each answer's corruption follows from it by the keyed rule.
     expected = joint_sft_terms(
         oracle,
         sequences,
@@ -417,7 +425,7 @@ def test_joint_sft_forward_matches_the_objective_on_native_rows(assets):
         mask_token_id=MASK,
         diffusion_coefficient=0.25,
         eps=0.002,
-        generator=torch.Generator().manual_seed(5),
+        corruption=records,
     )
     names = [term.name for term in expected]
     assert names == ["nemotron_causal_ce", "nemotron_block_diffusion"]
