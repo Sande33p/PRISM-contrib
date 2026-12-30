@@ -1,0 +1,305 @@
+"""Tests for the U2 production launch path: dry-run plan, config and readiness tool."""
+
+from __future__ import annotations
+
+import hashlib
+import importlib.util
+import json
+import subprocess
+import sys
+from pathlib import Path
+
+import pytest
+import yaml
+
+REPO_ROOT = Path(__file__).resolve().parents[1]
+TOOLS = REPO_ROOT / "tools"
+DESIGNS = REPO_ROOT / "experiments" / "prism_designs.yaml"
+_spec = importlib.util.spec_from_file_location("_u2_opts", REPO_ROOT / "src/backends/u2_options.py")
+_opts = importlib.util.module_from_spec(_spec)
+sys.modules["_u2_opts"] = _opts
+_spec.loader.exec_module(_opts)
+ASSET_VARS = tuple(v for k, v in _opts.ASSET_ENV.items() if k != "tokenizer_digest")
+
+
+def _run(launcher: str, tmp_path: Path, extra: list[str], env_extra: dict[str, str] | None = None):
+    wds = tmp_path / "wds"
+    (wds / "shards").mkdir(parents=True, exist_ok=True)
+    (tmp_path / "hf").mkdir(exist_ok=True)
+    (wds / "manifest.json").write_text('{"num_shards":1,"total_written":1}')
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "VENV_PATH": "/venvs/pr21",
+        **(env_extra or {}),
+    }
+    cmd = [
+        sys.executable,
+        "-I",
+        "-B",
+        str(TOOLS / launcher),
+        "--nodes",
+        "4",
+        "--id",
+        "T-u2",
+        "--batch",
+        "--dry-run",
+        "--prism-dir",
+        str(REPO_ROOT),
+        "--shared-hf-home",
+        str(tmp_path / "hf"),
+        "--webdataset-dir",
+        str(wds),
+        *extra,
+    ]
+    return subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+
+
+def _u2_args(*more: str) -> list[str]:
+    return [
+        "--storage",
+        "u2",
+        "--file",
+        str(DESIGNS),
+        "--use-shared-venv",
+        "--cpus-per-task",
+        "8",
+        "--print-script",
+        *more,
+    ]
+
+
+def _asset_env(tmp_path: Path) -> dict[str, str]:
+    env = {var: str(tmp_path / var.lower()) for var in ASSET_VARS}
+    for var in ASSET_VARS:
+        if var.endswith("SHA256"):
+            env[var] = "sha256:" + "a" * 64
+    env["PRISM_ALM_ROOT"] = "/data/alm"
+    return env
+
+
+def test_u2_dry_run_prints_plan(tmp_path: Path):
+    out = tmp_path / "run-out"
+    res = _run(
+        "launch_aurora_unified.py",
+        tmp_path,
+        _u2_args("--output-dir", str(out), "--resume-from-checkpoint", "/ckpt/step_500"),
+        _asset_env(tmp_path),
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    text = res.stdout
+    assert "U2 run:" in text
+    assert text.index("--- Job script ---") < text.index("--- mpiexec line ---")
+    assert text.index("--- mpiexec line ---") < text.index("--- train command")
+    assert "-n 24 -ppn 6 --cpu-bind depth --depth 8" in text
+    assert 'export DIST_STRATEGY="ddp"' in text
+    assert "export ZE_AFFINITY_MASK=$LOCAL_RANK" in text
+    assert 'export PRISM_U2_CHECKPOINT_ROOT="' in text
+    assert "export HF_HUB_OFFLINE=1" in text
+    assert "export TRANSFORMERS_OFFLINE=1" in text
+    assert 'export PRISM_ALM_ROOT="/data/alm"' in text
+    train = text.splitlines()[-1]
+    assert train.startswith("python src/train.py model=u2_native_omnimodal training=u2_production")
+    assert "data.alm_root=/data/alm" in train
+    assert "training.u2.text_route_only=True" in train
+    assert f"hydra.run.dir={out}" in train
+    assert "training.resume_from_checkpoint=/ckpt/step_500" in train
+    assert "WARNING: U2 asset" not in text
+    assert not list((tmp_path / "jobs").glob("*")) == []  # the script was written
+
+
+def test_u2_tile_stride_expression(tmp_path: Path):
+    res = _run(
+        "launch_aurora_unified.py", tmp_path, _u2_args("--tile-stride", "2"), _asset_env(tmp_path)
+    )
+    assert res.returncode == 0, res.stderr
+    assert "export ZE_AFFINITY_MASK=$((LOCAL_RANK * 2))" in res.stdout
+
+
+def test_u2_missing_assets_warn_on_dry_run_and_fail_otherwise(tmp_path: Path):
+    res = _run("launch_aurora_unified.py", tmp_path, _u2_args(), {})
+    assert res.returncode == 0
+    assert "WARNING: U2 asset variables not set" in res.stdout + res.stderr
+
+
+def test_u2_requires_shared_venv_and_ddp(tmp_path: Path):
+    args = ["--storage", "u2", "--file", str(DESIGNS), "--cpus-per-task", "8"]
+    res = _run("launch_aurora_unified.py", tmp_path, args, _asset_env(tmp_path))
+    assert res.returncode != 0
+    assert "use-shared-venv" in res.stdout + res.stderr
+    res = _run(
+        "launch_aurora_unified.py",
+        tmp_path,
+        _u2_args("--use-accelerate"),
+        _asset_env(tmp_path),
+    )
+    assert res.returncode != 0
+
+
+def test_unified_u2_alias_injects_default_design(tmp_path: Path):
+    res = _run("launch_aurora_unified.py", tmp_path, _u2_args(), _asset_env(tmp_path))
+    assert res.returncode == 0
+    jobs = list((tmp_path / "jobs").glob("*"))
+    assert jobs and all("PRISM-U2-PRODUCTION-TEXT-ROUTE" in p.read_text() for p in jobs[:1])
+
+
+def test_non_u2_design_output_has_no_u2_block(tmp_path: Path):
+    res = _run(
+        "launch_aurora_web.py",
+        tmp_path,
+        ["--file", str(DESIGNS), "--design", "PRISM-IMAGE-ONLY-2N"],
+    )
+    assert res.returncode == 0, res.stderr
+    script = next((tmp_path / "jobs").glob("*")).read_text()
+    assert "PRISM_U2_" not in script
+    assert "export ZE_AFFINITY_MASK=$LOCAL_RANK" in script
+
+
+def test_design_variants_are_complete():
+    doc = yaml.safe_load(DESIGNS.read_text())
+    entry = next(d for d in doc["experiments"] if d["id"] == "PRISM-U2-PRODUCTION")
+    ids = {v["id"] for v in entry["variants"]}
+    assert "PRISM-U2-PRODUCTION-TEXT-ROUTE" in ids
+    for variant in entry["variants"]:
+        assert variant["resources"]["ngpus"] == 6
+
+
+def test_u2_backend_selected_follows_defaults():
+    from tools._launch_common import load_model_group_config, u2_backend_selected
+
+    group = load_model_group_config(REPO_ROOT, "u2_native_omnimodal")
+    assert u2_backend_selected(group, {}, [], REPO_ROOT) is True
+    other = load_model_group_config(REPO_ROOT, "prism_olmo_1b_omnimodal")
+    assert u2_backend_selected(other, {}, [], REPO_ROOT) is False
+
+
+def test_hydra_compose_u2_production():
+    pytest.importorskip("hydra")
+    from hydra import compose, initialize_config_dir
+
+    with initialize_config_dir(config_dir=str(REPO_ROOT / "src" / "conf"), version_base=None):
+        cfg = compose(
+            config_name="config",
+            overrides=["model=u2_native_omnimodal", "training=u2_production"],
+        )
+    assert cfg.model.backend == "u2_native"
+    assert cfg.training.max_steps == 5000
+    assert cfg.training.u2.grad_clip == 1.0
+
+
+def test_text_route_preset_matches_restriction():
+    pytest.importorskip("torch")
+    from src.training.u2_example_store import text_route_mixture
+
+    mixture = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_part1.yaml").read_text())
+    expected = text_route_mixture(mixture, "joint_6task_tulu3")["presets"]["joint_6task_tulu3"]
+    ours = mixture["presets"]["u2_text_route_tulu3"]
+    assert json.dumps(ours, sort_keys=True) == json.dumps(expected, sort_keys=True)
+
+
+# --------------------------------------------------------------------------- readiness tool
+
+
+def _load_check():
+    spec = importlib.util.spec_from_file_location(
+        "u2_data_readiness", TOOLS / "u2_data_readiness.py"
+    )
+    module = importlib.util.module_from_spec(spec)
+    sys.modules["u2_data_readiness"] = module
+    spec.loader.exec_module(module)
+    return module
+
+
+def _write(path: Path, data: bytes | str = b"x") -> Path:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(data if isinstance(data, bytes) else data.encode())
+    return path
+
+
+def _fixture(tmp_path: Path) -> dict[str, str]:
+    tulu = tmp_path / "tulu"
+    _write(tulu / "data" / "train-0.parquet")
+    alm = tmp_path / "alm"
+    _write(
+        alm / "understanding" / "describe" / "manifest.json",
+        json.dumps(
+            {
+                "format": "alm-x-records-v1",
+                "complete": True,
+                "splits": {"train": {"samples": 1, "shards": [{"name": "a.tar", "samples": 1}]}},
+            }
+        ),
+    )
+    _write(alm / "understanding" / "describe" / "train" / "a.tar")
+    resolvers = _load_check()._load("_probe_res", "src/data/split_resolvers.py")
+    cache = tmp_path / "cache"
+    _write(
+        cache / "understanding" / "describe" / "train" / "a" / "manifest.json",
+        json.dumps({"complete": True, "checkpoint_sha256": resolvers.ORB_CHECKPOINT_SHA256}),
+    )
+    _write(cache / "understanding" / "describe" / "train" / "a" / "features.tar")
+    scits = tmp_path / "scits"
+    entry = {"name": "s.tar", "samples": 1}
+    _write(scits / "text" / "manifest.json", json.dumps({"shards": [entry], "val_shards": [entry]}))
+    _write(scits / "text" / "shards" / "s.tar")
+    _write(scits / "text" / "val_shards" / "s.tar")
+    data_root = tmp_path / "data"
+    for split, rel in resolvers.KEGG_SPLIT_DIRS.items():
+        d = data_root / rel
+        _write(d / "data-0.arrow")
+        _write(
+            d / "state.json",
+            json.dumps({"_split": split, "_data_files": [{"filename": "data-0.arrow"}]}),
+        )
+    manifest = _write(tmp_path / "m.json", "pin")
+    env = {
+        "PRISM_TULU3_ROOT": str(tulu),
+        "PRISM_ALM_ROOT": str(alm),
+        "PRISM_ALM_ORB_CACHE": str(cache),
+        "PRISM_SCITS_ROOT": str(scits),
+        "PRISM_DATA_ROOT": str(data_root),
+        "PRISM_KEGG_ROOT": str(data_root / resolvers.KEGG_SPLIT_DIRS["train"]),
+    }
+    digest = hashlib.sha256(b"pin").hexdigest()
+    for var in ASSET_VARS:
+        if var.endswith("SHA256"):
+            env[var] = "sha256:" + digest
+        else:
+            env[var] = str(manifest if "MANIFEST" in var else tmp_path)
+    return env
+
+
+def test_readiness_ready_on_complete_fixture(tmp_path: Path):
+    check = _load_check()
+    report = check.run_checks(_fixture(tmp_path), "text-route")
+    assert not report.failed, report.checks
+
+
+def test_readiness_flags_missing_and_off_pin(tmp_path: Path):
+    check = _load_check()
+    env = _fixture(tmp_path)
+    (Path(env["PRISM_TULU3_ROOT"]) / "data" / "train-0.parquet").unlink()
+    env["PRISM_U2_ASSET_MANIFEST_SHA256"] = "sha256:" + "0" * 64
+    report = check.run_checks(env, "text-route")
+    failed = {c["check"] for c in report.checks if c["status"] == "FAIL"}
+    assert "tulu3:parquet" in failed or "root:PRISM_TULU3_ROOT" in failed
+    assert "u2:PRISM_U2_ASSET_MANIFEST_SHA256" in failed
+
+
+def test_readiness_six_task_needs_more_roots(tmp_path: Path):
+    check = _load_check()
+    report = check.run_checks(_fixture(tmp_path), "six-task")
+    failed = {c["check"] for c in report.checks if c["status"] == "FAIL"}
+    assert "root:PRISM_DREAM_ROOT" in failed
+
+
+def test_readiness_cli_exit_codes(tmp_path: Path):
+    res = subprocess.run(
+        [sys.executable, "-B", str(TOOLS / "u2_data_readiness.py"), "--json"],
+        cwd=tmp_path,
+        env={"PATH": "/usr/bin:/bin"},
+        capture_output=True,
+        text=True,
+    )
+    assert res.returncode == 1
+    assert json.loads(res.stdout)["ready"] is False

@@ -34,7 +34,15 @@ from _launch_common import (  # noqa: E402
     load_dotenv,
     load_model_group_config,
     lookup_experiment,
+    mpiexec_lines,
     resolve_hydra_override,
+    train_command_lines,
+    u2_backend_selected,
+    u2_data_overrides,
+    u2_env_block,
+    u2_forwarded_env,
+    u2_missing_assets,
+    u2_required_asset_vars,
     unique_hf_cache_dirs,
 )
 
@@ -432,6 +440,25 @@ def main():
     )
 
     parser.set_defaults(use_bucketed_collator=True, suppress_warnings=True)
+    # U2 / launch-plan options (no effect on launches that do not set them)
+    parser.add_argument(
+        "--output-dir",
+        default=None,
+        help="Run output directory (default: outputs/<id>/<date>/<time> under the cwd)",
+    )
+    parser.add_argument(
+        "--tile-stride",
+        type=int,
+        default=1,
+        help="Rank r binds XPU tile r*STRIDE (ZE_AFFINITY_MASK). 1 keeps the historical "
+        "binding; 2 puts one rank on each card of a six-card node",
+    )
+    parser.add_argument(
+        "--print-script",
+        action="store_true",
+        help="With --dry-run, print the generated script and its mpiexec line(s)",
+    )
+
     args, unknown_args = parser.parse_known_args()
 
     if args.max_steps is not None and args.max_steps <= 0:
@@ -579,6 +606,15 @@ def main():
     date_str = now.strftime("%Y-%m-%d")
     time_str = now.strftime("%H-%M-%S")
     output_dir = os.path.join(os.getcwd(), "outputs", args.id, date_str, time_str)
+    if args.output_dir:
+        output_dir = os.path.abspath(args.output_dir)
+    if args.tile_stride < 1:
+        parser.error(f"--tile-stride must be positive, got {args.tile_stride}")
+    ze_affinity_expr = (
+        "$LOCAL_RANK"
+        if args.tile_stride == 1
+        else f"$((LOCAL_RANK * {args.tile_stride}))"
+    )
 
     # Load Experiment Spec
     design_id = args.design if args.design else args.id
@@ -683,6 +719,37 @@ fi
     model_group = resolve_hydra_override(final_overrides, unknown_args, "model", None)
     model_group_config = load_model_group_config(prism_dir, model_group)
 
+    # --- U2 (u2_native): asset and data variables, offline flags, DDP only ---
+    is_u2 = u2_backend_selected(model_group_config, final_overrides, unknown_args, prism_dir)
+    u2_pairs: list[tuple[str, str]] = []
+    if is_u2:
+        if args.dist_strategy != "ddp":
+            parser.error("a u2_native run trains its adapters under DDP: use --dist-strategy ddp")
+        if getattr(args, "use_accelerate", False):
+            parser.error("a u2_native run does not support --use-accelerate")
+        if not args.use_shared_venv:
+            parser.error(
+                "a u2_native run needs --use-shared-venv with VENV_PATH set to a venv built by "
+                "tools/build_aurora_env.sh (docs/training/u2_production.md)"
+            )
+        try:
+            u2_pairs = u2_forwarded_env(os.environ, env_config)
+        except ValueError as exc:
+            print(f"ERROR: {exc}", file=sys.stderr)
+            sys.exit(1)
+        u2_missing = u2_missing_assets(u2_required_asset_vars(prism_dir), u2_pairs)
+        if u2_missing:
+            level = "WARNING" if args.dry_run else "ERROR"
+            print(
+                f"{level}: U2 asset variables not set: {', '.join(u2_missing)}",
+                file=sys.stderr,
+            )
+            if not args.dry_run:
+                sys.exit(1)
+        proxy_env += u2_env_block(u2_pairs)
+        print(f"U2 run: {len(u2_pairs)} variables forwarded, offline flags set, DDP, "
+              f"{ngpus} ranks per node")
+
     # Handle overrides
     overrides_list = []
     for k, v in final_overrides.items():
@@ -713,6 +780,9 @@ fi
         "model.image_processor_id",
         model_group_config.get("image_processor_id"),
     )
+    if is_u2:
+        # u2_native loads pinned local files and has no image modality: stage no hub model.
+        backbone_id = image_encoder_id = image_processor_id = None
     image_model_dirs = unique_hf_cache_dirs([image_encoder_id, image_processor_id])
     image_model_stage_entries = "\n".join(f'    "{d}"' for d in image_model_dirs)
 
@@ -731,6 +801,11 @@ fi
             f"Image processor staging: {image_processor_id} -> "
             f"{hf_cache_dir(image_processor_id)}"
         )
+
+    if is_u2:
+        _have = {o.split("=", 1)[0].strip("'") for o in overrides_list}
+        _have.update(a.split("=", 1)[0] for a in unknown_args if "=" in a and not a.startswith("--"))
+        overrides_list.extend(u2_data_overrides(u2_pairs, _have))
 
     if "training.device" not in final_overrides:
         overrides_list.append("training.device=xpu")
@@ -1190,7 +1265,7 @@ export RANK=${{PMI_RANK:-${{PMIX_RANK:-${{PALS_RANKID:-0}}}}}}
 export LOCAL_RANK=${{PMI_LOCAL_RANK:-${{PMIX_LOCAL_RANK:-${{PALS_LOCAL_RANKID:-0}}}}}}
 
 # Set GPU affinity - each rank sees only its assigned GPU tile as xpu:0
-export ZE_AFFINITY_MASK=$LOCAL_RANK
+export ZE_AFFINITY_MASK={ze_affinity_expr}
 
 NODE_RANK=$((RANK / LOCAL_WORLD_SIZE))
 echo "DEBUG: Rank=$RANK, Local=$LOCAL_RANK, NodeRank=$NODE_RANK, World=$WORLD_SIZE, NumNodes=$NUM_NODES"
@@ -1497,6 +1572,15 @@ fi
 
     if args.dry_run:
         print("\n--- Script generated (dry run, not executing) ---")
+        if args.print_script:
+            print("\n--- Job script ---")
+            print(run_script_content)
+            print("--- mpiexec line ---")
+            for _line in mpiexec_lines(run_script_content):
+                print(_line)
+            print("--- train command (run by every rank) ---")
+            for _line in train_command_lines(run_script_content):
+                print(_line)
     else:
         if args.batch:
             print("Submitting batch job via qsub...")

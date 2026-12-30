@@ -134,3 +134,20 @@ presets:
       crystal: {alm_core: 0.5, alm_edit: 0.5}
       time_series: {scits_qa: 0.5, scits_forecast: 0.5}
       dna: {kegg_qa: 0.5, dream_expr: 0.5}
+
+  # U2 text-route-first mixture: joint_6task_tulu3 restricted to the tasks whose only route
+  # is text (text_lm, alm_core, scits_qa, kegg_qa). Every modality keeps one task, so the
+  # modality weights are unchanged and each within-modality weight is 1.0. Equal to
+  # src.training.u2_example_store.text_route_mixture(<mixture>, "joint_6task_tulu3"); a test
+  # pins that. Not the matched six-task plan.
+  u2_text_route_tulu3:
+    modality_weights:
+      text: 0.10
+      crystal: 0.30
+      time_series: 0.30
+      dna: 0.30
+    within_modality:
+      text: {text_lm: 1.0}
+      crystal: {alm_core: 1.0}
+      time_series: {scits_qa: 1.0}
+      dna: {kegg_qa: 1.0}

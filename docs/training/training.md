@@ -12,6 +12,9 @@
   `tools/launch_baremetal.py` (local / single-node dev),
   `tools/launch_perlmutter.py` (Perlmutter)
 
+The U2 production run (frozen u2_native backend, multi-node DDP) is described in
+[u2_production.md](u2_production.md).
+
 See [aurora_operations.md](../platforms/aurora_operations.md) for the full launcher
 reference and [scaling_study.md](../results/scaling_study.md) for production configs.
 

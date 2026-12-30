@@ -1,0 +1,61 @@
+# U2 (u2_native) production training through src/train.py.
+# Strategy: frozen U2 transformer and LM head (the backend refuses any change), trainable
+# library projectors (and, with model.freeze_encoders=false, library encoders at lr_vit).
+#
+# Matched budget of the benchmark plan (docs/diffusion/arm-training.md): 5000 optimizer
+# windows, accumulation 4, per-rank batch 1, lr 5e-5, connector lr 1e-4, weight decay 0.01,
+# save every 500, eval every 250. Do not change them for one arm.
+#
+# The training.u2 block holds the keys that only the u2_native branch of src/train.py reads;
+# every other run ignores it. Seeds 42, 43 and 44 are passed as system.seed.
+
+batch_size: 1
+max_steps: 5000
+finite_epoch_steps: 0
+learning_rate: 5e-5
+lr_connector: 1e-4
+lr_vit: 6e-6                  # used only when model.freeze_encoders=false
+
+freeze_llm: true
+freeze_vit: true
+text_dropout: 0.0
+
+scheduler_type: "cosine"
+min_lr_ratio: 0.1
+wsd_decay_ratio: 0.1
+wsd_decay_steps: null
+warmup_steps: 10
+weight_decay: 0.01
+gradient_accumulation_steps: 4
+
+save_every_n_steps: 500
+eval_every_n_steps: 250
+viz_every_n_steps: 0
+resume_from_checkpoint: null
+resume_weights_only: null
+wandb_run_id: null
+device: "auto"
+output_dir: ${hydra:run.dir}
+
+verbosity: "INFO"
+
+eval_enabled: false
+validation_batches: 8
+validation_per_source: false
+
+u2:
+  # Schedule plan and locked split manifest. A null plan is built in-process from the manifest.
+  plan: null
+  plan_digest: null
+  manifest_path: null
+  manifest_digest: null
+  # Drop alm_edit, scits_forecast and dream_expr (structured decoders are not trained).
+  text_route_only: true
+  # Per-rank trace snapshots; null means <output_dir>/traces.
+  trace_dir: null
+  example_store:
+    rows_dir: null
+    features_dir: null
+  grad_clip: 1.0
+  resume_verify: true
+  dry_run: false

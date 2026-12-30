@@ -1,0 +1,52 @@
+# u2_native with the library encoders and projectors for the omnimodal tasks.
+#
+# Everything about the backend (assets from the PRISM_U2_* variables, v1 options, d_text 2048)
+# comes from the u2_native group; this file only adds the modalities and the encoder widths,
+# so the library projectors land in U2's 2048-wide input space. The U2 transformer and LM
+# head stay frozen; the projectors train, and the encoders train only when a run sets
+# model.freeze_encoders=false (at training.lr_vit).
+#
+# Encoder choices (the transformers version each needs is in docs/training/u2_production.md):
+#   crystal      cached OrbV3 features, width d_geo
+#   dna          model.dna_model_name, width d_dna (NT-2.5B is 2560)
+#   time_series  model.ts_projector in {linear, intern_s2, intern_s2_397b, timeomni}; the
+#                width d_ts must match the encoder (linear reads raw values)
+# Pass any of them as a command-line override, for example model.ts_projector=intern_s2_397b.
+
+defaults:
+  - u2_native
+  - _self_
+
+modalities:
+  - "text"
+  - "dna"
+  - "time_series"
+  - "crystal"
+
+freeze_encoders: true
+
+d_dna: 2560
+d_ts: 512
+d_geo: 512
+d_img: 768
+d_table: 768
+d_graph: 0
+
+dna_model_name: "InstaDeepAI/nucleotide-transformer-2.5b-multi-species"
+dna_is_evo2: false
+max_dna_length: 1024
+max_crystal_atoms: 1792
+
+is_timeseries: true
+ts_variates: 1
+max_ts_length: 512
+normalize_ts_in_encoder: false
+ts_projector: "linear"
+ts_encoder_id: null
+ts_load_pretrained: false
+is_interleaved_qa: true
+
+projector_norm_mode: "l2_token"
+projector_target_norm: 0.25
+projector_modality_embed_pos: "after_norm"
+projector_modality_embed_scale: 0.0055
