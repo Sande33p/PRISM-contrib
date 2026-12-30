@@ -2273,14 +2273,13 @@ def turns(*pairs):
 
 ROLES = "u2_native v1 renders one first turn: an optional system turn, one user turn and the final target answer; got roles "
 COMPILE_REFUSALS = {
-    "observations": (
+    "observation-width": (
         Example(
             "e",
             turns(("user", "1", False), ("assistant", "2", True)),
-            (Observation(0, torch.zeros(2, 2048), "spectrum"),),
+            (Observation(0, torch.zeros(2, 2047), "spectrum"),),
         ),
-        "example 'e' carries observations; the u2_native v1 adapter is text-only and has no "
-        "observation path (structured inputs arrive in M14)",
+        "example 'e': observation 'spectrum' has width 2047; the backend input width is 2048",
     ),
     "no-target": (
         Example("e", turns(("user", "1", False), ("assistant", "2", False))),
@@ -2576,10 +2575,10 @@ def test_generation_options_are_refused_before_any_model_call(case, monkeypatch)
 
 
 PROMPT_REFUSALS = {
-    "observations": (
-        prompt("q", None, "5", (Observation(0, torch.zeros(1, 2048), "spectrum"),)),
-        "prompt 'q' carries observations; the u2_native v1 adapter is text-only and has no "
-        "observation path (structured inputs arrive in M14)",
+    "observation-turn": (
+        prompt("q", "1", "5", (Observation(1, torch.zeros(1, 2048), "spectrum"),)),
+        "prompt 'q': observation 'spectrum' is attached to turn 1; U2 v2 places observations "
+        "only as a simple prefix before the first turn's text (turn 0)",
     ),
     "multi-turn": (
         Prompt("q", (Turn("user", "1"), Turn("assistant", "2"), Turn("user", "3"))),
