@@ -39,9 +39,29 @@ the manifest path and its digest. The adapter implements `ArmAdapter`: it collat
 homogeneous microbatch, fixes its corruption plan and counts, and returns component terms
 (numerator and count; a batch-mean loss times its count gives the numerator).
 
+## Nemotron adapter
+
+`src/training/nemotron_arm.py` provides `create_arm_adapter` and `create_example_provider`
+(set them as `adapter: src.training.nemotron_arm:create_arm_adapter` and
+`provider: src.training.nemotron_arm:create_example_provider`). The adapter wraps the
+Nemotron backend: joint SFT gives two components (causal CE with weight 1, block diffusion
+with weight equal to the diffusion coefficient); masked alignment gives one. Numerators are
+loss sums and counts are answer rows (causal) or masked rows (diffusion), so the S7 reduction
+divides by the global count. Corruption is redrawn per logical sample and turn from the
+example id and augmentation seed, so a batch's draws do not depend on its composition,
+order or position. The trace records the ids a batch actually carries.
+
+The backbone is frozen by the backend, so `options.trainable` must list glob patterns of the
+parameters to train. Options: `backend_options` (backend options), `trainable`, `device`; the
+released code and weights folders come from `PRISM_NEMOTRON_CODE_DIR` and
+`PRISM_NEMOTRON_WEIGHTS_DIR`. The provider reads rows (`turns`, optional `observations`)
+through `options.row_reader` (a `module:callable`) or a JSONL file at `options.rows_path`,
+and serves only frozen-manifest train ids. Text tasks only. Tests need
+`PRISM_NEMOTRON_CODE_DIR` and skip without it.
+
 ## Not in this slice
 
-- Adapters wrapping the real `UnifiedTransformer`, U2 and Nemotron backends.
+- Adapters wrapping the real `UnifiedTransformer` and U2 backends (the Nemotron one is below).
 - Evaluation during training (`eval_every` is part of the matched budget only).
 - A multi-process launcher; the engine takes an `all_reduce` for real data parallelism and
   simulates every rank in one process otherwise.
