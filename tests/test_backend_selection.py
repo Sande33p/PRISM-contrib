@@ -299,6 +299,7 @@ def test_preset_cohorts_cover_every_model_preset():
     assert not uncovered, f"model presets in neither cohort: {uncovered}"
     assert len(LEGACY_PRESETS) + len(FACTORY_PRESETS) == len(PRESET_FILES)
     assert "nemotron_diffusion_14b" in FACTORY_PRESETS
+    assert "u2_native" in FACTORY_PRESETS
 
 
 @pytest.mark.parametrize(
