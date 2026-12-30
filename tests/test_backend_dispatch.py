@@ -1195,6 +1195,11 @@ def test_forbidden_import_finder_rejects_its_modules(install):
     assert harness.finder.attempts == ["src.backends.nemotron_adapter"]
 
 
+REFUSED_FOR_TRAINING = (
+    "nemotron_diffusion",
+)  # u2_native has a workflow: see test_train_u2_backend
+
+
 @pytest.mark.parametrize("name", FACTORY_BACKENDS)
 def test_training_config_maps_the_preset_and_trainer_refuses_the_backend(install, name):
     from src.train import _require_ar_training_backend, build_model_config
@@ -1208,11 +1213,14 @@ def test_training_config_maps_the_preset_and_trainer_refuses_the_backend(install
     assert config.backend == name
     assert config.backend_preset == f"{name}_fixture"
     assert config.backend_options == {"root": "fixture-root"}
-    with pytest.raises(
-        NotImplementedError,
-        match=f"no training workflow for adapter-built backend '{name}'.*no fallback",
-    ):
-        _require_ar_training_backend(config)
+    if name not in REFUSED_FOR_TRAINING:
+        assert _require_ar_training_backend(config) is None
+    else:
+        with pytest.raises(
+            NotImplementedError,
+            match=f"no training workflow for adapter-built backend '{name}'.*no fallback",
+        ):
+            _require_ar_training_backend(config)
     assert harness.calls["create"] == []
 
 
@@ -1225,7 +1233,7 @@ def test_trainer_accepts_the_ar_backends(fields):
     assert _require_ar_training_backend(config) is None
 
 
-@pytest.mark.parametrize("name", FACTORY_BACKENDS)
+@pytest.mark.parametrize("name", REFUSED_FOR_TRAINING)
 def test_training_entry_point_refuses_before_model_tokenizer_or_data_setup(
     install, monkeypatch, restore_global_rng, name
 ):
@@ -1259,4 +1267,41 @@ def test_training_entry_point_refuses_before_model_tokenizer_or_data_setup(
     for attribute, mock in guards.items():
         assert mock.call_count == 0, attribute
     assert [parsed.mapping for parsed in harness.calls["parse"]] == [{"root": "fixture-root"}]
+    assert harness.calls["create"] == []
+
+
+def test_training_entry_point_hands_u2_native_to_its_workflow_before_any_ar_setup(
+    install, monkeypatch, restore_global_rng
+):
+    import src.train as train_module
+
+    harness = install("u2_native")
+    for variable in ("USE_NATIVE_FSDP", "USE_NATIVE_DDP", "RANK", "WORLD_SIZE", "LOCAL_RANK"):
+        monkeypatch.delenv(variable, raising=False)
+    for attribute in ("UnifiedTransformer", "build_training_config", "load_cached_tokenizer"):
+        monkeypatch.setattr(
+            train_module, attribute, Mock(side_effect=AssertionError(f"{attribute} must not run"))
+        )
+    handed = Mock(return_value="done")
+    monkeypatch.setattr(train_module, "_train_adapter_backend", handed)
+    cfg = OmegaConf.create(
+        {
+            "exp": {"id": "fixture"},
+            "system": {"seed": 7},
+            "training": {"device": "cpu"},
+            "model": {
+                "backend": "u2_native",
+                "backend_options": {"root": "fixture-root"},
+                "preset": "u2_native_fixture",
+                "backbone_id": None,
+                "freeze_backbone": True,
+                "freeze_encoders": True,
+                "modalities": ["text"],
+            },
+        }
+    )
+    assert train_module.main(cfg) == "done"
+    (call,) = handed.call_args_list
+    assert call.args[1].backend == "u2_native" and call.args[2:5] == (0, 1, call.args[4])
+    assert call.args[6] == 7
     assert harness.calls["create"] == []

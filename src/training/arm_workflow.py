@@ -517,8 +517,12 @@ class ArmTrainer:
     ``local_ranks`` are the data-parallel ranks this process runs. With ``all_reduce=None`` every
     reference rank must be local: the process then simulates the whole topology (the dry run)
     and divides each backward by the world size, which equals the data-parallel gradient mean.
-    Under real DDP each process runs one rank, passes the collective sum as ``all_reduce`` and
-    relies on DDP's gradient mean.
+    Under real data parallelism each process runs one rank and passes the collective sum as
+    ``all_reduce``. The gradient mean is DDP's, or ``grad_sync`` (called once per window, after the
+    last backward, by every rank, whether or not it had data). ``writes_state`` is False on ranks
+    that must not write the shared model state (all but rank 0); every rank writes its own trace
+    snapshot, and ``barrier`` runs after each checkpoint so no rank continues before the files exist.
+    A real-topology resume reads every rank's trace snapshot, because the plan check needs all ranks.
     """
 
     def __init__(
@@ -532,6 +536,9 @@ class ArmTrainer:
         local_ranks: Sequence[int] | None = None,
         all_reduce: red.AllReduce | None = None,
         reshard: rt.Resharder = rt.contiguous_reshard,
+        grad_sync: Callable[[], None] | None = None,
+        writes_state: bool = True,
+        barrier: Callable[[], None] | None = None,
     ) -> None:
         regime = plan.regime
         mismatches = [
@@ -559,6 +566,9 @@ class ArmTrainer:
         if not self.local_ranks or any(r < 0 or r >= self.world for r in self.local_ranks):
             raise WorkflowError(f"local ranks {self.local_ranks} are outside the topology")
         self.simulated = all_reduce is None
+        self.grad_sync = grad_sync
+        self.writes_state = writes_state
+        self.barrier = barrier
         if self.simulated and set(self.local_ranks) != set(range(self.world)):
             raise WorkflowError("without an all_reduce every reference rank must be local")
         self.all_reduce: red.AllReduce = all_reduce or _identity_all_reduce
@@ -710,6 +720,8 @@ class ArmTrainer:
             loss.backward()
             for term in terms:
                 numerators[term.component] += float(term.numerator.detach())
+        if self.grad_sync is not None:
+            self.grad_sync()
         cleared = red.clear_inactive_grads(self.adapter.component_parameters(), scales)
         grad_norm = None
         if scales.should_step:
@@ -768,8 +780,9 @@ class ArmTrainer:
         """
         end = self.config.windows if until_window is None else until_window
         self.out.mkdir(parents=True, exist_ok=True)
-        _write_json(self.out / RUN_FILE, self.describe())
-        _write_json(self.out / PLAN_FILE, json.loads(self.plan.to_json()))
+        if self.writes_state:
+            _write_json(self.out / RUN_FILE, self.describe())
+            _write_json(self.out / PLAN_FILE, json.loads(self.plan.to_json()))
         self.adapter_train_mode()
         order = []
         for batch in self.feed.logical_batches(start_window=self.next_window):
@@ -807,8 +820,9 @@ class ArmTrainer:
     ) -> None:
         record = self._window(window, pending)
         self.log.append(record)
-        with (self.out / LOG_FILE).open("a", encoding="utf-8") as handle:
-            handle.write(canonical_json(record) + "\n")
+        if self.writes_state:
+            with (self.out / LOG_FILE).open("a", encoding="utf-8") as handle:
+                handle.write(canonical_json(record) + "\n")
         self.next_window = window + 1
         self.stepped += int(record["stepped"])
         if (
@@ -870,11 +884,14 @@ class ArmTrainer:
             "optimizer": self.optimizer.state_dict(),
             "scheduler": self.scheduler.state_dict(),
         }
-        torch.save(state, target / STATE_FILE)
-        _write_json(
-            target / META_FILE,
-            {**self.meta(), "next_window": step, "trace_digest": snapshot.digest},
-        )
+        if self.writes_state:
+            torch.save(state, target / STATE_FILE)
+            _write_json(
+                target / META_FILE,
+                {**self.meta(), "next_window": step, "trace_digest": snapshot.digest},
+            )
+        if self.barrier is not None:
+            self.barrier()
         self.saved.append(str(target))
         return target
 
@@ -898,7 +915,7 @@ class ArmTrainer:
         if type(next_window) is not int or not 0 <= next_window <= self.config.windows:
             raise CheckpointMismatchError(f"checkpoint next_window {next_window!r} is out of range")
         snapshots = []
-        for rank in self.local_ranks:
+        for rank in self.local_ranks if self.simulated else range(self.world):
             path = directory / f"trace_rank{rank}.json"
             if not path.exists():
                 raise CheckpointMismatchError(f"checkpoint has no trace for rank {rank}")
