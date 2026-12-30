@@ -1,0 +1,697 @@
+"""Tests for the config-driven arm training workflow (CPU toy arms, no weights)."""
+
+from __future__ import annotations
+
+import dataclasses
+import json
+import sys
+from pathlib import Path
+
+import pytest
+import torch
+from src.benchmark import plan as bplan
+from src.data import replay_trace as rt
+from src.data import split_manifest as sm
+from src.training import arm_toy
+from src.training import arm_workflow as aw
+from src.training import reduction as red
+
+yaml = pytest.importorskip("yaml")
+
+WINDOWS = 4
+
+
+def make_config(tmp_path: Path, arm: str = bplan.U2_ARM, **changes):
+    values = dict(
+        arm=arm,
+        seed=42,
+        windows=WINDOWS,
+        accumulation=2,
+        ranks=2,
+        save_every=2,
+        eval_every=2,
+        warmup_steps=1,
+        dry_run=True,
+        output_dir=str(tmp_path / arm),
+    )
+    values.update(changes)
+    return aw.WorkflowConfig(**values)
+
+
+@pytest.fixture(scope="module")
+def manifest():
+    return arm_toy.synthetic_manifest()
+
+
+@pytest.fixture(scope="module")
+def plan(manifest):
+    return aw.build_plan(make_config(Path("unused")), manifest)
+
+
+def run_arm(tmp_path, arm, manifest, plan, **kwargs):
+    return aw.train(make_config(tmp_path, arm), manifest=manifest, plan=plan, **kwargs)
+
+
+# --------------------------------------------------------------------------------------------
+# Config and budget
+# --------------------------------------------------------------------------------------------
+
+
+def test_config_rejects_unknown_keys_and_bad_values(tmp_path):
+    with pytest.raises(aw.WorkflowError, match="unknown config keys"):
+        aw.WorkflowConfig.from_mapping({"arm": bplan.U2_ARM, "dry_run": True, "lr": 1})
+    for bad in (
+        {"arm": "other"},
+        {"windows": 0},
+        {"learning_rate": float("nan")},
+        {"scheduler_type": "linear"},
+        {"sample_every": "never"},
+        {"objective": "nemotron_joint_sft"},
+        {"dry_run": False},
+    ):
+        with pytest.raises(aw.WorkflowError):
+            make_config(tmp_path, **bad)
+
+
+def test_config_from_catalog_budget_matches_the_benchmark(tmp_path):
+    assert bplan.catalog_budget()["max_steps"] == 5000
+    config = aw.WorkflowConfig(arm=bplan.U2_ARM, dry_run=True)
+    assert (config.windows, config.accumulation, config.per_rank_batch, config.ranks) == (
+        5000,
+        4,
+        1,
+        6,
+    )
+    assert config.global_examples_per_update == 24
+    assert config.lr_connector == 2 * config.learning_rate
+
+
+def test_matched_fields_must_agree_across_arms(tmp_path):
+    arms = aw.iter_arm_configs(make_config(tmp_path))
+    aw.check_matched(arms)
+    assert len({config.digest for config in arms}) == 3
+    for change in ({"learning_rate": 1e-4}, {"seed": 43}, {"accumulation": 4}):
+        with pytest.raises(aw.WorkflowError, match="matched fields"):
+            aw.check_matched([arms[0], dataclasses.replace(arms[1], **change)])
+
+
+def test_config_file_round_trip(tmp_path):
+    base = make_config(tmp_path)
+    path = tmp_path / "cfg.yaml"
+    path.write_text(yaml.safe_dump(base.to_dict()), encoding="utf-8")
+    assert aw.load_config(path) == base
+    assert aw.load_config(path, seed=7).seed == 7
+
+
+# --------------------------------------------------------------------------------------------
+# Manifest and plan
+# --------------------------------------------------------------------------------------------
+
+
+def test_streams_use_only_training_ids(manifest, plan):
+    held_out = {
+        record.example_id
+        for task in sm.SOURCES
+        for role in ("final_eval",)
+        for record in _records(manifest, task, role)
+    }
+    assert held_out
+    planned = {record.example_id for record in plan.records}
+    assert planned and not planned & held_out
+
+
+def _records(manifest, task, role):
+    try:
+        return manifest.records_for(task, role)
+    except sm.SplitManifestError:
+        return ()
+
+
+def test_plan_digest_and_manifest_digest_are_checked(tmp_path, manifest, plan):
+    config = make_config(tmp_path, plan_digest=plan.digest, manifest_digest=manifest.digest)
+    assert aw.build_plan(config, manifest).digest == plan.digest
+    with pytest.raises(aw.WorkflowError, match="manifest digest"):
+        aw.build_plan(make_config(tmp_path, manifest_digest="0" * 64), manifest)
+    with pytest.raises(aw.WorkflowError, match="plan digest"):
+        aw.build_plan(make_config(tmp_path, plan_digest="0" * 64), manifest)
+
+
+def test_plan_follows_the_seed_and_the_budget(tmp_path, manifest, plan):
+    other = aw.build_plan(make_config(tmp_path, seed=43), manifest)
+    assert other.digest != plan.digest
+    assert aw.build_plan(make_config(tmp_path), manifest).digest == plan.digest
+    trainer_config = make_config(tmp_path, accumulation=3)
+    with pytest.raises(aw.WorkflowError, match="does not match the config"):
+        aw.ArmTrainer(
+            trainer_config,
+            arm_toy.toy_adapter(trainer_config),
+            arm_toy.toy_provider(trainer_config),
+            plan,
+            manifest_digest=manifest.digest,
+        )
+
+
+def test_short_stream_is_refused(tmp_path, manifest):
+    with pytest.raises(aw.WorkflowError, match="training IDs"):
+        aw.build_plan(make_config(tmp_path, ranks=64), manifest)
+
+
+def test_full_regime_plan_builds(manifest):
+    config = aw.WorkflowConfig(arm=bplan.U2_ARM, dry_run=True)
+    full = aw.build_plan(config, manifest)
+    assert full.regime.windows == 5000
+    assert len(full.records) == 5000 * 4 * 6
+
+
+# --------------------------------------------------------------------------------------------
+# Arms, data order and trace
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.fixture(scope="module")
+def runs(tmp_path_factory, manifest, plan):
+    root = tmp_path_factory.mktemp("arms")
+    return {arm: run_arm(root, arm, manifest, plan) for arm in bplan.ARMS}
+
+
+def test_all_arms_consume_the_same_planned_data(runs, plan):
+    results = list(runs.values())
+    aw.check_same_data(results)
+    for result in results:
+        assert result.next_window == WINDOWS
+        rt.compare_trace(plan, result.trace).raise_for_mismatch()
+        assert result.trace.arm == result.arm
+    assert len({aw.trace_fingerprint(result.trace) for result in results}) == 1
+
+
+def test_every_arm_trains_and_reports_components(runs):
+    components = {arm: set(runs[arm].log[0]["global_counts"]) for arm in runs}
+    assert components[bplan.REFERENCE_ARM] == {"text", "alm_edit", "scits_forecast", "dream_expr"}
+    assert components[bplan.NEMOTRON_ARM] == {
+        arm_toy.CAUSAL,
+        arm_toy.DIFFUSION,
+        "alm_edit",
+        "scits_forecast",
+        "dream_expr",
+    }
+    for result in runs.values():
+        assert result.stepped_windows >= 1
+        assert all(entry["grad_norm"] is None or entry["grad_norm"] > 0 for entry in result.log)
+        assert all(
+            entry["objective"] is None or entry["objective"] > 0
+            for entry in result.log
+            if entry["stepped"]
+        )
+
+
+def test_run_manifest_and_log_are_written(tmp_path, manifest, plan):
+    run_arm(tmp_path, bplan.NEMOTRON_ARM, manifest, plan)
+    out = tmp_path / bplan.NEMOTRON_ARM
+    described = json.loads((out / aw.RUN_FILE).read_text())
+    assert described["plan_digest"] == plan.digest
+    assert described["manifest_digest"] == manifest.digest
+    assert described["policy"] == red.POLICY
+    assert described["components"][arm_toy.DIFFUSION] == pytest.approx(0.3)
+    assert [g["name"] for g in described["trainable_groups"]][0] == "connector"
+    assert described["global_examples_per_update"] == 4
+    assert len((out / aw.LOG_FILE).read_text().splitlines()) == WINDOWS
+    assert sorted(path.name for path in (out / "checkpoints").iterdir()) == [
+        "step-000002",
+        "step-000004",
+    ]
+    aw.verify_trace_dir(out / "checkpoints" / "step-000004", plan).raise_for_mismatch()
+
+
+def test_sensitivity_objective_has_one_text_component(tmp_path, manifest, plan):
+    config = make_config(tmp_path, bplan.NEMOTRON_ARM, objective=bplan.SENSITIVITY_POLICY)
+    result = aw.train(config, manifest=manifest, plan=plan)
+    assert arm_toy.ALIGNMENT in result.log[0]["global_counts"]
+    assert config.run_id.endswith("seed42") and bplan.SENSITIVITY_POLICY in config.run_id
+
+
+def test_decoder_loss_weights_scale_components(tmp_path, manifest, plan):
+    config = make_config(tmp_path, decoder_loss_weights={"crystal": 0.5})
+    trainer = aw.ArmTrainer(
+        config,
+        arm_toy.toy_adapter(config),
+        arm_toy.toy_provider(config),
+        plan,
+        manifest_digest=manifest.digest,
+    )
+    assert trainer.weights["alm_edit"] == 0.5 and trainer.weights["text"] == 1.0
+
+
+# --------------------------------------------------------------------------------------------
+# S7 reduction equivalence
+# --------------------------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize("arm", bplan.ARMS)
+def test_simulated_ranks_match_one_concatenated_batch(tmp_path, monkeypatch, manifest, plan, arm):
+    captured = {}
+    real = red.step_if_active
+
+    def spy(reduction, optimizer, scheduler=None):
+        if "grads" not in captured:
+            captured["grads"] = [
+                None if p.grad is None else p.grad.clone()
+                for group in optimizer.param_groups
+                for p in group["params"]
+            ]
+            captured["scales"] = reduction
+        return real(reduction, optimizer, scheduler)
+
+    monkeypatch.setattr(red, "step_if_active", spy)
+    monkeypatch.setattr(aw.nn.utils, "clip_grad_norm_", lambda grads, _max: torch.tensor(0.0))
+    config = make_config(tmp_path, arm)
+    trainer = aw.ArmTrainer(
+        config,
+        arm_toy.toy_adapter(config),
+        arm_toy.toy_provider(config),
+        plan,
+        manifest_digest=manifest.digest,
+    )
+    trainer.run(until_window=1)
+    reference = arm_toy.toy_adapter(config)
+    provider = arm_toy.toy_provider(config)
+    numerators: dict[str, torch.Tensor] = {}
+    counts: dict[str, float] = {}
+    for micro in range(config.accumulation):
+        batch = plan.batch(0, micro)
+        prepared = reference.prepare(batch.records, [provider.load(r) for r in batch.records])
+        for term in reference.forward_terms(prepared):
+            numerators[term.component] = numerators.get(term.component, 0) + term.numerator
+            counts[term.component] = counts.get(term.component, 0.0) + float(term.count)
+    weights = trainer.weights
+    loss = sum(weights[name] * numerators[name] / counts[name] for name in numerators)
+    loss.backward()
+    expected = [
+        None if p.grad is None else p.grad
+        for params in reference.trainable_groups().values()
+        for p in params
+    ]
+    grads = captured["grads"]
+    assert len(grads) == len(expected)
+    for got, want in zip(grads, expected, strict=True):
+        if want is None or got is None:
+            assert (want is None) or torch.count_nonzero(want) == 0
+        else:
+            torch.testing.assert_close(got, want, rtol=1e-9, atol=1e-12)
+
+
+def test_empty_window_skips_optimizer_and_scheduler(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    trainer = aw.ArmTrainer(
+        config,
+        arm_toy.toy_adapter(config),
+        arm_toy.toy_provider(config),
+        plan,
+        manifest_digest=manifest.digest,
+    )
+    before = trainer.adapter.trainable_state()
+    record = trainer._window(0, [[(rt.RankView(0, 0, 0, ()), None)]])
+    assert record["stepped"] is False and record["active"] == []
+    assert trainer.scheduler.last_epoch == 0
+    for key, value in trainer.adapter.trainable_state().items():
+        assert torch.equal(value, before[key])
+
+
+def test_inactive_components_get_no_gradient(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    trainer = aw.ArmTrainer(
+        config,
+        arm_toy.toy_adapter(config),
+        arm_toy.toy_provider(config),
+        plan,
+        manifest_digest=manifest.digest,
+    )
+    trainer.run(until_window=1)
+    first = trainer.log[0]
+    inactive = [name for name in first["global_counts"] if name not in first["active"]]
+    assert inactive and first["cleared_grads"] > 0
+    state = trainer.optimizer.state_dict()["state"]
+    assert len(state) < len(trainer.params) or first["stepped"]
+
+
+def test_scheduler_matches_transformers(tmp_path):
+    transformers = pytest.importorskip("transformers")
+    params = [torch.nn.Parameter(torch.zeros(1))]
+    ours_opt = torch.optim.AdamW(params, lr=1.0)
+    theirs_opt = torch.optim.AdamW([torch.nn.Parameter(torch.zeros(1))], lr=1.0)
+    ours = aw.cosine_schedule(ours_opt, 10, 100)
+    theirs = transformers.get_cosine_schedule_with_warmup(theirs_opt, 10, 100)
+    for _ in range(100):
+        assert ours_opt.param_groups[0]["lr"] == pytest.approx(theirs_opt.param_groups[0]["lr"])
+        ours_opt.step()
+        theirs_opt.step()
+        ours.step()
+        theirs.step()
+    assert ours_opt.param_groups[0]["lr"] == pytest.approx(0.0, abs=1e-12)
+
+
+def test_optimizer_groups_follow_the_trainer(tmp_path, manifest, plan):
+    config = make_config(tmp_path, learning_rate=3e-5, lr_connector=9e-5, weight_decay=0.02)
+    trainer = aw.ArmTrainer(
+        config,
+        arm_toy.toy_adapter(config),
+        arm_toy.toy_provider(config),
+        plan,
+        manifest_digest=manifest.digest,
+    )
+    groups = {group["name"]: group for group in trainer.optimizer.param_groups}
+    assert groups["connector"]["initial_lr"] == 9e-5 or groups["connector"]["lr"] <= 9e-5
+    assert all(group["weight_decay"] == 0.02 for group in groups.values())
+    assert groups["decoder.crystal"]["initial_lr"] == 3e-5
+
+
+def test_nothing_to_train_is_refused(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    adapter = arm_toy.toy_adapter(config)
+    for params in adapter.trainable_groups().values():
+        for parameter in params:
+            parameter.requires_grad_(False)
+    with pytest.raises(aw.NothingToTrainError):
+        aw.ArmTrainer(
+            config, adapter, arm_toy.toy_provider(config), plan, manifest_digest=manifest.digest
+        )
+
+
+# --------------------------------------------------------------------------------------------
+# Checkpoints and resume
+# --------------------------------------------------------------------------------------------
+
+
+def _final_state(result_dir: Path):
+    return torch.load(
+        result_dir / "checkpoints" / f"step-{WINDOWS:06d}" / aw.STATE_FILE, weights_only=True
+    )
+
+
+def test_resume_equals_uninterrupted(tmp_path, manifest, plan):
+    full = tmp_path / "full"
+    aw.train(make_config(full, bplan.NEMOTRON_ARM), manifest=manifest, plan=plan)
+    half = tmp_path / "half"
+    config = make_config(half, bplan.NEMOTRON_ARM)
+    aw.train(config, manifest=manifest, plan=plan, until_window=2)
+    resumed = tmp_path / "resumed"
+    config2 = dataclasses.replace(config, output_dir=str(resumed / bplan.NEMOTRON_ARM))
+    result = aw.train(
+        config2,
+        manifest=manifest,
+        plan=plan,
+        resume=Path(config.output_dir) / "checkpoints" / "step-000002",
+    )
+    a = _final_state(full / bplan.NEMOTRON_ARM)
+    b = _final_state(resumed / bplan.NEMOTRON_ARM)
+    for key in a["trainable"]:
+        assert torch.equal(a["trainable"][key], b["trainable"][key])
+    assert a["scheduler"] == b["scheduler"]
+    assert a["stepped_windows"] == b["stepped_windows"] == result.stepped_windows
+    uninterrupted = rt.TraceCheckpoint.from_json(
+        (full / bplan.NEMOTRON_ARM / "checkpoints" / "step-000004" / "trace_rank0.json").read_text()
+    )
+    assert result.trace.next_window == uninterrupted.next_window == WINDOWS
+    rt.compare_trace(plan, result.trace).raise_for_mismatch()
+
+
+def test_interrupt_mid_window_replays_the_whole_window(tmp_path, manifest, plan):
+    config = make_config(tmp_path / "a", bplan.U2_ARM)
+    with pytest.raises(aw.Interrupted):
+        aw.train(
+            config,
+            manifest=manifest,
+            plan=plan,
+            stop=lambda window, micro: (window, micro) == (3, 1),
+        )
+    latest = Path(config.output_dir) / "checkpoints" / "step-000002"
+    assert (
+        latest.exists() and not (Path(config.output_dir) / "checkpoints" / "step-000004").exists()
+    )
+    other = dataclasses.replace(config, output_dir=str(tmp_path / "b"))
+    result = aw.train(other, manifest=manifest, plan=plan, resume=latest)
+    rt.compare_trace(plan, result.trace).raise_for_mismatch()
+    fresh = aw.train(
+        dataclasses.replace(config, output_dir=str(tmp_path / "c")), manifest=manifest, plan=plan
+    )
+    assert aw.trace_fingerprint(fresh.trace) == aw.trace_fingerprint(result.trace)
+    assert [e["objective"] for e in fresh.log[2:]] == pytest.approx(
+        [e["objective"] for e in result.log]
+    )
+
+
+def test_checkpoint_stores_completed_windows(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    aw.train(config, manifest=manifest, plan=plan, until_window=2)
+    meta = json.loads(
+        (Path(config.output_dir) / "checkpoints" / "step-000002" / aw.META_FILE).read_text()
+    )
+    assert meta["next_window"] == 2
+    trace = rt.merge_checkpoints(
+        [
+            rt.TraceCheckpoint.from_json(p.read_text())
+            for p in (Path(config.output_dir) / "checkpoints" / "step-000002").glob(
+                "trace_rank*.json"
+            )
+        ]
+    )
+    assert trace.next_window == 2 and rt.resume_point(plan, trace) == 2
+    assert max(event.window for event in trace.events) == 1
+
+
+def _trainer(config, manifest, plan):
+    return aw.ArmTrainer(
+        config,
+        arm_toy.toy_adapter(config),
+        arm_toy.toy_provider(config),
+        plan,
+        manifest_digest=manifest.digest,
+    )
+
+
+def test_cross_arm_resume_is_refused_before_mutation(tmp_path, manifest, plan):
+    first = make_config(tmp_path / "s", bplan.U2_ARM)
+    aw.train(first, manifest=manifest, plan=plan, until_window=2)
+    checkpoint = Path(first.output_dir) / "checkpoints" / "step-000002"
+    target = _trainer(make_config(tmp_path / "t", bplan.REFERENCE_ARM), manifest, plan)
+    before = target.adapter.trainable_state()
+    with pytest.raises(aw.CheckpointMismatchError):
+        target.resume(checkpoint)
+    for key, value in target.adapter.trainable_state().items():
+        assert torch.equal(value, before[key])
+    assert target.next_window == 0 and target.scheduler.last_epoch == 0
+
+
+@pytest.mark.parametrize("change", [{"seed": 43}, {"learning_rate": 1e-4}, {"accumulation": 4}])
+def test_resume_refuses_changed_config(tmp_path, manifest, plan, change):
+    first = make_config(tmp_path / "s")
+    aw.train(first, manifest=manifest, plan=plan, until_window=2)
+    other = dataclasses.replace(first, **change)
+    other_plan = aw.build_plan(other, manifest)
+    trainer = _trainer(other, manifest, other_plan)
+    with pytest.raises(aw.CheckpointMismatchError):
+        trainer.resume(Path(first.output_dir) / "checkpoints" / "step-000002")
+
+
+def test_resume_refuses_edited_trace_and_wrong_step(tmp_path, manifest, plan):
+    config = make_config(tmp_path / "s")
+    aw.train(config, manifest=manifest, plan=plan, until_window=4)
+    directory = Path(config.output_dir) / "checkpoints" / "step-000002"
+    other = tmp_path / "edited"
+    other.mkdir()
+    for path in directory.iterdir():
+        (other / path.name).write_bytes(path.read_bytes())
+    edited = json.loads((other / "trace_rank0.json").read_text())
+    edited["events"][0][7] = edited["events"][0][7][:-1] + "0"
+    (other / "trace_rank0.json").write_text(json.dumps(edited))
+    trainer = _trainer(dataclasses.replace(config, output_dir=str(tmp_path / "t")), manifest, plan)
+    with pytest.raises((aw.CheckpointMismatchError, rt.ReplayTraceError, json.JSONDecodeError)):
+        trainer.resume(other)
+    # a trace from another step does not match the model state
+    mixed = tmp_path / "mixed"
+    mixed.mkdir()
+    for path in directory.iterdir():
+        (mixed / path.name).write_bytes(path.read_bytes())
+    later = Path(config.output_dir) / "checkpoints" / "step-000004"
+    (mixed / "trace_rank0.json").write_bytes((later / "trace_rank0.json").read_bytes())
+    (mixed / "trace_rank1.json").write_bytes((later / "trace_rank1.json").read_bytes())
+    with pytest.raises(aw.CheckpointMismatchError):
+        trainer.resume(mixed)
+    assert trainer.next_window == 0
+
+
+# --------------------------------------------------------------------------------------------
+# Data faults are caught
+# --------------------------------------------------------------------------------------------
+
+
+class WrongExampleProvider:
+    """Serves another example whenever it is asked for one specific plan record."""
+
+    def __init__(self, inner, wrong_order):
+        self.inner, self.wrong_order = inner, wrong_order
+
+    def load(self, record):
+        if record.order == self.wrong_order:
+            other = dataclasses.replace(record, example_id=record.example_id[:-1] + "0")
+            if other.example_id == record.example_id:
+                other = dataclasses.replace(record, example_id=record.example_id[:-1] + "1")
+            return self.inner.load(other)
+        return self.inner.load(record)
+
+
+def test_wrong_example_is_recorded_and_reported(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    provider = WrongExampleProvider(arm_toy.toy_provider(config), wrong_order=5)
+    trainer = aw.ArmTrainer(
+        config, arm_toy.toy_adapter(config), provider, plan, manifest_digest=manifest.digest
+    )
+    result = trainer.run()
+    comparison = rt.compare_trace(plan, result.trace)
+    with pytest.raises(rt.ReplayMismatchError, match="replaced"):
+        comparison.raise_for_mismatch()
+
+
+def test_count_mismatch_between_passes_is_an_error(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    adapter = arm_toy.toy_adapter(config)
+    real = adapter.forward_terms
+
+    def skewed(prepared):
+        return [red.ComponentTerm(t.component, t.numerator, t.count + 1.0) for t in real(prepared)]
+
+    adapter.forward_terms = skewed  # type: ignore[method-assign]
+    trainer = aw.ArmTrainer(
+        config, adapter, arm_toy.toy_provider(config), plan, manifest_digest=manifest.digest
+    )
+    with pytest.raises(aw.WorkflowError, match="counted"):
+        trainer.run()
+
+
+def test_a_missing_example_is_recorded_as_a_skip(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    adapter = arm_toy.toy_adapter(config)
+    real = adapter.prepare
+
+    def dropping(records, examples):
+        prepared = real(records, examples)
+        if records[0].order == 0:
+            return dataclasses.replace(prepared, carried_ids=prepared.carried_ids[:-1])
+        return prepared
+
+    adapter.prepare = dropping  # type: ignore[method-assign]
+    trainer = aw.ArmTrainer(
+        config, adapter, arm_toy.toy_provider(config), plan, manifest_digest=manifest.digest
+    )
+    result = trainer.run()
+    assert any(event.status == rt.SKIPPED for event in result.trace.events)
+
+
+# --------------------------------------------------------------------------------------------
+# Real-run guards, CLI and imports
+# --------------------------------------------------------------------------------------------
+
+
+def test_real_run_needs_adapter_provider_and_manifest():
+    with pytest.raises(aw.WorkflowError, match="adapter and provider"):
+        aw.WorkflowConfig(arm=bplan.U2_ARM)
+    with pytest.raises(aw.WorkflowError, match="manifest"):
+        aw.WorkflowConfig(
+            arm=bplan.U2_ARM,
+            adapter="src.training.arm_toy:toy_adapter",
+            provider="src.training.arm_toy:toy_provider",
+        )
+    config = aw.WorkflowConfig(
+        arm=bplan.U2_ARM,
+        adapter="src.training.arm_toy:toy_adapter",
+        provider="src.training.arm_toy:toy_provider",
+        manifest_path="m.json",
+        manifest_digest="0" * 64,
+    )
+    assert aw.build_adapter(config).arm == bplan.U2_ARM
+    with pytest.raises(aw.WorkflowError, match="module:callable"):
+        aw._resolve("nothing")
+
+
+def test_cli_dry_run_plan_run_and_verify(tmp_path, capsys):
+    out = tmp_path / "cli"
+    code = aw.main(
+        [
+            "run",
+            "--dry-run",
+            "--arm",
+            bplan.REFERENCE_ARM,
+            "--windows",
+            "4",
+            "--ranks",
+            "2",
+            "--accumulation",
+            "2",
+            "--output-dir",
+            str(out),
+        ]
+    )
+    assert code == 0
+    summary = json.loads(capsys.readouterr().out.splitlines()[-1])
+    assert summary["next_window"] == 4
+    assert (
+        aw.main(
+            [
+                "verify-trace",
+                "--plan",
+                str(out / aw.PLAN_FILE),
+                "--checkpoint",
+                str(out / "checkpoints" / "step-000004"),
+            ]
+        )
+        == 0
+    )
+    assert (
+        aw.main(
+            [
+                "plan",
+                "--dry-run",
+                "--arm",
+                bplan.U2_ARM,
+                "--windows",
+                "4",
+                "--ranks",
+                "2",
+                "--accumulation",
+                "2",
+                "--output-dir",
+                str(tmp_path / "p"),
+            ]
+        )
+        == 0
+    )
+    assert aw.main(["run", "--arm", bplan.U2_ARM]) == 2
+
+
+def test_training_package_imports_lazily():
+    import subprocess
+
+    code = (
+        "import sys; import src.training.reduction; "
+        "assert 'src.training.distributed' not in sys.modules"
+    )
+    done = subprocess.run([sys.executable, "-B", "-c", code], capture_output=True, text=True)
+    assert done.returncode == 0, done.stderr
+
+
+def test_gradients_are_clipped_before_the_step(tmp_path, monkeypatch, manifest, plan):
+    norms = []
+    real = red.step_if_active
+
+    def spy(reduction, optimizer, scheduler=None):
+        grads = [p.grad for g in optimizer.param_groups for p in g["params"] if p.grad is not None]
+        norms.append(
+            float(
+                torch.linalg.vector_norm(torch.stack([torch.linalg.vector_norm(g) for g in grads]))
+            )
+        )
+        return real(reduction, optimizer, scheduler)
+
+    monkeypatch.setattr(red, "step_if_active", spy)
+    config = make_config(tmp_path, grad_clip=1e-3)
+    aw.train(config, manifest=manifest, plan=plan)
+    assert norms and all(norm <= 1e-3 * (1 + 1e-6) for norm in norms)
