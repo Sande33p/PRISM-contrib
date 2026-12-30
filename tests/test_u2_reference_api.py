@@ -362,12 +362,17 @@ def test_legacy_chat_and_models_remain_available(monkeypatch, no_model_loads):
 
 
 def test_injected_route_does_not_activate_global_backend_resolution(no_model_loads):
+    before = {name: describe_backend(name) for name in ("u2_reference", "u2_native")}
     with TestClient(_app(U2ReferenceAdapter(FakeRuntime()))) as client:
         assert client.post(ROUTE, json=_payload()).status_code == 200
-    for name in ("u2_reference", "u2_native"):
-        assert describe_backend(name).status == "planned"
-        with pytest.raises(NotImplementedError):
-            resolve_backend(backend=name)
+    for name, descriptor in before.items():
+        assert describe_backend(name) == descriptor
+    assert describe_backend("u2_reference").status == "planned"
+    with pytest.raises(NotImplementedError):
+        resolve_backend(backend="u2_reference")
+    # M13 activated u2_native in the registry; the injected route leaves it as it was.
+    assert before["u2_native"].status == "existing"
+    assert resolve_backend(backend="u2_native") == before["u2_native"]
 
 
 @pytest.fixture(scope="module", params=["pydantic", "pydantic.v1"])

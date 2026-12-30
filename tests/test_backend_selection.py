@@ -132,7 +132,11 @@ def test_model_config_preserves_legacy_selection(fields, expected):
         ({"backend_contract_version": 2}, ValueError, "contract_version"),
         ({"backend_contract_version": None}, ValueError, "contract_version"),
         ({"backend": "u2_reference"}, NotImplementedError, "planned and unavailable"),
-        ({"backend": "u2_native"}, NotImplementedError, "planned and unavailable"),
+        (
+            {"backend": "u2_native", "llm_backbone_id": "fixture/model"},
+            ValueError,
+            "u2_native.*conflicts with a nonempty llm_backbone_id",
+        ),
     ],
 )
 def test_invalid_config_and_runtime_mutations_fail_before_construction(
@@ -295,6 +299,7 @@ def test_preset_cohorts_cover_every_model_preset():
     assert not uncovered, f"model presets in neither cohort: {uncovered}"
     assert len(LEGACY_PRESETS) + len(FACTORY_PRESETS) == len(PRESET_FILES)
     assert "nemotron_diffusion_14b" in FACTORY_PRESETS
+    assert "u2_native" in FACTORY_PRESETS
 
 
 @pytest.mark.parametrize(
@@ -461,7 +466,8 @@ def test_hydra_backend_override_reaches_training_model_config():
         ({"backend_contract_version": 1.0}, ValueError),
         ({"backend_contract_version": None}, ValueError),
         ({"backend": "u2_reference"}, NotImplementedError),
-        ({"backend": "u2_native"}, NotImplementedError),
+        ({"backend": "u2_native", "backbone_id": "fixture/model"}, ValueError),
+        ({"backend": "u2_native", "backend_options": {"temperature": 0.7}}, ValueError),
     ],
 )
 def test_training_mapping_does_not_coerce_invalid_selectors(fields, error):

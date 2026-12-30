@@ -52,7 +52,7 @@ class BackendContractTests(unittest.TestCase):
             "hf_ar": ("existing", _AR_CAPABILITIES),
             "u2_reference": ("planned", frozenset()),
             "u2_native": (
-                "planned",
+                "existing",
                 _U2_NATIVE,
             ),
             "nemotron_diffusion": (
