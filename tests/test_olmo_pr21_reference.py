@@ -927,6 +927,161 @@ def test_a_site_location_the_sanitizer_misses_is_not_published(monkeypatch, reso
     assert "launcher_cli" not in str(caught.value) and "private/run" not in str(caught.value)
 
 
+def _holding(resolution, note):
+    """``resolution`` with ``note`` added to its exact composed config."""
+    exact = json.dumps({**json.loads(resolution.composed_config_json), "note": note})
+    return dataclasses.replace(
+        resolution,
+        composed_config_json=exact,
+        composed_config_sha256=hashlib.sha256(exact.encode("utf-8")).hexdigest(),
+    )
+
+
+def _refused_everywhere(value: str) -> None:
+    for record, where in _unsanitized_records(value):
+        with pytest.raises(ref.OlmoPr21PublicationError, match=where) as caught:
+            ref.check_publishable(record)
+        assert "private/run" not in str(caught.value), record
+
+
+@pytest.mark.parametrize(
+    ("value", "redacted"),
+    [
+        # The values PRI-158 shows passing the gate and the export unredacted.
+        ("https://example.org/a?//site/private/run", "https://example.org/a?<private-path>"),
+        ("https://example.org/a#///site/private/run", "https://example.org/a#<private-path>"),
+        (
+            "https://example.org/a?ok=1&/site/private/run",
+            "https://example.org/a?ok=1&<private-path>",
+        ),
+    ],
+)
+def test_a_site_path_in_a_public_urls_query_or_fragment_is_not_published(value, redacted):
+    # Only an http or https URL's scheme, authority and path are public.
+    extras = (f"wandb.entity='{value}'",)
+    resolved = _resolve(extra_overrides=extras)
+    public = resolved.public_record()
+    assert public["extra_overrides"] == [f"wandb.entity='{redacted}'"]
+    assert public["hydra_cli"][-1] == f"wandb.entity='{redacted}'"
+    assert json.loads(public["public_config_json"])["wandb"]["entity"] == redacted
+    ref.check_publishable(public)
+    assert "private/run" not in json.dumps(public)
+    _refused_everywhere(value)
+    private = resolved.private_record()
+    assert private["extra_overrides"] == list(extras)
+    assert json.loads(private["composed_config_json"])["wandb"]["entity"] == value
+
+
+# A location after a URL's ?, # or &, written by hand: each URL keeps its
+# scheme, authority and path, and the location becomes <private-path>.
+QUERY_SITE_PATHS = tuple(
+    (f"{url}{after}{lead}site/private/run", f"{url}{after}<private-path>")
+    for url in ("https://example.org/a", "HTTP://example.org", "https://[2001:db8::1]:8443/a")
+    for after in ("?", "#", "?&", "?ok=1&", "#a=b&")
+    for lead in ("/", "//", "///", "~/")
+)
+
+
+@pytest.mark.parametrize(("value", "redacted"), QUERY_SITE_PATHS)
+def test_a_location_after_a_urls_query_or_fragment_is_redacted_and_refused(
+    resolution, value, redacted
+):
+    note = {
+        "whole": value,
+        "quoted": f"'{value}'",
+        "after": [f"dir={value}", f"a,{value}"],
+        "env": f"${{oc.env:PRISM_X,{value}}}",
+        "json": json.dumps({"inner": {"url": value}}),
+    }
+    held = _holding(resolution, note)
+    public = held.public_record()
+    published = json.loads(public["public_config_json"])["note"]
+    assert json.loads(published.pop("json")) == {"inner": {"url": redacted}}
+    assert published == {
+        "whole": redacted,
+        "quoted": f"'{redacted}'",
+        "after": [f"dir={redacted}", f"a,{redacted}"],
+        "env": f"${{oc.env:PRISM_X,{redacted}}}",
+    }
+    ref.check_publishable(public)
+    assert "private/run" not in json.dumps(public)
+    _refused_everywhere(value)
+    assert json.loads(held.private_record()["composed_config_json"])["note"] == note
+
+
+@pytest.mark.parametrize(
+    "url",
+    [
+        # Bracketed IPv6 hosts (PRI-158), with a port, user info, an IPv4 tail,
+        # an RFC 6874 zone ID and upper case.
+        "https://[2001:db8::1]:8443/a",
+        "http://[::1]/",
+        "https://[::1]:8080/v1/models?limit=2&sort=name#top",
+        "https://user@[2001:db8::1]:8443/a/b?x=1#top",
+        "https://[::ffff:192.0.2.1]/a",
+        "https://[fe80::1%25eth0]:8443/a",
+        "HTTPS://[2001:DB8::1]/A",
+        # Ordinary queries and fragments.
+        "https://example.org/a?x=1&y=2#top",
+        "https://example.org/search?q=a/b&lang=en#part-2",
+        "https://example.org?x=1",
+        "http://example.org#top",
+    ],
+)
+def test_a_public_url_with_a_query_or_an_ipv6_host_is_published_unchanged(resolution, url):
+    extras = (
+        f"hydra.run.dir='{url}'",
+        f"wandb.project=\"${{oc.env:PRISM_RUN_URL,'{url}'}}\"",
+        f'wandb.entity="dir={url}"',
+    )
+    resolved = _resolve(extra_overrides=extras)
+    public = resolved.public_record()
+    assert public["extra_overrides"] == list(extras)
+    assert public["hydra_cli"][-len(extras) :] == list(extras)
+    wandb = json.loads(public["public_config_json"])["wandb"]
+    assert (wandb["project"], wandb["entity"]) == (
+        f"${{oc.env:PRISM_RUN_URL,'{url}'}}",
+        f"dir={url}",
+    )
+    ref.check_publishable(public)
+    note = {"whole": url, "after": [f"x={url}", f"a,{url}", f"see <{url}>, then"]}
+    shown = _holding(resolution, note).public_record()
+    assert json.loads(shown["public_config_json"])["note"] == note
+    ref.check_publishable(shown)
+    ref.check_publishable({"value": url, **note})
+
+
+@pytest.mark.parametrize(
+    ("value", "redacted"),
+    [
+        # A bracketed host outside an http or https URL is no exemption.
+        ("xhttps://[2001:db8::1]/site/private/run", "xhttps:<private-path>"),
+        ("file://[2001:db8::1]/site/private/run", "file:<private-path>"),
+        ("s3://[2001:db8::1]/private/run", "s3:<private-path>"),
+        ("//[2001:db8::1]/site/private/run", "<private-path>"),
+        # Not an IPv6 address: too few groups, IPvFuture, IPv4, a zone ID
+        # without its %25.
+        ("https://[1:2]/site/private/run", "https:<private-path>"),
+        ("https://[v1.x]/site/private/run", "https:<private-path>"),
+        ("https://[192.0.2.1]/site/private/run", "https:<private-path>"),
+        ("https://[fe80::1%eth0]/site/private/run", "https:<private-path>"),
+    ],
+)
+def test_a_bracketed_host_outside_a_public_url_is_a_site_location(resolution, value, redacted):
+    note = {"whole": value, "quoted": f"'{value}'", "after": [f"dir={value}", f"a,{value}"]}
+    held = _holding(resolution, note)
+    public = held.public_record()
+    assert json.loads(public["public_config_json"])["note"] == {
+        "whole": redacted,
+        "quoted": f"'{redacted}'",
+        "after": [f"dir={redacted}", f"a,{redacted}"],
+    }
+    ref.check_publishable(public)
+    assert "private/run" not in json.dumps(public)
+    _refused_everywhere(value)
+    assert json.loads(held.private_record()["composed_config_json"])["note"] == note
+
+
 def _compose(overrides) -> dict:
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
@@ -1749,6 +1904,153 @@ def test_planning_keeps_its_extras_policy_for_the_working_directory():
     # A planning record executes nothing; only an admission refuses (PRI-151).
     extras = ("hydra.job.chdir=true",)
     assert _resolve(extra_overrides=extras).hydra_cli[-1:] == extras
+
+
+HOOK_MESSAGE = (
+    "would let Hydra act before train.main runs: its own settings (callbacks, launcher, "
+    "sweeper, logging, job environment, search path, mode) can run code, set the environment "
+    f"or change the working directory. The verified tokenizer '{TOKENIZER_DIR}' is a path "
+    "relative to the repository root, so an admission keeps Hydra's own hooks out of the run"
+)
+
+
+def _never(*args, **kwargs):
+    raise AssertionError("the arm was resolved or composed")
+
+
+def test_an_admission_refuses_a_lazy_hydra_callback_before_resolving_the_arm(
+    admitted, monkeypatch, tmp_path
+):
+    # PRI-157: Hydra would instantiate this callback when the run starts, and
+    # os.chdir would move the run before train.main; chdir false does not help.
+    snapshot, arm, _ = admitted
+    callback = (
+        f"hydra.callbacks='${{oc.create:{{move: {{_target_: os.chdir, path: {tmp_path}}}}}}}'"
+    )
+    monkeypatch.setattr(ref, "resolve_olmo_pr21_ar", _never)
+    monkeypatch.setattr(ref, "_compose_with_hydra", _never)
+    where = os.getcwd()
+    with pytest.raises(ref.OlmoPr21PinError, match=re.escape(HOOK_MESSAGE)) as caught:
+        _admit(snapshot_dir=snapshot, pin=arm, extra_overrides=(callback, "hydra.job.chdir=false"))
+    assert f"extra override {callback!r} would let Hydra act" in str(caught.value)
+    assert os.getcwd() == where
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        # Hydra's own hooks, each set as a plain override.
+        "hydra.callbacks.save._target_=os.getcwd",
+        "hydra.callbacks={}",
+        "hydra.launcher._target_=os.getcwd",
+        "hydra.sweeper._target_=os.getcwd",
+        "hydra.job_logging.root.level=INFO",
+        "hydra.hydra_logging.root.level=INFO",
+        "hydra.job.env_set={PRISM_X: y}",
+        "hydra.job.env_copy=[PRISM_X]",
+        "hydra.searchpath=[pkg://prism_extra]",
+        "hydra.mode=MULTIRUN",
+        "hydra.output_subdir=null",
+        "hydra.verbose=true",
+        # Other settings: not on the run-plumbing list.
+        "hydra.job.name=olmo",
+        "hydra.sweep.dir=outputs/olmo",
+        "hydra.run={dir: outputs/olmo}",
+        # The run directory, but not a plain value.
+        "hydra.run.dir=${oc.env:PRISM_RUN_DIR,outputs/olmo}",
+        "hydra.run.dir='outputs/${now:%H-%M-%S}'",
+        "hydra.run.dir=outputs/${hydra:job.name}",
+        "hydra.run.dir=str(outputs)",
+        "hydra.run.dir=1",
+        "hydra.run.dir=null",
+        "hydra.run.dir=[outputs]",
+    ],
+)
+def test_an_admission_refuses_every_hydra_setting_but_plain_run_plumbing(
+    admitted, monkeypatch, override
+):
+    snapshot, arm, _ = admitted
+    monkeypatch.setattr(ref, "resolve_olmo_pr21_ar", _never)
+    with pytest.raises(ref.OlmoPr21PinError, match=re.escape(HOOK_MESSAGE)) as caught:
+        _admit(snapshot_dir=snapshot, pin=arm, extra_overrides=(*PLUMBING, override))
+    assert f"extra override {override!r} would let Hydra act" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        "+hydra.callbacks.save._target_=os.getcwd",
+        "++hydra.callbacks.save._target_=os.getcwd",
+        "~hydra.callbacks",
+        "hydra.callbacks@_global_=x",
+        "save@hydra.callbacks=x",
+        "hydra/launcher=basic",
+        "hydra/job_logging=disabled",
+        "+hydra/callbacks=save",
+        "~hydra/sweeper",
+        "+hydra.job.env_set.PRISM_X=y",
+        "+hydra.run.dir=outputs/olmo",
+        "~hydra.run.dir",
+        "hydra.run.dir@_global_=outputs/olmo",
+        "hydra.run.dir=outputs/a,outputs/b",
+        "+hydra.job.chdir=false",
+    ],
+)
+def test_an_admission_refuses_a_hydra_setting_in_any_spelling(admitted, monkeypatch, override):
+    snapshot, arm, _ = admitted
+    monkeypatch.setattr(ref, "resolve_olmo_pr21_ar", _never)
+    with pytest.raises(ref.OlmoPr21PinError, match=ARM_CHANGE_MESSAGE):
+        _admit(snapshot_dir=snapshot, pin=arm, extra_overrides=(*PLUMBING, override))
+    # Refused for itself too, with the extras policy out of the way.
+    monkeypatch.setattr(ref, "_check_extra_overrides", lambda extras: tuple(extras))
+    with pytest.raises(ref.OlmoPr21PinError, match=re.escape(HOOK_MESSAGE)) as caught:
+        _admit(snapshot_dir=snapshot, pin=arm, extra_overrides=(*PLUMBING, override))
+    assert f"extra override {override!r} would let Hydra act" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "run_dir",
+    [
+        "hydra.run.dir=outputs/olmo-1b",
+        "hydra.run.dir='outputs/olmo 1b'",
+        'hydra.run.dir="outputs/olmo"',
+        "hydra.run.dir= outputs/olmo ",
+    ],
+)
+def test_an_admission_keeps_plain_run_plumbing_however_it_is_quoted(admitted, run_dir):
+    # wandb settings are not Hydra's hooks, so an interpolation in one stays.
+    snapshot, arm, _ = admitted
+    extras = ("wandb.entity=${oc.env:PRISM_WANDB_ENTITY,prism}", run_dir, "hydra.job.chdir=false")
+    admission = _admit(snapshot_dir=snapshot, pin=arm, extra_overrides=extras)
+    assert admission.status == ADMITTED
+    assert admission.executable_cli[-4:] == (*extras, f"+{BINDING_KEY}={snapshot}")
+
+
+LAZY_CALLBACK = "${oc.create:{move: {_target_: os.chdir, path: outputs}}}"
+
+
+@pytest.mark.parametrize(
+    ("extras", "composed"),
+    [
+        (
+            (f"hydra.callbacks='{LAZY_CALLBACK}'", "hydra.job.chdir=false"),
+            f"hydra.callbacks='{LAZY_CALLBACK}'",
+        ),
+        (("+hydra.job.env_set.PRISM_X=y",), "hydra.job.env_set={'PRISM_X': 'y'}"),
+    ],
+    ids=["callback", "env_set"],
+)
+def test_the_composed_run_must_leave_hydras_own_hooks_empty(
+    admitted, monkeypatch, extras, composed
+):
+    # Defense in depth: with the extras checks out of the way, the composed
+    # run's own hooks are refused.
+    snapshot, arm, _ = admitted
+    monkeypatch.setattr(ref, "_refuse_working_directory_change", lambda extras, pin: None)
+    monkeypatch.setattr(ref, "_check_extra_overrides", lambda extras: tuple(extras))
+    with pytest.raises(ref.OlmoPr21PinError, match=re.escape(HOOK_MESSAGE)) as caught:
+        _admit(snapshot_dir=snapshot, pin=arm, extra_overrides=extras)
+    assert f"the composed run's {composed} would let Hydra act" in str(caught.value)
 
 
 def test_the_admission_public_record_names_the_snapshot_by_its_variable(admitted):
@@ -2875,23 +3177,28 @@ def _gloo_pair(scratch: Path, overrides, local_dir_on: list[str]) -> dict:
 
     The ranks meet through a file in ``scratch``, so no fixed port is needed.
     Each builds only its own rank path, with the real loader, barriers and
-    all-reduce. Returns both rank records.
+    all-reduce. Returns both rank records. A rank that started is killed and
+    waited for whatever fails after it, starting the other rank included.
     """
     scratch.mkdir(parents=True)
     init = (scratch / "rendezvous").as_uri()
     ranks = []
-    for rank in (0, 1):
-        out, log = scratch / f"rank{rank}", scratch / f"rank{rank}.log"
-        cmd = [sys.executable, "-I", "-B", str(PROBE), "--repo", str(REPO), "--out", str(out)]
-        cmd += ["--loader-calls", json.dumps({"case": list(overrides)}), "--real-loader"]
-        cmd += ["--local-dirs", json.dumps({"case": local_dir_on})]
-        cmd += ["--group-rank", str(rank), "--group-init", init]
-        with log.open("w", encoding="utf-8") as stream:
-            process = subprocess.Popen(
-                cmd, cwd=scratch, env=_offline_env(scratch), stdout=stream, stderr=subprocess.STDOUT
-            )
-        ranks.append((out, log, process))
     try:
+        for rank in (0, 1):
+            out, log = scratch / f"rank{rank}", scratch / f"rank{rank}.log"
+            cmd = [sys.executable, "-I", "-B", str(PROBE), "--repo", str(REPO), "--out", str(out)]
+            cmd += ["--loader-calls", json.dumps({"case": list(overrides)}), "--real-loader"]
+            cmd += ["--local-dirs", json.dumps({"case": local_dir_on})]
+            cmd += ["--group-rank", str(rank), "--group-init", init]
+            with log.open("w", encoding="utf-8") as stream:
+                process = subprocess.Popen(
+                    cmd,
+                    cwd=scratch,
+                    env=_offline_env(scratch),
+                    stdout=stream,
+                    stderr=subprocess.STDOUT,
+                )
+                ranks.append((out, log, process))
         for rank, (_, _, process) in enumerate(ranks):
             try:
                 process.wait(timeout=GLOO_PAIR_TIMEOUT)
@@ -2942,6 +3249,61 @@ def test_two_gloo_ranks_that_both_accept_load_the_bound_snapshot(gloo_loads):
     expected = _expected_paths(_bound_call(verified), loaded=_loaded(**VERIFIED_LOAD))
     assert _plain(paths) == {name: expected[name] for name in ("rank0", "rank1")}
     assert [paths[name]["collectives"] for name in ("rank0", "rank1")] == [[_agreement(1, 2)]] * 2
+
+
+class _StartedRank:
+    """A fake rank process that is still running and records what is done to it."""
+
+    def __init__(self) -> None:
+        self.events: list = []
+
+    def poll(self):
+        self.events.append("poll")
+        return None
+
+    def kill(self) -> None:
+        self.events.append("kill")
+
+    def wait(self, timeout=None):
+        self.events.append(("wait", timeout))
+        return -9
+
+
+def test_a_gloo_pair_stops_rank_0_when_rank_1_cannot_start(tmp_path, monkeypatch):
+    # PRI-159, with fake processes only: spawning rank 1 fails after rank 0 started.
+    calls, started = [], []
+
+    def popen(cmd, **kwargs):
+        calls.append(cmd)
+        if len(calls) == 2:
+            raise OSError("synthetic second spawn failure")
+        started.append(_StartedRank())
+        return started[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    with pytest.raises(OSError, match="synthetic second spawn failure"):
+        _gloo_pair(tmp_path / "pair", ("x=1",), [])
+    assert [cmd[cmd.index("--group-rank") + 1] for cmd in calls] == ["0", "1"]
+    assert len(started) == 1
+    assert started[0].events == ["poll", "kill", ("wait", None)]
+
+
+def test_a_gloo_pair_stops_rank_0_when_rank_1s_log_cannot_be_opened(tmp_path, monkeypatch):
+    # Fake processes only. Starting rank 0 leaves a directory where rank 1's
+    # log goes, so opening that log fails before rank 1 is spawned.
+    started = []
+
+    def popen(cmd, *, cwd, **kwargs):
+        (Path(cwd) / "rank1.log").mkdir()
+        started.append(_StartedRank())
+        return started[-1]
+
+    monkeypatch.setattr(subprocess, "Popen", popen)
+    with pytest.raises(OSError) as caught:
+        _gloo_pair(tmp_path / "pair", ("x=1",), [])
+    assert Path(caught.value.filename) == tmp_path / "pair" / "rank1.log"
+    assert len(started) == 1
+    assert started[0].events == ["poll", "kill", ("wait", None)]
 
 
 # ------------------------------------------------- the original PR #21 checkout
