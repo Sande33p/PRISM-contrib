@@ -39,9 +39,34 @@ the manifest path and its digest. The adapter implements `ArmAdapter`: it collat
 homogeneous microbatch, fixes its corruption plan and counts, and returns component terms
 (numerator and count; a batch-mean loss times its count gives the numerator).
 
+## Production U2 arm (slice 16e)
+
+`src/training/u2_arm_adapter.py` trains the `u2_native` arm for real. Config:
+
+    adapter: src.training.u2_arm_adapter:build_adapter
+    provider: src.training.u2_arm_adapter:build_provider
+    options:
+      backend_options: {...}      # the u2_native option mapping with the pinned local assets
+      device: xpu:0               # explicit; cpu, cuda:<i> or xpu:<i>
+      example_loader: my_pkg.data:make_loader   # factory(config) -> loader(example_id, task)
+      projector_seed: 42          # optional; defaults to the run seed
+      projector_state: path.pt    # optional state dict (loaded with weights_only)
+
+- The model is the frozen `U2Backend` (M13/M14 path). The trainable group is the admitted
+  `U2ContinuousProjector` (768 to 2048), which maps an example's frozen encoder features to
+  turn-0 observation rows; it takes the connector learning rate. An example without
+  features takes the v1 text path.
+- `prepare` compiles each example alone with a generator seeded from the record's
+  `augmentation_seed`, so the corruption plan and the counts are fixed before the forward
+  and do not depend on batch composition. `forward_terms` returns one `text` term: the
+  summed weighted CE (numerator, equal to the batch mean times the count) and the effective
+  weight (count).
+- The IDs carried into the trace are those of the examples actually compiled, not the plan's.
+- Only text-route tasks are handled; structured-decoder records are refused.
+
 ## Not in this slice
 
-- Adapters wrapping the real `UnifiedTransformer`, U2 and Nemotron backends.
+- Adapters wrapping the real Nemotron backend (and structured decoders for the U2 arm).
 - Evaluation during training (`eval_every` is part of the matched budget only).
 - A multi-process launcher; the engine takes an `all_reduce` for real data parallelism and
   simulates every rank in one process otherwise.
