@@ -7,6 +7,7 @@ import subprocess
 import sys
 from itertools import product
 from pathlib import Path
+from typing import Any
 
 import pytest
 import yaml
@@ -96,6 +97,35 @@ def test_matrix_order_is_backend_major() -> None:
     assert routes.matrix_b_options()[-1] == (
         "nemotron_diffusion_14b", "D4X", "match_text_elemstats", "none"
     )  # fmt: skip
+
+
+def test_matrices_equal_the_ordered_spec_expectations() -> None:
+    # Full ordered equality. The expectations come from the spec block's
+    # literal tuples through explicit loops: backend outermost, then each
+    # tuple in the spec's listed order.
+    spec = _spec_block()
+
+    def literal(name: str) -> tuple[Any, ...]:
+        value = spec[name]
+        assert isinstance(value, tuple)
+        return value
+
+    pairs: list[tuple[str, str]] = []
+    options: list[tuple[str, str, str, str]] = []
+    cases: list[tuple[str, str, str, str]] = []
+    for backend in literal("backends"):
+        for input_path in literal("inputs"):
+            pairs.append((backend, input_path))
+        for variant in literal("variants"):
+            for norm_mode in literal("norm_modes"):
+                for embed_position in literal("embed_positions"):
+                    options.append((backend, variant, norm_mode, embed_position))
+        for input_path, task, decoder in literal("structured_routes"):
+            cases.append((backend, input_path, task, decoder))
+    assert (len(pairs), len(options), len(cases)) == (8, 240, 6)
+    assert routes.matrix_a_pairs() == tuple(pairs)
+    assert routes.matrix_b_options() == tuple(options)
+    assert routes.matrix_c_cases() == tuple(cases)
 
 
 def test_structured_routes_match_pr21_task_decoder_routes() -> None:

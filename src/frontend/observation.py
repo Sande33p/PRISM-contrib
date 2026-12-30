@@ -46,6 +46,16 @@ OBSERVATION_MODALITIES: tuple[str, ...] = (
     tuple(m.value for m in Modality if m is not Modality.TEXT) + DNA_SEQUENCE_ROLES
 )
 
+#: The ``values`` dtypes a record admits: the four ordinary floating precisions,
+#: whose forward and backward passes are verified on both conversion paths.
+#: Any other dtype (an FP8 format, for example) is refused, never cast.
+SUPPORTED_VALUE_DTYPES: tuple[torch.dtype, ...] = (
+    torch.float16,
+    torch.bfloat16,
+    torch.float32,
+    torch.float64,
+)
+
 _ROLES = frozenset(get_args(Role))
 _MAX_LABEL = 256
 
@@ -89,6 +99,30 @@ def _vector(value: object, name: str, rows: int, dtype: torch.dtype) -> Tensor:
     return value
 
 
+def _own(value: Tensor) -> tuple[Tensor, int | Tensor]:
+    """Return a private copy of ``value`` and the token that detects changes to it.
+
+    The token is the copy's version counter. An inference tensor (made under
+    ``torch.inference_mode()``) tracks no version counter, so its token is a
+    CPU snapshot of the copy instead.
+    """
+    owned = value.clone()
+    if owned.is_inference():
+        return owned, owned.to("cpu", copy=True)
+    return owned, owned._version
+
+
+def _unchanged(value: Tensor, token: int | Tensor) -> bool:
+    if isinstance(token, Tensor):
+        current = value.to("cpu")
+        return (
+            current.dtype == token.dtype
+            and current.shape == token.shape
+            and torch.equal(current, token)
+        )
+    return value._version == token
+
+
 @dataclass(frozen=True, eq=False)
 class ObservationRecord:
     """One projected observation instance with its identity and validity.
@@ -102,19 +136,32 @@ class ObservationRecord:
             the M13 observation ``source``.
         role: Chat role of the turn holding the slot (``system``, ``user`` or
             ``assistant``, as in :data:`src.backends.execution.Role`).
-        values: Floating ``[M, W]`` rows projected to the backend input width
-            ``W``, with autograd intact. Never detached, cloned or cast here.
+        values: ``[M, W]`` rows projected to the backend input width ``W``,
+            with autograd intact and a dtype in :data:`SUPPORTED_VALUE_DTYPES`
+            (other dtypes are refused, never cast). Never detached, cloned or
+            cast here.
         valid: Bool ``[M]``; True marks a usable row. Values must be finite on
-            valid rows; invalid rows may hold anything.
+            valid rows; invalid rows may hold anything. The record's own copy.
         projected_rows: Int64 ``[M]``; the row's index in the instance's
             projected sequence. Strictly increasing over valid rows (order is
             preserved, gaps allowed) and ``-1`` exactly on invalid rows, as in
-            :class:`src.backends.execution.ContextStates` ``index_map``.
+            :class:`src.backends.execution.ContextStates` ``index_map``. The
+            record's own copy.
         provenance: String metadata (feature snapshot, encoder, cache); copied
             into a read-only mapping at construction.
 
     All three tensors must be on one device; meta tensors are rejected because
     their finiteness cannot be checked.
+
+    The validity metadata (``valid`` and ``projected_rows``) is copied at
+    construction, so later changes to the caller's tensors never reach the
+    record, and the copies must not be modified afterwards: when either was
+    changed in place (seen through its version counter, or for a record built
+    under ``torch.inference_mode()`` through a snapshot taken at
+    construction), :attr:`valid_count`, :attr:`is_absent` and
+    :func:`to_backend_observation` raise ``ValueError``; build a new record
+    instead. ``values`` is not copied: its finiteness on valid rows was checked
+    once, at construction, and it must not be modified in place afterwards.
     """
 
     sample_id: int
@@ -128,6 +175,7 @@ class ObservationRecord:
     projected_rows: Tensor
     provenance: Mapping[str, str]
     _valid_count: int = field(init=False, repr=False)
+    _validity_tokens: tuple[int | Tensor, int | Tensor] = field(init=False, repr=False)
 
     def __post_init__(self) -> None:
         _index(self.sample_id, "sample_id")
@@ -152,6 +200,11 @@ class ObservationRecord:
             )
         if not values.is_floating_point():
             raise ValueError(f"values must be floating point; got {values.dtype}")
+        if values.dtype not in SUPPORTED_VALUE_DTYPES:
+            supported = ", ".join(str(dtype) for dtype in SUPPORTED_VALUE_DTYPES)
+            raise ValueError(
+                f"values dtype {values.dtype} is not supported; supported dtypes are {supported}"
+            )
         if values.is_meta:
             raise ValueError("values cannot be a meta tensor: finite values cannot be checked")
         rows = int(values.shape[0])
@@ -162,6 +215,10 @@ class ObservationRecord:
                 "values, valid and projected_rows must be on one device; got "
                 f"{values.device}, {valid.device} and {projected.device}"
             )
+        # The record owns its validity metadata: the content checks and the
+        # cached count below read the private copies, which are what it keeps.
+        valid, valid_token = _own(valid)
+        projected, projected_token = _own(projected)
 
         with torch.no_grad():
             bad = valid & ~torch.isfinite(values).all(dim=1)
@@ -185,7 +242,23 @@ class ObservationRecord:
                 raise ValueError("provenance must map nonempty str keys to str values")
             copied[key] = value
         object.__setattr__(self, "provenance", MappingProxyType(copied))
+        object.__setattr__(self, "valid", valid)
+        object.__setattr__(self, "projected_rows", projected)
         object.__setattr__(self, "_valid_count", count)
+        object.__setattr__(self, "_validity_tokens", (valid_token, projected_token))
+
+    def _check_validity_unchanged(self) -> None:
+        for name, value, token in zip(
+            ("valid", "projected_rows"),
+            (self.valid, self.projected_rows),
+            self._validity_tokens,
+            strict=True,
+        ):
+            if not _unchanged(value, token):
+                raise ValueError(
+                    f"observation {self.instance_id!r}: validity metadata changed after "
+                    f"construction ({name} was modified in place); build a new record"
+                )
 
     @property
     def num_rows(self) -> int:
@@ -199,13 +272,23 @@ class ObservationRecord:
 
     @property
     def valid_count(self) -> int:
-        """Return the number of valid rows."""
+        """Return the number of valid rows.
+
+        Raises:
+            ValueError: if ``valid`` or ``projected_rows`` was modified in place
+                after construction.
+        """
+        self._check_validity_unchanged()
         return self._valid_count
 
     @property
     def is_absent(self) -> bool:
-        """Return True when no row is valid (see the module docstring)."""
-        return self._valid_count == 0
+        """Return True when no row is valid (see the module docstring).
+
+        Raises:
+            ValueError: as :attr:`valid_count` does.
+        """
+        return self.valid_count == 0
 
     @property
     def key(self) -> tuple[int, int, int, str]:
@@ -237,8 +320,9 @@ def to_backend_observation(
         and ``source`` is the instance ID. Provenance stays on the record.
 
     Raises:
-        ValueError: if ``turn`` or ``input_width`` is not a valid integer, or
-            the record's width differs from ``input_width``.
+        ValueError: if ``turn`` or ``input_width`` is not a valid integer, the
+            record's width differs from ``input_width``, or the record's
+            validity metadata was modified in place after construction.
         AbsentObservationError: if the record has no valid rows.
     """
     if not isinstance(record, ObservationRecord):
