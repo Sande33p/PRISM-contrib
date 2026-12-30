@@ -24,6 +24,7 @@ import subprocess
 import sys
 import textwrap
 import types
+import unicodedata
 from itertools import product
 from pathlib import Path
 from unittest import mock
@@ -1277,6 +1278,124 @@ def test_a_separator_starts_a_location_only_where_its_url_component_allows(value
     public = _published_as(value, shown, shown)
     assert "zq7" not in json.dumps(public)
     _refused_raw(value)
+
+
+# PRI-166 and PRI-168 (round s): a JSON '\uXXXX' escape in a host name is read
+# as a whole character, a surrogate pair as one, so a host has the same verdict
+# raw and as json.dumps writes it. Each character with its Unicode category,
+# written by hand, and whether a host name may hold it (a letter or digit).
+HOST_CHARACTERS = (
+    (chr(0x00FC), "Ll", True),  # LATIN SMALL LETTER U WITH DIAERESIS
+    (chr(0x4E2D), "Lo", True),  # a CJK ideograph
+    (chr(0x20000), "Lo", True),  # a supplementary CJK ideograph, '\ud840\udc00'
+    (chr(0x1D400), "Lu", True),  # MATHEMATICAL BOLD CAPITAL A
+    (chr(0x1D7CE), "Nd", True),  # MATHEMATICAL BOLD DIGIT ZERO
+    (chr(0x1F600), "So", False),  # GRINNING FACE, '\ud83d\ude00'
+    (chr(0x2022), "Po", False),  # BULLET
+    (chr(0x0301), "Mn", False),  # COMBINING ACUTE ACCENT
+)
+
+
+def _passes_the_gate(value: str) -> bool:
+    try:
+        ref.check_publishable({"value": value})
+    except ref.OlmoPr21PublicationError:
+        return False
+    return True
+
+
+@pytest.mark.parametrize(
+    ("char", "category", "public"),
+    HOST_CHARACTERS,
+    ids=[f"U+{ord(char):04X}" for char, _, _ in HOST_CHARACTERS],
+)
+def test_a_host_character_has_the_same_verdict_raw_and_in_json(char, category, public):
+    assert unicodedata.category(char) == category
+    value = f"https://ex{char}mple.org/a"
+    serialized = json.dumps({"url": value})
+    nested = json.dumps({"note": serialized})
+    # json.dumps writes the character as escapes, a supplementary one as a
+    # surrogate pair, with their backslashes doubled in the nested JSON.
+    assert char not in serialized and char not in nested
+    assert [_passes_the_gate(text) for text in (value, serialized, nested)] == [public] * 3
+    if public:
+        _published_as(value, value, value)
+    else:
+        _refused_raw(value)
+        _published_as(value, "https:<private-path>", "<site-default>")
+
+
+def test_a_supplementary_letter_host_is_public_raw_in_json_and_in_the_public_record():
+    # SF-166-1's reproduction: json.dumps writes U+20000 as the surrogate pair
+    # '\ud840\udc00', one letter, not two lone surrogates.
+    value = "https://" + chr(0x20000) + ".example/a"
+    serialized = json.dumps({"url": value})
+    assert "\\ud840\\udc00" in serialized
+    ref.check_publishable({"value": value})
+    ref.check_publishable({"value": serialized})
+    ref.check_publishable({"value": json.dumps({"note": serialized})})
+    _published_as(value, value, value)
+
+
+# Surrogate escapes in a host name that are no letter or digit: a lone high or
+# low surrogate, a reversed pair, a high surrogate before a letter escape or a
+# raw letter and then a low one, a pair whose halves are at different levels of
+# JSON, and a valid pair that is an emoji (U+1F600). The backslashes are in the
+# value.
+NOT_PUBLIC_SURROGATES = (
+    "\\ud840",
+    "\\udc00",
+    "\\udc00\\ud840",
+    "\\ud840\\u0061",
+    "\\ud840a\\udc00",
+    "\\ud840\\\\udc00",
+    "\\ud83d\\ude00",
+)
+
+
+@pytest.mark.parametrize("escape", NOT_PUBLIC_SURROGATES)
+def test_a_surrogate_escape_that_is_no_letter_or_digit_makes_the_host_not_public(escape):
+    value = f"https://ex{escape}mple.org{SENTINEL}"
+    public = _published_as(value, "https:<private-path>", "<site-default>")
+    assert "zq7" not in json.dumps(public)
+    _refused_raw(value)
+
+
+# SF-168-1: an escaped separator in a host name, with nothing else wrong in the
+# authority: '/', '=', '.', ':', '@', '\' and '%'. The backslash is in the value.
+ESCAPED_SEPARATORS = ("\\u002f", "\\u003d", "\\u002e", "\\u003a", "\\u0040", "\\u005c", "\\u0025")
+
+
+@pytest.mark.parametrize("escape", ESCAPED_SEPARATORS)
+def test_an_escaped_separator_makes_the_host_not_public(escape):
+    value = f"https://ex{escape}mple.org{SENTINEL}"
+    # With a letter escape in its place the URL is public, its path included.
+    ref.check_publishable({"value": value.replace(escape, "\\u0061")})
+    public = _published_as(value, "https:<private-path>", "<site-default>")
+    assert "zq7" not in json.dumps(public)
+    _refused_raw(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://ex\\u0061mple.org/a",
+        "https://ex\\u0031mple.org/a",
+        # A surrogate pair in upper case, U+20000.
+        "https://ex\\uD840\\uDC00mple.org/a",
+    ],
+)
+def test_a_letter_or_digit_escape_in_a_host_is_public(value):
+    ref.check_publishable({"value": value})
+    _published_as(value, value, value)
+
+
+@pytest.mark.parametrize("value", ["https://example.org!", "https://example.org!/a"])
+def test_punctuation_right_after_a_host_makes_the_url_not_public(value):
+    # N-168-1: the strict authority fails closed on prose such as
+    # 'see https://example.org!', an accepted cost; only the scheme is published.
+    _refused_raw(value)
+    _published_as(value, "https:<private-path>", "<site-default>")
 
 
 def _compose(overrides) -> dict:

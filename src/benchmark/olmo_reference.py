@@ -180,16 +180,20 @@ _LOCATION_LEAD: Final = re.compile(r"~?/+")
 # '/', so it cannot hide a location), then a host: a plain name (letters and
 # digits, Unicode ones included, '.', '-' and '_'; no '%', so no
 # percent-encoded name; in JSON text a non-ASCII letter is a '\uXXXX' escape,
-# one backslash per level of JSON, and ``_is_public_host`` checks that each
-# escape is a letter or digit), an IPv4 address or a bracketed IPv6 address
+# or a surrogate pair of them, its backslash doubled at each further level of
+# JSON, and ``_is_public_host`` checks that each escaped character is a letter
+# or digit), an IPv4 address or a bracketed IPv6 address
 # (``_is_public_host``; an RFC 6874 zone is written '%25<zone>'), then an
 # optional numeric port. The authority must end where a path, query or
 # fragment starts, at a bracket or '<>', at the end of a token or of the
 # string. Anything else after the host ('=', '&', '~', '!', ...) makes the URL
 # not public, and from its '//' on the token is a location, so 'https:///x',
-# 'https://user@/x' and 'https://example.org=~/x' are not public URLs. Only the
-# scheme, authority and path are public: the query and fragment are scanned
-# like the text around the URL.
+# 'https://user@/x' and 'https://example.org=~/x' are not public URLs. This
+# fails closed on prose too, an accepted cost of the strict authority: in
+# 'see https://example.org!' the URL is not public, so the gate refuses it raw
+# and it is published as 'see https:<private-path>'. Only the scheme,
+# authority and path are public: the query and fragment are scanned like the
+# text around the URL.
 _PUBLIC_URL: Final = (
     r"(?<![A-Za-z0-9+.\-])(?i:https?)://"
     r"(?:[^\s/?#\[\]@,;'\"(){}]*@)?"
@@ -205,8 +209,9 @@ _SCAN: Final = re.compile(f"(?P<url>{_PUBLIC_URL})|{_LOCATION.pattern}")
 _SCAN_PATH: Final = re.compile(f"(?P<url>{_PUBLIC_URL})|{_PATH_LOCATION.pattern}")
 # The bracket a location may give back at its end when it did not open it.
 _OPENS: Final = MappingProxyType({")": "(", "]": "[", "}": "{"})
-# A JSON '\uXXXX' escape in a host name, at any level of JSON.
-_HOST_ESCAPE: Final = re.compile(r"\\+u([0-9A-Fa-f]{4})")
+# A JSON '\uXXXX' escape in a host name, at any level of JSON: its run of
+# backslashes and its UTF-16 code unit, in either letter case.
+_HOST_ESCAPE: Final = re.compile(r"(\\+)u([0-9A-Fa-f]{4})")
 # A URI scheme at the start of a ``${oc.env:VAR,default}`` default.
 _SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 
@@ -2069,15 +2074,47 @@ def _is_private(text: str, roots: tuple[str, ...]) -> bool:
     )
 
 
+def _escaped_characters(name: str) -> Iterator[int]:
+    """Yield the code point of each JSON escape in a host name, left to right.
+
+    A high surrogate escape followed at once by a low surrogate escape with
+    the same run of backslashes is one code point, as ``json.loads`` reads
+    the pair at that level of JSON. Any other escape is one code point on its
+    own, a lone or reversed surrogate included.
+    """
+    escapes = list(_HOST_ESCAPE.finditer(name))
+    index = 0
+    while index < len(escapes):
+        escape = escapes[index]
+        code = int(escape.group(2), 16)
+        index += 1
+        if 0xD800 <= code < 0xDC00 and index < len(escapes):
+            low = escapes[index]
+            low_code = int(low.group(2), 16)
+            if (
+                low.start() == escape.end()
+                and low.group(1) == escape.group(1)
+                and 0xDC00 <= low_code < 0xE000
+            ):
+                code = 0x10000 + (code - 0xD800) * 0x400 + (low_code - 0xDC00)
+                index += 1
+        yield code
+
+
 def _is_public_host(url: re.Match[str]) -> bool:
     """Whether a ``_PUBLIC_URL`` match's host is public.
 
-    A bracketed host must be an IPv6 address, and each JSON escape in a host
-    name must be a letter or digit (a non-ASCII one, as JSON text holds it).
+    A bracketed host must be an IPv6 address, and each character a host name
+    holds as JSON escapes (a non-ASCII one, as JSON text holds it) must be a
+    letter or digit (``str.isalnum``), as each raw non-ASCII character in it
+    is. A surrogate pair is read as the one character it encodes; a lone
+    surrogate, an escaped separator or any other escaped character that is
+    no letter or digit makes the host not public. The escapes are decoded
+    for this verdict only; where the URL ends does not change.
     """
     name = url.group("name")
     if name is not None:
-        return all(chr(int(code, 16)).isalnum() for code in _HOST_ESCAPE.findall(name))
+        return all(chr(code).isalnum() for code in _escaped_characters(name))
     ipv6 = url.group("ipv6")
     if ipv6 is None:
         return True
