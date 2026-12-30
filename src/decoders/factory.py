@@ -508,7 +508,8 @@ def _plan_crystal(
 
     if strict:
         vocab_size = getattr(identity, "vocab_size", None)
-        if not _is_int(vocab_size, 1):
+        # The isinstance test only narrows the type for mypy; _is_int decides.
+        if not isinstance(vocab_size, int) or not _is_int(vocab_size, 1):
             raise DecoderConfigError(
                 "identity.vocab_size", f"must be a positive integer, got {vocab_size!r}"
             )
