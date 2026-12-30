@@ -56,6 +56,7 @@ ALLOWED_OPTIONS = frozenset(
         "example_loader",
         "example_store",
         "text_route_only",
+        "text_stream",
         "u2_projector",
         "projector_seed",
         "projector_state",
@@ -157,12 +158,48 @@ class BackendExampleProvider:
         return check_row(loaded)
 
 
-def build_provider(config: aw.WorkflowConfig) -> BackendExampleProvider:
-    """Provider factory: ``options['example_loader']`` is a ``module:callable`` factory."""
-    reference = dict(config.options).get("example_loader")
-    if not isinstance(reference, str):
+class _StreamRoutedProvider:
+    """Serve the text-stream tasks from the Tulu 3 stream, the rest from the ID loader."""
+
+    def __init__(self, stream: Any, fallback: BackendExampleProvider | None) -> None:
+        self._stream = stream
+        self._fallback = fallback
+
+    def load(self, record: rt.ScheduleRecord) -> Mapping[str, Any]:
+        if record.source in self._stream.tasks:
+            return check_row(self._stream.load(record))
+        if self._fallback is None:
+            raise BackendTrainError(
+                f"task {record.source!r} is not served by options.text_stream and no "
+                "options.example_loader is set"
+            )
+        return self._fallback.load(record)
+
+
+def build_provider(config: aw.WorkflowConfig) -> BackendExampleProvider | _StreamRoutedProvider:
+    """Provider factory: ``options['example_loader']`` is a ``module:callable`` factory.
+
+    With ``options['text_stream']`` the text-stream tasks (``text_lm``) are read from the
+    native Tulu 3 parquet rows (``src.data.tulu3_u2_stream``), and ``example_loader`` is
+    only needed for the other text-route tasks.
+    """
+    options = dict(config.options)
+    reference = options.get("example_loader")
+    fallback = None
+    if isinstance(reference, str):
+        fallback = BackendExampleProvider(aw._resolve(reference)(config))
+    stream_options = options.get("text_stream")
+    if stream_options is not None:
+        from src.data import tulu3_u2_stream as ts
+
+        try:
+            stream = ts.stream_from_options(stream_options, config)
+        except ValueError as exc:
+            raise BackendTrainError(str(exc)) from exc
+        return _StreamRoutedProvider(stream, fallback)
+    if fallback is None:
         raise BackendTrainError("options['example_loader'] (module:callable) is required")
-    return BackendExampleProvider(aw._resolve(reference)(config))
+    return fallback
 
 
 # --------------------------------------------------------------------------------------------
