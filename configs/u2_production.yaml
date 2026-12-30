@@ -1,0 +1,46 @@
+# Production u2_native run on one device (text-route tasks only), for tools/train_arm.py.
+#
+# One file serves seeds 42, 43 and 44: pass --seed and --output-dir on the command line.
+# Every path is relative to the job's working directory; the pinned digests are placeholders
+# that make a run refuse to start until they are filled in. The backend's asset locations and
+# pins come from the PRISM_U2_* environment variables (src/backends/u2_options.py,
+# ASSET_ENV), so this file holds none of them.
+#
+# The matched-budget fields below are the catalog's (5000 windows, accumulation 4, batch 1,
+# six reference ranks, lr 5e-5, connector lr 1e-4, weight decay 0.01, save every 500, eval
+# every 250). Do not change them for one arm. warmup_steps and grad_clip are the arm
+# workflow's defaults; check them against the composed reference config before a real run.
+#
+# text_route_only drops the structured-decoder tasks (alm_edit, scits_forecast, dream_expr)
+# from the mixture and renormalizes; this is a U2-only run, not the matched six-task plan.
+arm: u2_native
+regime: joint_6task_tulu3
+seed: 42
+windows: 5000
+accumulation: 4
+per_rank_batch: 1
+ranks: 6          # reference topology; one device simulates all six ranks in turn
+sample_every: microbatch
+learning_rate: 5.0e-05
+lr_connector: 1.0e-04
+weight_decay: 0.01
+scheduler_type: cosine
+warmup_steps: 10
+grad_clip: 1.0
+save_every: 500
+eval_every: 250
+dry_run: false
+output_dir: runs/u2_native
+manifest_path: data/split_manifest.json
+manifest_digest: REPLACE_WITH_MANIFEST_SHA256
+plan_digest: null   # fill in from `train_arm.py plan` to pin the schedule
+adapter: src.training.u2_arm_adapter:build_adapter
+provider: src.training.u2_arm_adapter:build_provider
+options:
+  device: xpu:0
+  text_route_only: true
+  backend_options: {}
+  example_loader: src.training.u2_example_store:make_loader
+  example_store:
+    rows_dir: data/u2_rows
+    features_dir: data/u2_features

@@ -84,6 +84,46 @@ through `options.row_reader` (a `module:callable`) or a JSONL file at `options.r
 and serves only frozen-manifest train ids. Text tasks only. Tests need
 `PRISM_NEMOTRON_CODE_DIR` and skip without it.
 
+## U2 production run on one device (slice 16g)
+
+`configs/u2_production.yaml` is the production-shaped `u2_native` config: the catalog budget
+(5000 windows, accumulation 4, batch 1, six reference ranks, lr 5e-5, connector lr 1e-4),
+`device: xpu:0`, and placeholders (relative paths, `REPLACE_WITH_MANIFEST_SHA256`) that make a
+run refuse to start until they are filled in. One device simulates the six reference ranks in
+turn, so a window is 24 forward/backward passes. `options.text_route_only: true` drops the
+structured-decoder tasks from the mixture and renormalizes it (`text_lm`, `alm_core`,
+`scits_qa`, `kegg_qa` at 0.10, 0.30, 0.30, 0.30); its plan digest differs from the matched
+six-task plan, so it is a U2-only run, not a benchmark cell.
+
+Example store (`src/training/u2_example_store.py`, `options.example_loader:
+src.training.u2_example_store:make_loader`, settings under `options.example_store`):
+
+    <rows_dir>/<task>.jsonl          {"example_id","task","system","user","answer","features"}
+    <features_dir>/<task>/<hex>.pt   floating [N, 768] tensor (torch.save), <hex> = ID digits
+
+The loader serves only training IDs of the pinned manifest, and every training ID of every
+text-route task must have a row (checked at construction). A missing, duplicated or relabelled
+row, a held-out or structured-task ID and a missing or malformed feature file are errors.
+Check the store without a model:
+
+    python -m src.training.u2_example_store --config configs/u2_production.yaml [--features]
+
+Environment (the backend's asset locations and pins, one variable per option, read when the
+config leaves the option unset): `PRISM_U2_*` as listed in `src/backends/u2_options.py`
+(`ASSET_ENV`). Commands, per seed (42, 43, 44):
+
+    python tools/train_arm.py plan --config configs/u2_production.yaml --seed 42 \
+        --output-dir runs/u2_native_s42
+    python tools/train_arm.py run --config configs/u2_production.yaml --seed 42 \
+        --output-dir runs/u2_native_s42
+    python tools/train_arm.py run --config configs/u2_production.yaml --seed 42 \
+        --output-dir runs/u2_native_s42 --resume runs/u2_native_s42/checkpoints/step-000500
+
+Checkpoints are written every `save_every` windows; a resume verifies the identity, config,
+plan and manifest digests and replays a partly run window whole. The projector only learns
+from examples that carry features; rows without them take the v1 text path and give the
+projector no gradient.
+
 ## Not in this slice
 
 - Structured decoders (`alm_edit`, `scits_forecast`, `dream_expr`) in the U2 and Nemotron arms.

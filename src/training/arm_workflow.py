@@ -1035,6 +1035,18 @@ def _budget_fields() -> dict[str, Any]:
     )
 
 
+def _text_route_mixture(config: WorkflowConfig) -> dict[str, Any] | None:
+    """Return the text-route-only mixture when ``options.text_route_only`` is true."""
+    flag = dict(config.options).get("text_route_only", False)
+    if type(flag) is not bool:
+        raise WorkflowError("options.text_route_only must be true or false")
+    if not flag:
+        return None
+    from src.training.u2_example_store import text_route_mixture
+
+    return text_route_mixture(bplan.load_mixture(), config.regime)
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """Run ``run``, ``plan`` or ``verify-trace``; return the process exit code."""
     import argparse
@@ -1066,14 +1078,15 @@ def main(argv: Sequence[str] | None = None) -> int:
             print(f"PASS trace matches plan {plan.digest[:16]}")
             return 0
         config = _config_from_args(args)
+        mixture = _text_route_mixture(config)
         if args.command == "plan":
             manifest = load_manifest(config)
-            plan = build_plan(config, manifest)
+            plan = build_plan(config, manifest, mixture=mixture)
             out = Path(config.output_dir)
             _write_json(out / PLAN_FILE, json.loads(plan.to_json()))
             print(canonical_json({"plan_digest": plan.digest, "manifest_digest": manifest.digest}))
             return 0
-        result = train(config, resume=args.resume)
+        result = train(config, resume=args.resume, mixture=mixture)
         print(
             canonical_json(
                 {
