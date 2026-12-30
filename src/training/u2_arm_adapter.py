@@ -66,6 +66,7 @@ _ALLOWED_OPTIONS = frozenset(
         "example_loader",
         "example_store",
         "text_route_only",
+        "text_stream",
     }
 )
 
@@ -148,15 +149,50 @@ def _resolve_callable(reference: str) -> Callable[..., Any]:
     return getattr(importlib.import_module(module_name), attribute)  # type: ignore[no-any-return]
 
 
-def build_provider(config: aw.WorkflowConfig) -> U2ExampleProvider:
+class _StreamRoutedProvider:
+    """Serve the text-stream tasks from the Tulu 3 stream, the rest from the ID loader."""
+
+    def __init__(self, stream: Any, fallback: U2ExampleProvider | None) -> None:
+        self._stream = stream
+        self._fallback = fallback
+
+    def load(self, record: ScheduleRecord) -> Mapping[str, Any]:
+        _require_text_task(record.source)
+        if record.source in self._stream.tasks:
+            return check_example(self._stream.load(record))
+        if self._fallback is None:
+            raise U2ArmError(
+                f"task {record.source!r} is not served by options.text_stream and no "
+                "options.example_loader is set"
+            )
+        return self._fallback.load(record)
+
+
+def build_provider(config: aw.WorkflowConfig) -> U2ExampleProvider | _StreamRoutedProvider:
     """Provider factory: ``options['example_loader']`` is a ``module:callable`` loader factory.
 
-    The factory takes the config and returns ``loader(example_id, task) -> mapping``.
+    The factory takes the config and returns ``loader(example_id, task) -> mapping``. With
+    ``options['text_stream']`` the ``text_lm`` task is read from the native Tulu 3 parquet
+    rows (``src.data.tulu3_u2_stream``) and ``example_loader`` is only needed for the other
+    text-route tasks.
     """
-    reference = dict(config.options).get("example_loader")
-    if not isinstance(reference, str):
+    options = dict(config.options)
+    reference = options.get("example_loader")
+    fallback = None
+    if isinstance(reference, str):
+        fallback = U2ExampleProvider(_resolve_callable(reference)(config))
+    stream_options = options.get("text_stream")
+    if stream_options is not None:
+        from src.data import tulu3_u2_stream as ts
+
+        try:
+            stream = ts.stream_from_options(stream_options, config)
+        except ValueError as exc:
+            raise U2ArmError(str(exc)) from exc
+        return _StreamRoutedProvider(stream, fallback)
+    if fallback is None:
         raise U2ArmError("options['example_loader'] (module:callable) is required")
-    return U2ExampleProvider(_resolve_callable(reference)(config))
+    return fallback
 
 
 # --------------------------------------------------------------------------------------------

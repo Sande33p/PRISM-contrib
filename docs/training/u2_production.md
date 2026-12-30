@@ -70,6 +70,41 @@ with the expected digest and covers the scope's tasks with a ready train
 partition. Build that manifest once with `tools/build_split_manifest.py` (see
 `docs/diffusion/split-manifest.md`); that is the full content check.
 
+### Tulu 3 text rows for the arm trainer
+
+The `text_lm` task can read the same parquet rows as the autoregressive path, with no new
+on-disk format and no per-example IDs. Set, in the `u2_train` options:
+
+```yaml
+options:
+  text_stream:
+    root: <PRISM_TULU3_ROOT>     # optional; defaults to the PRISM_TULU3_ROOT variable
+    tasks: [text_lm]             # default
+    eval_fraction: 0.01          # same hash split as the autoregressive reader
+    max_chars: 2500              # optional, conservative stand-in for the 768-position cap
+    trace_dir: <dir>             # optional; default <output_dir>/stream_trace
+```
+
+`src/data/tulu3_u2_stream.py` subclasses `Tulu3ParquetDataset`: same shard selection, same
+rank and worker striding, same eval split, same row order. It yields `{system, user,
+answer}` strings (the last assistant turn is the answer, leading system turns are the
+system text, earlier turns are folded into the user text as `User:` / `Assistant:` blocks)
+and U2's own codec renders and tokenizes them. Rows are skipped when the autoregressive
+reader skips them for a reason other than OLMo token count (no or empty assistant turn,
+malformed message, crystal marker), and also when no user text is left, a reserved U2
+marker appears, or `max_chars` is exceeded. Overlong rows within `max_chars` still fail
+in U2's compile step.
+
+The schedule plan still fixes windows, microbatches, lanes and augmentation seeds; the
+content of each planned `text_lm` slot is the next row of that reference rank's stream
+(rank = `lane % ranks`). The trace therefore carries the plan's IDs, which say nothing
+about content. Per rank, `u2_stream_rank<r>.jsonl` logs window, microbatch, lane, stream
+position, epoch, a content fingerprint and a running chain hash, so two arms can be
+compared by content. Lost compared with ID lookup: replay by ID and a check that two arms
+saw the same IDs. Resume restarts each stream deterministically from the logged count and
+needs that file from the same `trace_dir`. A stream that runs out starts a new epoch. The
+other text-route tasks still need `options.example_loader`.
+
 ## 2. Environment
 
 Build the shared venv once, on Aurora, from the checked-in lockfile:
