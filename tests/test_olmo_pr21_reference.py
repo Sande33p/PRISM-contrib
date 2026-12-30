@@ -1082,6 +1082,203 @@ def test_a_bracketed_host_outside_a_public_url_is_a_site_location(resolution, va
     assert json.loads(held.private_record()["composed_config_json"])["note"] == note
 
 
+# PRI-160 (round q). The privacy matrix's sentinel path: 'zq7' is in each of its
+# segments and in no placeholder, so a public record holding 'zq7' holds part
+# of it ('<private-path>' holds the word 'private', so that word cannot tell).
+SENTINEL = "/zq7site/zq7private/zq7run"
+# Authorities that are not public: user info before a bracketed host that is
+# not an IPv6 address (SF-160-1), with its bracket closed or not, and a host
+# name that runs into '=~' or '&~' (SF-160-2).
+NOT_PUBLIC_AUTHORITIES = (
+    "user@[1:2]",
+    "user:pass@[192.0.2.1]",
+    "user@[v1.x]",
+    "user@[fe80::1%eth0]",
+    "[1:2]",
+    "[192.0.2.1]",
+    "[v1.x]",
+    "[fe80::1%eth0]",
+    "user@[1:2",
+    "user:pass@[2001:db8::1",
+    "[v1.x",
+    "example.org=~",
+    "example.org&~",
+    "user@example.org=~",
+    "user:pass@example.org:8443&~",
+)
+# Each authority under each scheme, and under none: only the scheme is left,
+# and the rest of the token is a site path as a whole, so as an
+# ${oc.env:VAR,default} default it is <site-default>.
+AUTHORITY_LEAKS = tuple(
+    (f"{scheme}//{authority}{SENTINEL}", f"{scheme}<private-path>", "<site-default>")
+    for authority in NOT_PUBLIC_AUTHORITIES
+    for scheme in ("http:", "https:", "HTTPS:", "file:", "s3:", "")
+)
+# The operator's other leaks and round p's query and fragment cases, with the
+# export and the ${oc.env:VAR,default} default's export written out.
+OTHER_LEAKS = (
+    # A bracket inside a location does not end it; one at its end that it did
+    # not open is given back.
+    ("x=/zq7site/a]/zq7private/zq7run", "x=<private-path>", "x=<private-path>"),
+    ("x=/zq7site/a)/zq7private/zq7run", "x=<private-path>", "x=<private-path>"),
+    ("x=/zq7site/a}/zq7private/zq7run", "x=<private-path>", "x=<private-path>"),
+    ("x=/(zq7site)/zq7private/zq7run", "x=<private-path>", "x=<private-path>"),
+    (
+        "[/zq7site/a,/zq7site/b]",
+        "[<private-path>,<private-path>]",
+        "[<private-path>,<private-path>]",
+    ),
+    ("f(/zq7site/zq7private/zq7run)", "f(<private-path>)", "f(<private-path>)"),
+    ("{k: /zq7site/zq7private/zq7run}", "{k: <private-path>}", "{k: <private-path>}"),
+    (
+        "https://example.org/a=/zq7site/a]/zq7private/zq7run",
+        "https://example.org/a=<private-path>",
+        "https://example.org/a=<private-path>",
+    ),
+    (
+        "https://example.org/a?x=[/zq7site/a]/zq7private/zq7run]",
+        "https://example.org/a?x=[<private-path>]",
+        "https://example.org/a?x=[<private-path>]",
+    ),
+    # A valid IPv6 host is public only after http or https.
+    ("file://user@[::1]/zq7site/zq7private/zq7run", "file:<private-path>", "<site-default>"),
+    ("s3://user@[2001:db8::1]:8443" + SENTINEL, "s3:<private-path>", "<site-default>"),
+    ("//user@[::1]/zq7site/zq7private/zq7run", "<private-path>", "<site-default>"),
+    # A URL in a public URL's path, its authority not public.
+    (
+        "https://example.org/web/https://user@[1:2]" + SENTINEL,
+        "https://example.org/web/https:<private-path>",
+        "https://example.org/web/https:<private-path>",
+    ),
+    # A JSON escape in a host name must be a letter or digit ('\u003d' is '=').
+    ("https://example.org\\u003d~" + SENTINEL, "https:<private-path>", "<site-default>"),
+)
+# Round p's locations in a public URL's path, query and fragment.
+EXAMPLE_URL = "https://example.org/a"
+URL_LEAKS = tuple(
+    (f"{EXAMPLE_URL}{after}{lead}{SENTINEL[1:]}", f"{EXAMPLE_URL}{after}<private-path>")
+    for after, leads in (("=", ("/", "~/")), ("?", ("/", "//")), ("#", ("///", "~/")))
+    for lead in leads
+) + tuple(
+    (f"{EXAMPLE_URL}{after}{SENTINEL}", f"{EXAMPLE_URL}{after}<private-path>")
+    for after in ("?ok=1&", "#a=b&", "?&")
+)
+PRIVACY_MATRIX = (
+    AUTHORITY_LEAKS + OTHER_LEAKS + tuple((value, out, out) for value, out in URL_LEAKS)
+)
+
+
+def _published_as(value: str, shown: str, env_default: str) -> dict:
+    """Check that ``value`` is published as ``shown`` in every context; return the record.
+
+    The contexts: a ``wandb.entity`` override (the extras, the CLI and the
+    config), a config leaf, a nested config leaf, JSON held in a config string
+    and an ``${oc.env:VAR,default}`` default, which is published with
+    ``env_default``. The private record keeps them all exactly.
+    """
+    note = {
+        "whole": value,
+        "nested": {"a": [{"b": f"dir={value}"}]},
+        "json": json.dumps({"inner": {"url": value}}),
+        "env": f"${{oc.env:PRISM_X,{value}}}",
+    }
+    held = _holding(_resolve(extra_overrides=(f"wandb.entity='{value}'",)), note)
+    public = held.public_record()
+    ref.check_publishable(public)
+    assert public["extra_overrides"] == [f"wandb.entity='{shown}'"]
+    assert public["hydra_cli"][-1] == f"wandb.entity='{shown}'"
+    config = json.loads(public["public_config_json"])
+    assert config["wandb"]["entity"] == shown
+    published = config["note"]
+    assert json.loads(published.pop("json")) == {"inner": {"url": shown}}
+    assert published == {
+        "whole": shown,
+        "nested": {"a": [{"b": f"dir={shown}"}]},
+        "env": f"${{oc.env:PRISM_X,{env_default}}}",
+    }
+    private = held.private_record()
+    assert private["extra_overrides"] == [f"wandb.entity='{value}'"]
+    assert private["hydra_cli"][-1] == f"wandb.entity='{value}'"
+    exact = json.loads(private["composed_config_json"])
+    assert (exact["wandb"]["entity"], exact["note"]) == (value, note)
+    return public
+
+
+def _refused_raw(value: str) -> None:
+    """The publication gate refuses ``value`` unredacted wherever it is, never naming it."""
+    for record, where in _unsanitized_records(value):
+        with pytest.raises(ref.OlmoPr21PublicationError, match=where) as caught:
+            ref.check_publishable(record)
+        assert "zq7" not in str(caught.value), record
+
+
+@pytest.mark.parametrize(("value", "shown", "env_default"), PRIVACY_MATRIX)
+def test_no_part_of_a_site_location_reaches_the_public_record(value, shown, env_default):
+    # SF-160-1 and SF-160-2: a location runs to the end of its token, and an
+    # authority that is not public leaves only the scheme. The rest of PRI-160's
+    # and the operator's leaks and round p's query and fragment cases are here too.
+    assert "zq7" in value
+    public = _published_as(value, shown, env_default)
+    assert "zq7" not in json.dumps(public)
+    _refused_raw(value)
+
+
+# PRI-160 (round q): values the gate passes raw and that are published unchanged
+# in every context. '&' and '~' are ordinary characters in a public URL's path
+# (SF-160-3), and so is a doubled slash; the placeholders are public.
+PUBLIC_VALUES = (
+    "https://example.org/a&/b",
+    "https://example.org/a&//b",
+    "https://example.org/a&~/b",
+    "https://example.org/a//b",
+    "https://example.org/~user/x",
+    "https://example.org:8443/a?x=1&y=2#top",
+    "https://user:pass@example.org:8443/a",
+    "https://user:pa%3Ass@example.org:8443/a",
+    "HTTPS://Example.ORG/A",
+    "https://example.org./path",
+    "https://bücher.example/a",
+    "http://192.0.2.1:8080/a",
+    "https://[2001:db8::1]:8443/a",
+    "https://[fe80::1%25eth0]:8443/a",
+    "HTTPS://user:pass@[FE80::1%25ETH0]:8443/A",
+    "https://user:pass@[::ffff:192.0.2.1]:8443/a//b?x=1#top",
+    "https://example.org/web/https://example.org/a",
+    "(https://example.org)",
+    "<https://example.org>",
+    "<private-path>",
+    "https:<private-path>",
+    "file:<private-path>",
+    "[<private-path>,<private-path>]",
+    "<site-default>",
+    SNAPSHOT_PLACEHOLDER,
+)
+
+
+@pytest.mark.parametrize("value", PUBLIC_VALUES)
+def test_a_public_value_is_published_unchanged_in_every_context(value):
+    ref.check_publishable({"value": value, "after": [f"x={value}", f"a,{value}", f"see {value}"]})
+    _published_as(value, value, value)
+
+
+@pytest.mark.parametrize(
+    ("value", "shown"),
+    [
+        # SF-160-3: '&' is ordinary in a public URL's path and starts a location
+        # in its query or fragment; '=' and ':' start one in either.
+        (f"{EXAMPLE_URL}&/b?ok=1&{SENTINEL}", f"{EXAMPLE_URL}&/b?ok=1&<private-path>"),
+        (f"{EXAMPLE_URL}&//b#a=b&~{SENTINEL}", f"{EXAMPLE_URL}&//b#a=b&<private-path>"),
+        (f"{EXAMPLE_URL}&~/b?c={SENTINEL}", f"{EXAMPLE_URL}&~/b?c=<private-path>"),
+        (f"{EXAMPLE_URL}//b/c={SENTINEL}", f"{EXAMPLE_URL}//b/c=<private-path>"),
+        (f"{EXAMPLE_URL}/~user/x:{SENTINEL}", f"{EXAMPLE_URL}/~user/x:<private-path>"),
+    ],
+)
+def test_a_separator_starts_a_location_only_where_its_url_component_allows(value, shown):
+    public = _published_as(value, shown, shown)
+    assert "zq7" not in json.dumps(public)
+    _refused_raw(value)
+
+
 def _compose(overrides) -> dict:
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
