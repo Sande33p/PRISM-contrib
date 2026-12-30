@@ -181,7 +181,7 @@ def ui():
         ({"backend_contract_version": 1.0}, ValueError),
         ({"backend_contract_version": None}, ValueError),
         ({"backend": "u2_reference"}, NotImplementedError),
-        ({"backend": "u2_native"}, NotImplementedError),
+        ({"backend": "u2_native", "backbone_id": "fixture/backbone"}, ValueError),
     ],
 )
 @pytest.mark.parametrize("consumer", ["api", "evaluator", "ui"])
@@ -297,7 +297,8 @@ def test_evaluator_retains_missing_backbone_error(tmp_path, evaluator):
     "fields, error",
     [
         ({"backend": "u2_reference"}, NotImplementedError),
-        ({"backend": "u2_native"}, NotImplementedError),
+        ({"backend": "u2_native", "backbone_id": "fixture/backbone"}, ValueError),
+        ({"backend": "u2_native", "backbone_id": None}, ValueError),
         ({"backend": "unknown"}, ValueError),
         ({"backend_contract_version": "1"}, ValueError),
         ({"backend": "local_ar", "backbone_id": None}, ValueError),
