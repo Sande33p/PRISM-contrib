@@ -442,6 +442,12 @@ class ModelConfig:
                 self.backend_options,
                 contract_version=self.backend_contract_version,
             )
+            # For a factory backend this config object accepts a missing preset
+            # id (None) on purpose: a config can be built before its preset is
+            # known (src/train.py maps a null model.preset to None). Model
+            # construction refuses it (UnifiedTransformer._build_execution_backend:
+            # "requires a preset id"). Only a present but blank or non-string id
+            # is refused here.
             if self.backend_preset is not None and (
                 not isinstance(self.backend_preset, str) or not self.backend_preset.strip()
             ):

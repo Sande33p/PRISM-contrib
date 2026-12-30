@@ -56,7 +56,7 @@ from src.backends.u2_native import (
     prepare_native_batch,
 )
 from src.backends.u2_options import ASSET_ENV, ASSET_OPTIONS, OPTION_NAMES, U2NativeOptions
-from src.backends.u2_preflight import U2PreflightRequirements
+from src.backends.u2_preflight import U2PreflightReport, U2PreflightRequirements
 from src.backends.u2_reference import U2ReferenceAdapter
 from src.backends.u2_text_renderer import RenderedTextPrompt
 from src.backends.u2_text_runtime import LocalModelSpec
@@ -907,7 +907,7 @@ class LoaderStages:
             ),
             read=self.read,
         )
-        self.report = SimpleNamespace(require_metadata=self.require_metadata)
+        self.report = SimpleNamespace(require_metadata=self.require_metadata, vocab_size=VOCAB)
         identity = SimpleNamespace(tokenizer_digest=OTHER_DIGEST)
         self.bound = SimpleNamespace(spec=SimpleNamespace(identity=identity))
         for name in (
@@ -1202,6 +1202,290 @@ def test_manifest_symlinks_are_refused(tmp_path, monkeypatch):
     with pytest.raises(U2AssetError, match=f"^{re.escape(prefix)}"):
         u2_adapter._load_assets(dataclasses.replace(options, source_manifest=str(link)), CPU)
     assert stages.events == []
+
+
+# Malformed manifest entries against the real v1 verifiers: each is refused with
+# its stage named and no weight load, never as an escaping AttributeError.
+
+ASSET_STAGE = "u2_native asset verification failed: "
+IMPORTED_STAGE = "u2_native imported-source verification failed: "
+SYNTHETIC_TOKENIZER = b'{"model": {"vocab": {}}}\n'
+FIRST_SOURCE, *_, LAST_SOURCE = u2_checkpoint.SOURCE_HASHES
+
+
+def tokenizer_item(**changes):
+    """The checkpoint-manifest item of the synthetic ``nvidia/tokenizer.json``."""
+    item = {
+        "path": "nvidia/tokenizer.json",
+        "bytes": len(SYNTHETIC_TOKENIZER),
+        "sha256": hashlib.sha256(SYNTHETIC_TOKENIZER).hexdigest(),
+    }
+    return {**item, **changes}
+
+
+def checkpoint_assets(tmp_path, files, **fields):
+    """Pin a checkpoint manifest that passes v1's identity gate over ``tmp_path/nvidia``."""
+    (tmp_path / "nvidia").mkdir()
+    (tmp_path / "nvidia" / "tokenizer.json").write_bytes(SYNTHETIC_TOKENIZER)
+    payload = {
+        "schema": 1,
+        "repository": "internlm/InternLumina-U2",
+        "revision": u2_checkpoint.CHECKPOINT_REVISION,
+        "files": files,
+        **fields,
+    }
+    return pinned(tmp_path / "assets.json", payload)
+
+
+def trust_manifest(changes=None, *, first=None):
+    """The source trust manifest: the six pinned entries in v1's order, some replaced.
+
+    ``first`` holds extra entries placed before the pinned ones.
+    """
+    files = dict(first or {})
+    for name, digest in u2_checkpoint.SOURCE_HASHES.items():
+        files[name] = (changes or {}).get(name, {"sha256": digest})
+    return {"source_revision": u2_checkpoint.SOURCE_REVISION, "files": files}
+
+
+def not_an_object(where, key, kind):
+    return f"{where}[{key!r}] is {kind}, not a JSON object"
+
+
+def causes(error):
+    """The types of a refusal and of every exception behind it."""
+    kinds = []
+    while error is not None:
+        kinds.append(type(error))
+        error = error.__cause__ or error.__context__
+    return kinds
+
+
+def escapes(error):
+    """True if an AttributeError, TypeError or KeyError is behind a refusal."""
+    return any(issubclass(kind, (AttributeError, TypeError, KeyError)) for kind in causes(error))
+
+
+CHECKPOINT_ENTRIES = {
+    # v1 calls .get on each item (u2_checkpoint.py:265): these escaped it.
+    "null": ([None], not_an_object("asset manifest files", 0, "null")),
+    "string": (["nvidia/tokenizer.json"], not_an_object("asset manifest files", 0, "a string")),
+    "number": ([7], not_an_object("asset manifest files", 0, "a number")),
+    "boolean": ([True], not_an_object("asset manifest files", 0, "a boolean")),
+    "array": ([[]], not_an_object("asset manifest files", 0, "an array")),
+    "after-a-good-item": (
+        [tokenizer_item(), None],
+        not_an_object("asset manifest files", 1, "null"),
+    ),
+    # v1 names these itself; the adapter leaves them to it.
+    "path-not-a-string": ([tokenizer_item(path=7)], "manifest path lacks exact variant prefix"),
+    "sha256-not-a-string": (
+        [tokenizer_item(sha256=7)],
+        "original artifact identity mismatch: tokenizer.json",
+    ),
+    "bytes-a-string": (
+        [tokenizer_item(bytes=str(len(SYNTHETIC_TOKENIZER)))],
+        "missing or invalid artifact: tokenizer.json",
+    ),
+    "bytes-a-boolean": (
+        [tokenizer_item(bytes=True)],
+        "missing or invalid artifact: tokenizer.json",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", tuple(CHECKPOINT_ENTRIES))
+def test_malformed_checkpoint_entries_are_refused_by_stage_with_the_real_verifier(
+    case, tmp_path, monkeypatch
+):
+    files, message = CHECKPOINT_ENTRIES[case]
+    _, assets_sha = checkpoint_assets(tmp_path, files)
+    stages = LoaderStages(monkeypatch, real=("checkpoint",))
+    options = manifest_options(tmp_path, asset_manifest_sha256=assets_sha)
+    with pytest.raises(U2AssetError, match=f"^{re.escape(ASSET_STAGE + message)}$") as info:
+        u2_adapter._load_assets(options, CPU)
+    assert stages.names()[:2] == ["verify_manifest:source", "require_import_runtime"]
+    assert stages.names().count("load_checkpoint") == 0
+    assert not escapes(info.value)
+
+
+SOURCE_ENTRIES = {
+    # v1 calls .get on the six pinned entries in order, then on each entry whose
+    # file exists (u2_checkpoint.py:296, :308): these escaped it.
+    "first-null": (
+        trust_manifest({FIRST_SOURCE: None}),
+        not_an_object("imported-source manifest files", FIRST_SOURCE, "null"),
+    ),
+    "first-string": (
+        trust_manifest({FIRST_SOURCE: u2_checkpoint.SOURCE_HASHES[FIRST_SOURCE]}),
+        not_an_object("imported-source manifest files", FIRST_SOURCE, "a string"),
+    ),
+    "last-number": (
+        trust_manifest({LAST_SOURCE: 7}),
+        not_an_object("imported-source manifest files", LAST_SOURCE, "a number"),
+    ),
+    "last-array": (
+        trust_manifest({LAST_SOURCE: []}),
+        not_an_object("imported-source manifest files", LAST_SOURCE, "an array"),
+    ),
+    "extra-null": (
+        trust_manifest(first={"notes.txt": None}),
+        not_an_object("imported-source manifest files", "notes.txt", "null"),
+    ),
+    # v1 names a digest that is not a string itself.
+    "sha256-not-a-string": (
+        trust_manifest({FIRST_SOURCE: {"sha256": 7}}),
+        "source manifest does not preserve six pinned files",
+    ),
+}
+
+
+@pytest.mark.parametrize("case", tuple(SOURCE_ENTRIES))
+def test_malformed_source_entries_are_refused_by_stage_with_the_real_verifier(
+    case, tmp_path, monkeypatch
+):
+    trust, message = SOURCE_ENTRIES[case]
+    (tmp_path / "source").mkdir()
+    (tmp_path / "source" / "notes.txt").write_bytes(b"synthetic notes\n")
+    stages = LoaderStages(monkeypatch, real=("source",))
+    with pytest.raises(U2AssetError, match=f"^{re.escape(IMPORTED_STAGE + message)}$") as info:
+        u2_adapter._load_assets(manifest_options(tmp_path, trust=trust), CPU)
+    assert stages.names() in ([], ["verify_manifest:source"])
+    assert stages.names().count("load_checkpoint") == 0
+    assert not escapes(info.value)
+
+
+DEEP_JSON = b"[" * 100_000 + b"]" * 100_000
+DEEP_REFUSALS = {
+    "source_manifest": "u2_native option 'source_manifest' is not strict JSON: ",
+    "imported_source_manifest": "u2_native option 'imported_source_manifest' is not strict JSON: ",
+    "asset_manifest": ASSET_STAGE + "asset manifest is not strict JSON: ",
+}
+
+
+@pytest.mark.parametrize("name", tuple(DEEP_REFUSALS))
+def test_manifests_nested_past_the_parser_limit_are_refused_by_name(name, tmp_path, monkeypatch):
+    # JSON nesting past the recursion limit: v1's parser (u2_checkpoint.py:152)
+    # and the adapter's strict parser raise RecursionError, not ValueError.
+    path, sha = pinned(tmp_path / "deep.json", DEEP_JSON)
+    (tmp_path / "nvidia").mkdir()
+    stages = LoaderStages(monkeypatch, real=("checkpoint",))
+    options = manifest_options(tmp_path, **{name: path, f"{name}_sha256": sha})
+    with pytest.raises(U2AssetError, match=f"^{re.escape(DEEP_REFUSALS[name])}") as info:
+        u2_adapter._load_assets(options, CPU)
+    assert RecursionError in causes(info.value) and not escapes(info.value)
+    assert stages.names().count("load_checkpoint") == 0
+
+
+def test_well_formed_manifests_pass_the_real_verifiers_and_load_once(tmp_path, monkeypatch):
+    code = b"# synthetic pinned source\n"
+    (tmp_path / "source" / "models").mkdir(parents=True)
+    (tmp_path / "source" / "models" / "u2.py").write_bytes(code)
+    code_sha = hashlib.sha256(code).hexdigest()
+    # One synthetic pinned source file stands in for the six real ones.
+    monkeypatch.setattr(u2_checkpoint, "SOURCE_HASHES", {"models/u2.py": code_sha})
+    trust = {
+        "source_revision": u2_checkpoint.SOURCE_REVISION,
+        "files": {"models/u2.py": {"sha256": code_sha, "bytes": len(code)}},
+    }
+    config = b'{"vocab_size": 64}\n'
+    git_blob = hashlib.sha1(b"blob %d\0" % len(config) + config).hexdigest()
+    # v1 accepts a null sha256 beside a matching git blob, so the adapter must too.
+    config_item = {
+        "path": "nvidia/config.json",
+        "bytes": len(config),
+        "sha256": None,
+        "git_blob_sha1": git_blob,
+    }
+    total = len(SYNTHETIC_TOKENIZER) + len(config)
+    _, assets_sha = checkpoint_assets(tmp_path, [tokenizer_item(), config_item], total_bytes=total)
+    (tmp_path / "nvidia" / "config.json").write_bytes(config)
+    stages = LoaderStages(monkeypatch, real=("source", "checkpoint"))
+    options = manifest_options(tmp_path, trust=trust, asset_manifest_sha256=assets_sha)
+    loaded = u2_adapter._load_assets(options, CPU)
+    assert stages.names() == [
+        "verify_manifest:source",
+        "require_import_runtime",
+        "verify_manifest:checkpoint",
+        "tokenizer_digest",
+        "preflight_u2",
+        "require_metadata",
+        "load_checkpoint",
+    ]
+    assert stages.events[3] == ("tokenizer_digest", {"tokenizer.json": SYNTHETIC_TOKENIZER})
+    assert stages.events[4][3].artifact_hashes == {
+        "tokenizer.json": hashlib.sha256(SYNTHETIC_TOKENIZER).hexdigest(),
+        "config.json": hashlib.sha256(config).hexdigest(),
+    }
+    _, files, source, *_ = stages.events[6]
+    assert type(files) is type(source) is u2_checkpoint.VerifiedFiles
+    assert dict(files.files["config.json"]) == {
+        "bytes": len(config),
+        "sha256": hashlib.sha256(config).hexdigest(),
+        "git_blob_sha1": git_blob,
+        "verified_original": "git_blob_sha1",
+    }
+    assert source.files["models/u2.py"]["sha256"] == code_sha
+    assert (loaded.bound, loaded.model_id, loaded.revision) == (
+        stages.bound,
+        "internlm/InternLumina-U2:nvidia",
+        u2_checkpoint.CHECKPOINT_REVISION,
+    )
+
+
+# The vocabulary the verified config gives is compared before any weight loads.
+
+VOCAB_REFUSAL = (
+    "u2_native options differ from the verified checkpoint metadata: option 'vocab_size' is "
+)
+
+
+def complete_report(vocab_size):
+    """A complete preflight report whose verified config.json gives ``vocab_size``."""
+    return U2PreflightReport(
+        source_revision=u2_checkpoint.SOURCE_REVISION,
+        source_verified=True,
+        files=(),
+        required_artifacts=(),
+        available_artifacts=(),
+        missing=(),
+        incompatible=(),
+        tokenizer_digest=DIGEST,
+        vocab_size=vocab_size,
+        max_position_embeddings=768,
+        dtype="bfloat16",
+        split_layout="split_candidate",
+        package_versions=(),
+        metadata_complete=True,
+    )
+
+
+def test_a_vocabulary_option_the_verified_config_contradicts_is_refused_before_loading(
+    tmp_path, monkeypatch
+):
+    stages = LoaderStages(monkeypatch)
+    message = VOCAB_REFUSAL + "65, its config.json has 64"
+    with pytest.raises(U2AssetError, match=f"^{re.escape(message)}$"):
+        u2_adapter._load_assets(manifest_options(tmp_path, vocab_size=65), CPU)
+    assert stages.names()[-2:] == ["preflight_u2", "require_metadata"]
+    assert stages.names().count("load_checkpoint") == 0
+    # A real complete report: the toy's 64 against the 157184 of U2's config.
+    stages = LoaderStages(monkeypatch)
+    stages.report = complete_report(157184)
+    message = VOCAB_REFUSAL + "64, its config.json has 157184"
+    with pytest.raises(U2AssetError, match=f"^{re.escape(message)}$"):
+        u2_adapter._load_assets(manifest_options(tmp_path), CPU)
+    assert stages.names()[-1] == "preflight_u2"
+    assert stages.names().count("load_checkpoint") == 0
+
+
+def test_a_vocabulary_option_the_verified_config_confirms_loads_once(tmp_path, monkeypatch):
+    stages = LoaderStages(monkeypatch)
+    stages.report = complete_report(VOCAB)
+    loaded = u2_adapter._load_assets(manifest_options(tmp_path), CPU)
+    assert stages.names()[-2:] == ["preflight_u2", "load_checkpoint"]
+    assert stages.names().count("load_checkpoint") == 1
+    assert stages.events[-1][-1] is stages.report and loaded.bound is stages.bound
 
 
 # The backend: identity checks, identity record, module shell and codec.

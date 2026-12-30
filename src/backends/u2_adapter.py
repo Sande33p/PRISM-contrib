@@ -30,7 +30,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from collections.abc import Iterator, Mapping, Sequence
+from collections.abc import Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -141,8 +141,13 @@ def _no_constant(value: str) -> Any:
     raise ValueError(f"nonfinite JSON: {value}")
 
 
-def _pinned_json(path: Path, expected_sha256: str, name: str) -> Any:
-    """Read one bounded manifest, check its pinned SHA256 and parse it strictly."""
+def _strict_json(raw: bytes) -> Any:
+    """Parse JSON with no duplicate keys and no NaN or infinite constants."""
+    return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_no_constant)
+
+
+def _pinned_bytes(path: Path, expected_sha256: str, name: str) -> bytes:
+    """Read one bounded manifest and check its pinned SHA256."""
     label = f"u2_native option {name!r}"
     try:
         local = safe_path(path.parent, path.name)
@@ -156,14 +161,40 @@ def _pinned_json(path: Path, expected_sha256: str, name: str) -> Any:
         raise U2AssetError(f"{label} could not be read: {exc}") from exc
     if hashlib.sha256(raw).hexdigest() != expected_sha256:
         raise U2AssetError(f"{label} does not match its pinned SHA256")
+    return raw
+
+
+def _pinned_json(path: Path, expected_sha256: str, name: str) -> Any:
+    """Read one bounded manifest, check its pinned SHA256 and parse it strictly."""
+    raw = _pinned_bytes(path, expected_sha256, name)
     try:
-        return json.loads(raw, object_pairs_hook=_unique_pairs, parse_constant=_no_constant)
-    except (UnicodeError, ValueError) as exc:
-        raise U2AssetError(f"{label} is not strict JSON: {exc}") from exc
+        return _strict_json(raw)
+    except (UnicodeError, ValueError, RecursionError) as exc:
+        # RecursionError: nesting deeper than the JSON parser's recursion limit.
+        raise U2AssetError(f"u2_native option {name!r} is not strict JSON: {exc}") from exc
+
+
+# The JSON type names of parsed values, for refusals of malformed entries.
+_JSON_KINDS = {
+    type(None): "null",
+    bool: "a boolean",
+    int: "a number",
+    float: "a number",
+    str: "a string",
+    list: "an array",
+}
+
+
+def _require_objects(entries: Iterable[tuple[object, object]], where: str) -> None:
+    """Raise ValueError naming the first manifest entry that is not a JSON object."""
+    for key, entry in entries:
+        if not isinstance(entry, dict):
+            kind = _JSON_KINDS.get(type(entry), type(entry).__name__)
+            raise ValueError(f"{where}[{key!r}] is {kind}, not a JSON object")
 
 
 def _check_source_manifests(options: U2NativeOptions) -> None:
-    """Refuse unpinned or swapped source manifests before anything loads.
+    """Refuse unpinned, swapped or malformed source manifests before anything loads.
 
     ``source_manifest`` is the six-entry preflight list that ``preflight_u2``
     reads; ``imported_source_manifest`` is the trust manifest (an object with
@@ -189,6 +220,44 @@ def _check_source_manifests(options: U2NativeOptions) -> None:
             "u2_native option 'imported_source_manifest' must be the imported-source trust "
             "manifest (a JSON object with a files object), not the six-entry preflight list"
         )
+    # verify_manifest(kind="source") calls ``.get`` on the entries it reads, so an
+    # entry that is not a JSON object would escape it as AttributeError instead of
+    # a named refusal. It accepts no such entry, and it still verifies the rest.
+    with _stage("imported-source verification"):
+        _require_objects(imported["files"].items(), "imported-source manifest files")
+
+
+def _check_checkpoint_items(options: U2NativeOptions) -> None:
+    """Refuse the checkpoint-manifest shapes that the v1 verifier cannot name.
+
+    ``verify_manifest(kind="checkpoint")`` calls ``.get`` on every ``files``
+    item, so an item that is not a JSON object escapes it as AttributeError,
+    and JSON nested past the parser's recursion limit escapes as
+    RecursionError. This reads the manifest with ``_pinned_json``'s bound and
+    pin and refuses those two shapes with a ValueError, which the caller's
+    stage names. Everything else is left to ``verify_manifest``, which keeps
+    the final say: if this read, the pin or the strict parse fails, it refuses
+    the file with its own message.
+
+    Both reads are pinned to the same SHA256, so v1 parses exactly the bytes
+    checked here, and a file swapped between the reads fails v1's own pin
+    check with a named error. Only a file that fails this read and is then
+    replaced by a pinned one before v1 reads it reaches v1 unchecked.
+    """
+    path = Path(_given(options.asset_manifest, "asset_manifest"))
+    expected_sha256 = _given(options.asset_manifest_sha256, "asset_manifest_sha256")
+    try:
+        raw = _pinned_bytes(path, expected_sha256, "asset_manifest")
+    except U2AssetError:
+        return
+    try:
+        data = _strict_json(raw)
+    except RecursionError as exc:
+        raise ValueError(f"asset manifest is not strict JSON: {exc}") from exc
+    except (UnicodeError, ValueError):
+        return
+    if isinstance(data, dict) and isinstance(data.get("files"), list):
+        _require_objects(enumerate(data["files"]), "asset manifest files")
 
 
 @dataclass(frozen=True, eq=False)
@@ -203,7 +272,11 @@ class _Loaded:
 
 
 def _load_assets(options: U2NativeOptions, device: torch.device) -> _Loaded:
-    """Verify and strict-load the pinned assets in the v1 engtest and parity order."""
+    """Verify and strict-load the pinned assets in the v1 engtest and parity order.
+
+    Malformed manifest entries, and a ``vocab_size`` option that contradicts
+    the verified config, are refused before any weight loads.
+    """
     _check_source_manifests(options)
     source_root = Path(_given(options.source_root, "source_root"))
     checkpoint_root = Path(_given(options.checkpoint_root, "checkpoint_root"))
@@ -222,6 +295,7 @@ def _load_assets(options: U2NativeOptions, device: torch.device) -> _Loaded:
         if not backend.is_available() or device.index >= backend.device_count():
             raise UnsupportedRuntimeError("selected indexed device unavailable; no fallback")
     with _stage("asset verification"):
+        _check_checkpoint_items(options)
         files = verify_manifest(
             checkpoint_root,
             Path(_given(options.asset_manifest, "asset_manifest")),
@@ -250,6 +324,17 @@ def _load_assets(options: U2NativeOptions, device: torch.device) -> _Loaded:
             source_manifest=Path(_given(options.source_manifest, "source_manifest")),
         )
         report.require_metadata()
+    # The vocabulary is known before any weight loads: preflight read it from
+    # config.json after checking that file's SHA256 against the verified asset
+    # manifest, and the strict loader builds the model from that config. So a
+    # contradictory option is refused here; U2Backend still checks the loaded
+    # identity. The mask, BOA and EOA IDs are compared only after loading: the
+    # report carries no token IDs.
+    if options.vocab_size != report.vocab_size:
+        raise U2AssetError(
+            f"u2_native options differ from the verified checkpoint metadata: option "
+            f"'vocab_size' is {options.vocab_size}, its config.json has {report.vocab_size}"
+        )
     with _stage("checkpoint load"):
         bound, _generator = load_checkpoint(
             files, source, device=device, dtype=torch.bfloat16, preflight=report
