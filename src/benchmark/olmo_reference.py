@@ -155,35 +155,58 @@ _LOADER_SUFFIXES: Final = (".safetensors", ".bin", ".pt", ".pth", ".ckpt", ".ggu
 # ``${oc.env:VAR,default}``: the variable name is public; an absolute default is
 # a site path.
 _ENV_DEFAULT: Final = re.compile(r"\$\{oc\.env:([A-Za-z_][A-Za-z0-9_]*),([^{}]*)\}")
-# A location: an absolute or home-relative path, with any number of leading
-# slashes, that starts a string or follows a separator, up to the next
-# separator. ':' is a separator, so a URI's scheme stays outside the match:
-# 'file:///x' matches '///x' and 's3://b/k' matches '//b/k'. '?', '#' and '&'
-# are separators too, so a location can start a URL's query or fragment, or
-# follow a 'key=value&' in it. After two or more slashes a bracketed host may
-# come first ('file://[::1]/x', '//[::1]/x'). Every location is a site path; a
-# public URL (``_PUBLIC_URL``) is matched before it and is not one.
-_LOCATION: Final = re.compile(
-    r"(?:^|(?<=[\s=,:;'\"(\[{?#&]))~?"
-    r"(?:/+[^\s,;'\"(){}\[\]/]|//+\[[^\s/\[\]]*\])[^\s,;'\"(){}\[\]]*"
-)
+# A token ends at whitespace, ',', ';' or a quote, and so does a location.
+_TOKEN_END: Final = re.compile(r"[\s,;'\"]")
+# The start of a location: '/' or '~/' at the start of the string or after a
+# separator. A location is an absolute or home-relative path with any number of
+# leading slashes, and it runs to the end of its token (``_location_end``):
+# brackets, '=', '&', '?', '#', '@' and ':' inside it do not end it, so no part
+# of the token after its start goes unexamined. ':' is a separator, so a URI's
+# scheme stays outside: 'file:///x' gives '///x', 's3://b/k' gives '//b/k' and
+# 'file://user@[::1]/x' gives '//user@[::1]/x'. '?', '#' and '&' are
+# separators too, so a location can start a URL's query or fragment, or follow
+# a 'key=value&' in it. Every location is a site path; a public URL
+# (``_PUBLIC_URL``) is matched before it and is not one.
+_LOCATION: Final = re.compile(r"(?:^|(?<=[\s,;'\"=:(\[{?#&]))~?/")
+# The start of a location inside a public URL's path: after '=' or ':' only.
+# '&' is an ordinary path character there ('/a&/b'), and so is '~'
+# ('/~user/x'); a doubled slash is part of the path ('/a//b').
+_PATH_LOCATION: Final = re.compile(r"(?<=[=:])~?/")
+# A location's leading '~' and slashes; a location needs something after them.
+_LOCATION_LEAD: Final = re.compile(r"~?/+")
 # A public URL: 'http' or 'https' in any letter case, with no letter, digit or
 # '+.-' before it (that would make it part of another scheme), then '//', an
-# authority and a path. The authority is optional user info, a host name, an
-# IPv4 address or a bracketed IPv6 address (``_is_public_host``; an RFC 6874
-# zone is written '%25<zone>'), then an optional port. It must end where a
-# path, query, fragment or separator starts, so 'https:///x' and
-# 'https://user@/x' are not public URLs. Only the scheme, authority and path
-# are public: the query and fragment are scanned like the text around the URL.
+# authority and a path. The authority is optional user info (it cannot hold a
+# '/', so it cannot hide a location), then a host: a plain name (letters and
+# digits, Unicode ones included, '.', '-' and '_'; no '%', so no
+# percent-encoded name; in JSON text a non-ASCII letter is a '\uXXXX' escape,
+# one backslash per level of JSON, and ``_is_public_host`` checks that each
+# escape is a letter or digit), an IPv4 address or a bracketed IPv6 address
+# (``_is_public_host``; an RFC 6874 zone is written '%25<zone>'), then an
+# optional numeric port. The authority must end where a path, query or
+# fragment starts, at a bracket or '<>', at the end of a token or of the
+# string. Anything else after the host ('=', '&', '~', '!', ...) makes the URL
+# not public, and from its '//' on the token is a location, so 'https:///x',
+# 'https://user@/x' and 'https://example.org=~/x' are not public URLs. Only the
+# scheme, authority and path are public: the query and fragment are scanned
+# like the text around the URL.
 _PUBLIC_URL: Final = (
     r"(?<![A-Za-z0-9+.\-])(?i:https?)://"
     r"(?:[^\s/?#\[\]@,;'\"(){}]*@)?"
-    r"(?:\[(?P<ipv6>[0-9A-Fa-f:.]+(?:%25[A-Za-z0-9._~\-]+)?)\]|[^\s/?#\[\]@,;'\"(){}:]+)"
-    r"(?::[0-9]*)?(?=[/?#\s,;'\"(){}\[\]]|\Z)"
+    r"(?:\[(?P<ipv6>[0-9A-Fa-f:.]+(?:%25[A-Za-z0-9._~\-]+)?)\]"
+    r"|(?P<name>(?:[\w.\-]|\\+u[0-9A-Fa-f]{4})+))"
+    r"(?::[0-9]*)?(?=[/?#()\[\]{}<>\s,;'\"]|\Z)"
     r"(?P<path>/[^\s?#,;'\"(){}\[\]]*)?"
 )
-# Public URLs and locations, a URL tried first wherever one starts.
+# Public URLs and locations, a URL tried first wherever one starts: in free
+# text and a URL's query or fragment (``_SCAN``), and in a URL's path
+# (``_SCAN_PATH``).
 _SCAN: Final = re.compile(f"(?P<url>{_PUBLIC_URL})|{_LOCATION.pattern}")
+_SCAN_PATH: Final = re.compile(f"(?P<url>{_PUBLIC_URL})|{_PATH_LOCATION.pattern}")
+# The bracket a location may give back at its end when it did not open it.
+_OPENS: Final = MappingProxyType({")": "(", "]": "[", "}": "{"})
+# A JSON '\uXXXX' escape in a host name, at any level of JSON.
+_HOST_ESCAPE: Final = re.compile(r"\\+u([0-9A-Fa-f]{4})")
 # A URI scheme at the start of a ``${oc.env:VAR,default}`` default.
 _SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 
@@ -1993,14 +2016,18 @@ def check_publishable(record: Any, *, private_roots: Iterable[str] = ()) -> None
 
     Every key and string is checked, and a string that holds JSON is parsed and
     checked too. An absolute or home-relative path is rejected, with any number
-    of leading slashes and whatever URI scheme precedes it (``file:``, ``s3:``);
-    only the scheme, authority and path of an ``http`` or ``https`` URL are
-    public, a bracketed IPv6 host included. Its query and fragment are checked
-    like any other text. The check fails closed: a doubled slash anywhere
-    outside a public URL's scheme, authority and path is rejected even where
-    no path starts, and so is any occurrence of a private root: this
-    checkout, the home directory and ``private_roots``. The error names where
-    the path is, never the path.
+    of leading slashes and whatever URI scheme precedes it (``file:``, ``s3:``),
+    and it runs to the end of its token, brackets included. Only the scheme,
+    authority and path of an ``http`` or ``https`` URL whose authority is a
+    plain host name, an IPv4 address or a bracketed IPv6 address, with
+    optional user info and port, are public; any other authority makes the
+    token a path from its ``//`` on. In a public URL's path another path
+    starts only after ``=`` or ``:``; its query and fragment are checked like
+    any other text, where ``?``, ``#`` and ``&`` start one too. The check fails
+    closed: a doubled slash anywhere outside a public URL's scheme, authority
+    and path is rejected even where no path starts, and so is any occurrence
+    of a private root: this checkout, the home directory and
+    ``private_roots``. The error names where the path is, never the path.
 
     Raises:
         OlmoPr21PublicationError: a private path is present.
@@ -2043,7 +2070,14 @@ def _is_private(text: str, roots: tuple[str, ...]) -> bool:
 
 
 def _is_public_host(url: re.Match[str]) -> bool:
-    """Whether a ``_PUBLIC_URL`` match's bracketed host, if it has one, is IPv6."""
+    """Whether a ``_PUBLIC_URL`` match's host is public.
+
+    A bracketed host must be an IPv6 address, and each JSON escape in a host
+    name must be a letter or digit (a non-ASCII one, as JSON text holds it).
+    """
+    name = url.group("name")
+    if name is not None:
+        return all(chr(int(code, 16)).isalnum() for code in _HOST_ESCAPE.findall(name))
     ipv6 = url.group("ipv6")
     if ipv6 is None:
         return True
@@ -2054,48 +2088,116 @@ def _is_public_host(url: re.Match[str]) -> bool:
     return True
 
 
-def _scan(
-    text: str, start: int, end: int
-) -> Iterator[tuple[re.Match[str] | None, tuple[int, int]]]:
-    """Yield each public URL and each location in ``text[start:end]``, left to right.
+def _location_end(text: str, start: int) -> int | None:
+    """Return where the location that starts at ``start`` ends, or None.
 
-    A public URL comes with its match, a location with ``None``. A URL whose
-    bracketed host is not an IPv6 address is not public: it is a location from
-    its ``//`` on.
+    A location runs to the end of its token (``_TOKEN_END``) whatever it holds,
+    brackets included, so no part of the token after its start goes unexamined.
+    Only the closing brackets at its very end that it did not open are given
+    back, so the brackets around it stay: '[/a,/b]' and 'f(/x)' keep theirs.
+    None if nothing is left after its leading '~' and slashes ('x=/', 'f(/)').
+    """
+    token = _TOKEN_END.search(text, start)
+    end = len(text) if token is None else token.start()
+    opened = dict.fromkeys(_OPENS.values(), 0)
+    unopened: set[int] = set()
+    for index in range(start, end):
+        char = text[index]
+        if char in opened:
+            opened[char] += 1
+        elif char in _OPENS:
+            if opened[_OPENS[char]]:
+                opened[_OPENS[char]] -= 1
+            else:
+                unopened.add(index)
+    while end - 1 in unopened:
+        end -= 1
+    lead = _LOCATION_LEAD.match(text, start)
+    return end if lead is not None and end > lead.end() else None
+
+
+def _url_location(url: re.Match[str]) -> tuple[int, int] | None:
+    """Return the span of the location a non-public URL match is, from its ``//`` on."""
+    start = url.start() + url.group(0).index("//")
+    end = _location_end(url.string, start)
+    return None if end is None else (start, end)
+
+
+def _path_location(text: str, start: int, end: int) -> tuple[int, int] | None:
+    """Return the span of the first location in a public URL's path, or None.
+
+    ``text[start:end]`` is the path. A location starts in it only after '='
+    or ':' (``_PATH_LOCATION``) and, like any other, runs to the end of its
+    token, past the end of the path. A public URL in the path is part of it,
+    and its own path is searched in turn; one whose host ``_is_public_host``
+    rejects is a location from its ``//`` on.
     """
     pos = start
-    while (match := _SCAN.search(text, pos, end)) is not None:
-        if match.group("url") is None or _is_public_host(match):
-            yield (None if match.group("url") is None else match), match.span()
+    while (match := _SCAN_PATH.search(text, pos, end)) is not None:
+        if match.group("url") is None:
+            location_end = _location_end(text, match.start())
+            if location_end is not None:
+                return match.start(), location_end
             pos = match.end()
+        elif _is_public_host(match):
+            pos = match.end() if match.group("path") is None else match.start("path")
+        else:
+            return _url_location(match)
+    return None
+
+
+def _scan(text: str) -> Iterator[tuple[re.Match[str] | None, tuple[int, int]]]:
+    """Yield each public URL and each location in ``text``, left to right.
+
+    A public URL comes with its match and the span of its scheme, authority and
+    path, cut short where a location starts in its path (``_path_location``);
+    a location comes with ``None`` and runs to the end of its token
+    (``_location_end``). The spans do not overlap. A URL whose host
+    ``_is_public_host`` rejects is not public: from its ``//`` on its token is
+    a location. Scanning goes on after each span, so a URL's query and
+    fragment are scanned like free text.
+    """
+    pos = 0
+    while (match := _SCAN.search(text, pos)) is not None:
+        if match.group("url") is not None and _is_public_host(match):
+            found = None
+            if match.group("path") is not None:
+                found = _path_location(text, *match.span("path"))
+            yield match, (match.start(), match.end() if found is None else found[0])
+            if found is not None:
+                yield None, found
+            pos = match.end() if found is None else found[1]
             continue
-        slashes = match.start() + match.group(0).index("//")
-        location = _LOCATION.match(text, slashes, end)
-        pos = match.end() if location is None else location.end()
-        yield None, (slashes, pos)
+        if match.group("url") is not None:
+            found = _url_location(match)
+        else:
+            location_end = _location_end(text, match.start())
+            found = None if location_end is None else (match.start(), location_end)
+        if found is not None:
+            yield None, found
+        pos = match.end() if found is None else found[1]
 
 
-def _site_paths(text: str, start: int = 0, end: int | None = None) -> Iterator[tuple[int, int]]:
-    """Yield the spans of the site paths in ``text[start:end]``, left to right.
+def _site_paths(text: str) -> Iterator[tuple[int, int]]:
+    """Yield the spans of the site paths in ``text``, left to right.
 
     A site path is any location outside a public URL's scheme, authority and
-    path. A URL's query and fragment are not public, so a path that starts in
-    them (``?/x``, ``#//x``, ``?a=1&~/x``) is found like any other. Its path is
-    searched too, so a location after a separator in it (``/a=/x``) is found,
-    but a doubled slash in it (``/a//b``) is part of the public path.
+    path, to the end of its token. A URL's query and fragment are not public,
+    so a path that starts in them (``?/x``, ``#//x``, ``?a=1&~/x``) is found
+    like any other. In its path a location starts only after '=' or ':'
+    (``/a=/x``); '&', '~' and a doubled slash are part of the public path
+    there (``/a&/b``, ``/~user/x``, ``/a//b``).
     """
-    for url, span in _scan(text, start, len(text) if end is None else end):
+    for url, span in _scan(text):
         if url is None:
             yield span
-        elif url.group("path") is not None:
-            yield from _site_paths(text, *url.span("path"))
 
 
 def _outside_public_urls(text: str) -> str:
     """Return ``text`` with every public URL's scheme, authority and path cut out."""
     kept: list[str] = []
     last = 0
-    for url, (start, end) in _scan(text, 0, len(text)):
+    for url, (start, end) in _scan(text):
         if url is not None:
             kept.append(text[last:start])
             last = end
@@ -2144,10 +2246,14 @@ def _redact_text(text: str, named: Mapping[str, str]) -> str:
     ``${oc.env:VAR,<default>}`` default that is a site path as a whole becomes
     ``<site-default>``, keeping the variable name, and any other site path
     becomes ``<private-path>``. A site path is an absolute or home-relative
-    path with any number of leading slashes; a URI scheme before it stays
-    (``file:<private-path>``, ``s3:<private-path>``). The scheme, authority and
-    path of an ``http`` or ``https`` URL are public and kept; a site path in
-    its query or fragment is not.
+    path with any number of leading slashes, to the end of its token; a URI
+    scheme before it stays (``file:<private-path>``, ``s3:<private-path>``).
+    The scheme, authority and path of an ``http`` or ``https`` URL with a
+    public authority are public and kept; a site path in its query or
+    fragment is not, and a URL with any other authority keeps only its scheme
+    (``https:<private-path>``). The publication gate finds the same
+    site paths, so whatever this leaves passes it unless a doubled slash
+    outside a public URL is left.
     """
     for value, placeholder in named.items():
         text = text.replace(value, placeholder)
