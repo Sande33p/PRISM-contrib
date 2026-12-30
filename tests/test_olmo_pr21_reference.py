@@ -1738,6 +1738,173 @@ def test_each_escape_in_a_host_is_judged_on_its_own_run(text, decoded, runs, pub
     _exported(tuple(texts), public=public)
 
 
+# PRI-177, PRI-178 and PRI-179 (round v): the sentinel with every slash written
+# as a JSON escape, so no location starts at a literal slash: '\/' puts a
+# backslash before it and '\u002f' or '\u002F' holds none.
+ESCAPED_SLASHES = {"solidus": "\\/", "lower": "\\u002f", "upper": "\\u002F"}
+
+
+def _escaped_forms(text: str) -> dict[str, str]:
+    """``text`` in a bare JSON string, an object, that object held as a JSON string
+    in another one, and json.dumps of the string and of the object at levels 1 to 3."""
+    forms = {"string": f'"{text}"', "object": '{"u": "' + text + '"}'}
+    forms["nested"] = json.dumps({"note": forms["object"]})
+    as_string, as_object = forms["string"], forms["object"]
+    for level in (1, 2, 3):
+        as_string, as_object = json.dumps(as_string), json.dumps({"u": as_object})
+        forms[f"string-{level}"], forms[f"object-{level}"] = as_string, as_object
+    return forms
+
+
+ESCAPED_FORMS = tuple(_escaped_forms(SENTINEL))
+
+
+def _decodings(text: str) -> list[str]:
+    """``text`` and each value json.loads reads from it in turn, an object's one value."""
+    values = [text]
+    while True:
+        try:
+            value = json.loads(values[-1])
+        except ValueError:
+            return values
+        if isinstance(value, dict):
+            (value,) = value.values()
+        values.append(value)
+
+
+@pytest.mark.parametrize("form", ESCAPED_FORMS)
+@pytest.mark.parametrize("spelling", ESCAPED_SLASHES)
+def test_an_escaped_sentinel_reaches_no_public_field_in_any_form(spelling, form):
+    # SF-177-1, SF-178-1 and SF-179-1: the text, each value json.loads reads
+    # from it and prose around it are refused alike, the private roots hold the
+    # decoded path, and as a wandb.entity override no part of the sentinel is
+    # in the extras, the CLI or the config, each of which still reads back to
+    # the placeholder. The private record keeps the override exactly.
+    text = _escaped_forms(SENTINEL.replace("/", ESCAPED_SLASHES[spelling]))[form]
+    decodings = _decodings(text)
+    assert SENTINEL not in text and decodings[-1] == SENTINEL
+    checked = (*decodings, f"see {text} now")
+    assert [_passes_the_gate(item) for item in checked] == [False] * len(checked)
+    extra = f"wandb.entity='{text}'"
+    resolved = _resolve(extra_overrides=(extra,))
+    private = resolved.private_record()
+    assert private["extra_overrides"] == [extra] and private["hydra_cli"][-1] == extra
+    assert json.loads(private["composed_config_json"])["wandb"]["entity"] == text
+    assert SENTINEL in ref._private_roots(private)
+    public = resolved.public_record()
+    ref.check_publishable(public)
+    _no_sentinel(public)
+    for item in (public["extra_overrides"][0], public["hydra_cli"][-1]):
+        assert item.startswith("wandb.entity='") and item.endswith("'")
+        assert _decodings(item[len("wandb.entity='") : -1])[-1] == "<private-path>"
+    entity = json.loads(public["public_config_json"])["wandb"]["entity"]
+    assert _decodings(entity)[-1] == "<private-path>"
+
+
+@pytest.mark.parametrize("spelling", ESCAPED_SLASHES)
+def test_an_unquoted_escaped_override_is_redacted(spelling):
+    # The unquoted key=value form, which Hydra composes as it is written.
+    encoded = SENTINEL.replace("/", ESCAPED_SLASHES[spelling])
+    decoded = json.loads(f'"{encoded}"')
+    assert decoded == SENTINEL
+    assert [_passes_the_gate(item) for item in (encoded, decoded)] == [False] * 2
+    extra = f"wandb.entity={encoded}"
+    resolved = _resolve(extra_overrides=(extra,))
+    private = resolved.private_record()
+    assert private["extra_overrides"] == [extra] and private["hydra_cli"][-1] == extra
+    assert json.loads(private["composed_config_json"])["wandb"]["entity"] == encoded
+    public = resolved.public_record()
+    shown = "wandb.entity=<private-path>"
+    assert public["extra_overrides"] == [shown] and public["hydra_cli"][-1] == shown
+    assert json.loads(public["public_config_json"])["wandb"]["entity"] == "<private-path>"
+    ref.check_publishable(public)
+    _no_sentinel(public)
+
+
+@pytest.mark.parametrize("form", ["string", "object", "string-2"])
+@pytest.mark.parametrize("spelling", ESCAPED_SLASHES)
+def test_an_escaped_location_the_sanitizer_misses_is_not_published(
+    monkeypatch, resolution, spelling, form
+):
+    # An override the redactor leaves as it is fails the public record, and
+    # only that override is named: the gate reads its escapes, and the private
+    # roots hold the sentinel both decoded and as it is spelled there.
+    text = _escaped_forms(SENTINEL.replace("/", ESCAPED_SLASHES[spelling]))[form]
+    redact = ref._redact_text
+    monkeypatch.setattr(
+        ref, "_redact_text", lambda value, named: value if text in value else redact(value, named)
+    )
+    held = dataclasses.replace(resolution, extra_overrides=(f"wandb.entity='{text}'",))
+    with pytest.raises(ref.OlmoPr21PublicationError, match=r"\$\.extra_overrides\[0\]") as caught:
+        held.public_record()
+    assert "launcher_cli" not in str(caught.value) and "zq7" not in str(caught.value)
+
+
+@pytest.mark.parametrize("spelling", ESCAPED_SLASHES)
+def test_a_private_root_is_refused_in_its_escaped_spelling(spelling):
+    # No location starts in 'run\/zq7site...', raw or decoded (its first slash
+    # follows a letter), so the private root alone refuses it, as it is
+    # decoded, in each form.
+    escaped = "run" + SENTINEL.replace("/", ESCAPED_SLASHES[spelling])
+    decoded = json.loads(f'"{escaped}"')
+    assert decoded == "run" + SENTINEL
+    for text in (escaped, decoded, json.dumps({"u": escaped}), f"see {escaped} now"):
+        with pytest.raises(ref.OlmoPr21PublicationError, match=r"\$\.value") as caught:
+            ref.check_publishable({"value": text}, private_roots=[SENTINEL])
+        assert "zq7" not in str(caught.value)
+
+
+# Controls: public URLs whose slashes are JSON escapes, with a host escape or
+# not. Decoded or not, in every form, each is public and published unchanged.
+ESCAPED_PUBLIC_URLS = (
+    "https:\\/\\/example.org\\/a",
+    "https:\\u002f\\u002fexample.org\\u002fa",
+    "https:\\u002F\\u002Fexample.org\\u002Fa",
+    "https://ex\\u00fcmple.org/a\\/a",
+    "https:\\/\\/ex\\u00fcmple.org\\u002fa",
+)
+
+
+@pytest.mark.parametrize("value", ESCAPED_PUBLIC_URLS)
+def test_a_public_url_with_escaped_slashes_stays_public(value):
+    decoded = json.loads(f'"{value}"')
+    assert decoded in ("https://example.org/a", "https://exümple.org/a", "https://exümple.org/a/a")
+    texts = (*_forms(value), decoded, *_escaped_forms(value).values())
+    assert [_passes_the_gate(text) for text in texts] == [True] * len(texts)
+    _published_as(value, value, value)
+    _exported(_forms(value), public=True)
+
+
+@pytest.mark.parametrize("past", [False, True], ids=["within", "past"])
+def test_escapes_past_the_decoding_limit_are_refused_not_published(past):
+    # Each level of '\u005cu005c...' decodes one escape to a backslash that
+    # starts the next, so the slash after n of them starts a location only at
+    # level n + 1. Within the limit it is redacted; past it the gate cannot
+    # read it, so it refuses it raw and the public record is refused.
+    count = ref._MAX_JSON_LEVELS - (0 if past else 1)
+    text = "\\u005c" + "u005c" * (count - 1) + SENTINEL
+    value = text
+    for _ in range(count + 1):
+        value = json.loads(f'"{value}"')
+    assert value == SENTINEL
+    assert not _passes_the_gate(text)
+    extra = f"wandb.entity='{text}'"
+    resolved = _resolve(extra_overrides=(extra,))
+    private = resolved.private_record()
+    assert private["extra_overrides"] == [extra] and private["hydra_cli"][-1] == extra
+    if past:
+        where = r"\$\.extra_overrides\[0\]"
+        with pytest.raises(ref.OlmoPr21PublicationError, match=where) as caught:
+            resolved.public_record()
+        assert "zq7" not in str(caught.value)
+        return
+    public = resolved.public_record()
+    shown = "wandb.entity='<private-path>'"
+    assert public["extra_overrides"] == [shown] and public["hydra_cli"][-1] == shown
+    ref.check_publishable(public)
+    _no_sentinel(public)
+
+
 def _compose(overrides) -> dict:
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
