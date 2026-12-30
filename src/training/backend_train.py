@@ -77,6 +77,23 @@ class BackendTrainError(aw.WorkflowError):
 CountFn = Callable[[BackendBatch], Mapping[str, float]]
 
 
+def _accelerator_all_reduce(tensor: Tensor, *args: Any, **kwargs: Any) -> Any:
+    """Sum ``tensor`` across ranks, staging a CPU tensor on the accelerator the group needs.
+
+    The XPU (xccl/ccl) and NCCL groups have no CPU backend, so a CPU float64 vector (the
+    objective-reduction counts) is moved to the rank's device, summed, and copied back in place.
+    """
+    if tensor.device.type == "cpu" and dist.get_backend() not in ("gloo", "mpi"):
+        for name in ("xpu", "cuda"):
+            module = getattr(torch, name, None)
+            if module is not None and module.is_available():
+                staged = tensor.to(f"{name}:{module.current_device()}")
+                dist.all_reduce(staged, *args, **kwargs)
+                tensor.copy_(staged.cpu())
+                return None
+    return dist.all_reduce(tensor, *args, **kwargs)
+
+
 def u2_counts(batch: BackendBatch) -> dict[str, float]:
     """Return the supervised weight of one compiled U2 batch (one example, one pack).
 
@@ -675,7 +692,7 @@ def train_adapter_backend(
             world_size=world_size,
         )
         sync.broadcast_initial()
-        reduce: AllReduce = dist.all_reduce
+        reduce: AllReduce = _accelerator_all_reduce
         kwargs.update(
             local_ranks=[rank],
             all_reduce=reduce,

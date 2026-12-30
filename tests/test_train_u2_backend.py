@@ -371,3 +371,46 @@ def test_two_gloo_ranks_train_checkpoint_and_resume(tmp_path):
         root / "checkpoints" / "step-000003" / "state.pt", map_location="cpu", weights_only=False
     )
     _same(load(whole), load(resumed))
+
+
+def test_cpu_reduction_vector_is_staged_on_the_accelerator_when_the_group_has_no_cpu_backend(
+    monkeypatch,
+):
+    import types
+
+    calls = []
+
+    def fake_all_reduce(tensor, *args, **kwargs):
+        calls.append(tensor.device.type)
+        tensor.add_(tensor)
+
+    class FakeXpu:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_device():
+            return 0
+
+    real_to = torch.Tensor.to
+
+    def fake_to(self, *a, **k):
+        if a and isinstance(a[0], str) and a[0].startswith("xpu"):
+            return self.clone()
+        return real_to(self, *a, **k)
+
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(dist, "get_backend", lambda *a, **k: "xccl")
+    monkeypatch.setattr(torch, "xpu", types.SimpleNamespace(**vars(FakeXpu)), raising=False)
+    monkeypatch.setattr(torch.Tensor, "to", fake_to)
+    vector = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    bt._accelerator_all_reduce(vector)
+    assert calls == ["cpu"]  # the fake stage is a CPU clone, so the call ran once
+    assert vector.tolist() == [2.0, 4.0]
+
+    calls.clear()
+    monkeypatch.setattr(dist, "get_backend", lambda *a, **k: "gloo")
+    vector = torch.tensor([1.0], dtype=torch.float64)
+    bt._accelerator_all_reduce(vector)
+    assert vector.tolist() == [2.0]
