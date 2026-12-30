@@ -2,10 +2,12 @@
 
 Expected rows come from the fixture's separate ID table (``expected_ids``) and
 from native embeddings of a separately built tiny model, never from the
-backend under test. The sampler and the joint-SFT objective belong to other
-slices: the wiring tests put recording stand-ins in ``sys.modules`` and check
-the whole call. The tests that run the real modules skip as BLOCKED while
-those slices are not on this branch.
+backend under test. The sampler belongs to another slice: the generation
+wiring tests put a recording stand-in in ``sys.modules`` and check the whole
+call. Joint SFT runs on the S4b layout; its tests compare with the real
+objective module under the documented keyed corruption
+(``tests/nemotron_corruption_oracle.py``). The tests that run the real modules
+skip as BLOCKED while those slices are not on this branch.
 
 The pinned-template tests read the released ``chat_template.jinja`` from
 ``PRISM_NEMOTRON_CODE_DIR`` (never stored here) and check the layout against
@@ -29,12 +31,12 @@ from src.backends.execution import (
     BackendBatch,
     Example,
     GenerationOptions,
-    LossTerm,
     Observation,
     Prompt,
     Turn,
     combine_terms,
 )
+from tests import nemotron_corruption_oracle as keyed
 from tests.nemotron_text_fixture import (
     CHARACTERS,
     CHATML_TEMPLATE,
@@ -213,8 +215,9 @@ def test_unsupervised_examples_keep_the_closing_text_and_have_no_answer(tmp_path
     (sequence,) = batch.payload.sequences
     _assert_layout(sequence, pieces)
     assert batch.target_tokens == 0
-    (draw,) = batch.payload.draws
-    assert not bool(draw.masked.any())
+    # No target answer: nothing to corrupt, so there is no draw at all.
+    assert batch.payload.draws == (None,)
+    assert dict(batch.payload.corruption) == {}
 
 
 def test_plain_added_tokens_stay_in_user_text_but_not_in_assistant_text(tmp_path):
@@ -233,16 +236,17 @@ def test_plain_added_tokens_stay_in_user_text_but_not_in_assistant_text(tmp_path
         backend.compile([_chat_example(answer="<think>ok</think>yo")], mode="train", rng=rng)
 
 
-def _redraw(seed, answers, eps):
-    """Per example one U[0, 1) time, then one uniform per row, from a fresh generator."""
-    generator = torch.Generator().manual_seed(seed)
+def _redraw(rng_seed, keyed_answers, eps):
+    """The documented keyed rule: one batch seed, then one generator per answer."""
+    seed, after = keyed.batch_seed(rng_seed)
     found = []
-    for answer in answers:
-        time = torch.rand((), generator=generator, dtype=torch.float32)
-        keep = eps + (1.0 - eps) * time
-        uniforms = torch.rand(len(answer), generator=generator, dtype=torch.float32)
-        found.append((time, keep, (uniforms < keep) & torch.tensor(answer)))
-    return found, generator
+    for key, turn, answer in keyed_answers:
+        if not any(answer):
+            found.append(None)
+            continue
+        draw = keyed.answer_draw(seed, key, turn, sum(answer), eps)
+        found.append((draw.t, draw.p, keyed.sequence_mask(answer, draw)))
+    return found, after
 
 
 def test_masked_alignment_draws_one_time_per_example_and_masks_only_answer_rows(tmp_path):
@@ -260,37 +264,48 @@ def test_masked_alignment_draws_one_time_per_example_and_masks_only_answer_rows(
         _flatten([expected_ids("<s>", "<|im_start|>", "user\n", "no answer", "<|im_end|>", "\n")]),
     ]
     answers = [answer for _, answer, _ in layouts]
+    named = [
+        (example.example_id, 1, answer) for example, answer in zip(examples, answers, strict=True)
+    ]
 
     def partial(found):
         selected = int(found[0][2].sum())
         return 0 < selected < sum(answers[0])
 
-    seed = next(s for s in range(200) if partial(_redraw(s, answers, eps)[0]))
+    seed = next(s for s in range(200) if partial(_redraw(s, named, eps)[0]))
     rng = torch.Generator().manual_seed(seed)
     batch = backend.compile(examples, mode="train", rng=rng)
-    expected, oracle = _redraw(seed, answers, eps)
+    expected, oracle_rng = _redraw(seed, named, eps)
     draws = batch.payload.draws
     assert len(draws) == 3
-    for draw, (time, keep, selected) in zip(draws, expected, strict=True):
+    for draw, (time, keep, selected) in zip(draws[:2], expected[:2], strict=True):
         assert draw.t.dtype == draw.p.dtype == torch.float32
         assert draw.t.shape == draw.p.shape == ()
         assert torch.equal(draw.t, time)
         torch.testing.assert_close(draw.p, keep, rtol=1e-5, atol=1e-6)
         assert draw.masked.dtype == torch.bool
         assert torch.equal(draw.masked, selected)
-    assert not bool(draws[2].masked.any())
-    # Nothing else was drawn from the generator.
-    assert torch.equal(torch.rand(4, generator=rng), torch.rand(4, generator=oracle))
+    # The example without a target answer has no draw.
+    assert draws[2] is None and expected[2] is None
+    # Nothing but the one batch seed was drawn from the generator.
+    assert torch.equal(torch.rand(4, generator=rng), torch.rand(4, generator=oracle_rng))
     assert batch.target_tokens == sum(sum(answer) for answer in answers)
 
 
-def test_joint_sft_compile_draws_nothing(tmp_path):
-    backend = tiny_backend(tmp_path / "tokenizer", policy=JOINT_SFT)
+def test_joint_sft_compile_draws_one_batch_seed_and_keyed_corruption(tmp_path):
+    eps = 0.25
+    backend = tiny_backend(tmp_path / "tokenizer", policy=JOINT_SFT, eps=eps)
     rng = torch.Generator().manual_seed(5)
     batch = backend.compile([_chat_example()], mode="train", rng=rng)
     assert batch.payload.draws is None
-    fresh = torch.Generator().manual_seed(5)
-    assert torch.equal(torch.rand(4, generator=rng), torch.rand(4, generator=fresh))
+    _, answer, _ = _flatten(_chat_pieces(), 2)
+    seed, after = keyed.batch_seed(5)
+    assert batch.payload.seed == seed
+    draw = keyed.answer_draw(seed, "e", 1, sum(answer), eps)
+    (record,) = batch.payload.corruption.values()
+    assert record.t == float(draw.t) and record.p == float(draw.p)
+    assert record.masked == tuple(draw.chosen.tolist())
+    assert torch.equal(torch.rand(4, generator=rng), torch.rand(4, generator=after))
 
 
 @pytest.mark.parametrize(
@@ -514,103 +529,97 @@ def test_training_terms_reject_foreign_or_mismatched_batches(tmp_path):
 # -------------------------------------------------------- joint SFT wiring
 
 
-@dataclass(frozen=True, eq=False)
-class _JointSequence:
-    """Stand-in for the objective's ``JointSftSequence`` (same fields)."""
-
-    clean_embeds: torch.Tensor
-    target_ids: torch.Tensor
-    answer: torch.Tensor
-    positions: torch.Tensor | None
-
-
 @pytest.fixture
-def objective(monkeypatch):
-    """Install a recording stand-in for ``src.backends.nemotron_joint_sft``."""
-    record = SimpleNamespace(calls=[], make_terms=None)
+def encoded(monkeypatch):
+    """Record every ``encode_layout`` call (layout and input rows), then run it."""
+    from src.layout import nemotron as layout_module
 
-    def joint_sft_terms(model, sequences, **kwargs):
-        sequences = list(sequences)
-        record.calls.append((model, sequences, kwargs, torch.is_grad_enabled()))
-        return record.make_terms(sequences)
+    calls = []
+    original = layout_module.encode_layout
 
-    module = types.ModuleType(JOINT_SFT_MODULE)
-    module.JointSftSequence = _JointSequence
-    module.joint_sft_terms = joint_sft_terms
-    monkeypatch.setitem(sys.modules, JOINT_SFT_MODULE, module)
-    return record
+    def record(model, layout, rows):
+        calls.append((layout, rows.detach().clone()))
+        return original(model, layout, rows)
+
+    monkeypatch.setattr(layout_module, "encode_layout", record)
+    return calls
 
 
-def test_joint_sft_passes_clean_rows_and_settings_to_the_objective(tmp_path, objective):
+def test_joint_sft_terms_match_the_objective_under_the_keyed_corruption(tmp_path, encoded):
+    joint = _slice_module("nemotron_joint_sft", "C3")
+    from src.layout import nemotron as layout_module
+
+    eps = 0.002
     backend = tiny_backend(
-        tmp_path / "tokenizer", policy=JOINT_SFT, diffusion_coefficient=0.25, eps=0.002
+        tmp_path / "tokenizer", policy=JOINT_SFT, diffusion_coefficient=0.25, eps=eps
     )
     leaf = _rows(2, 6).requires_grad_()
     examples = [_chat_example("a", leaf), _chat_example("b", prompt="go", answer="ok")]
-    pieces = [_chat_pieces(leaf), _chat_pieces(prompt="go", answer="ok")]
-    weights = [
-        torch.linspace(-1.0, 1.0, len(_flatten(layout)[0]) * HIDDEN).reshape(-1, HIDDEN)
-        for layout in pieces
-    ]
-    returned = []
-
-    def make_terms(sequences):
-        first = sum((s.clean_embeds * w).sum() for s, w in zip(sequences, weights, strict=True))
-        second = sum(s.clean_embeds.square().sum() for s in sequences)
-        rows = torch.tensor([[0, 24], [1, 22]])
-        returned.extend(
-            (
-                LossTerm("nemotron_causal_ce", first, torch.tensor(2.0), 1.0, rows),
-                LossTerm("nemotron_block_diffusion", second, torch.tensor(4.0), 0.25, rows),
-            )
-        )
-        return tuple(returned)
-
-    objective.make_terms = make_terms
     rng = torch.Generator().manual_seed(21)
     batch = backend.compile(examples, mode="train", rng=rng)
+    seed, after = keyed.batch_seed(21)
+    assert batch.payload.seed == seed
     terms = backend.training_terms(batch, rng=rng)
-
+    # compile drew the one batch seed; training drew nothing.
+    assert torch.equal(rng.get_state(), after.get_state())
     assert isinstance(terms, tuple) and len(terms) == 2
-    assert terms[0] is returned[0] and terms[1] is returned[1]
-    ((model, sequences, kwargs, grad_enabled),) = objective.calls
-    assert model is backend.module
-    assert grad_enabled is True
-    assert kwargs.pop("generator") is rng
-    assert kwargs == {
-        "block_length": 4,
-        "mask_token_id": MASK,
-        "diffusion_coefficient": 0.25,
-        "eps": 0.002,
-    }
-    # Neither compile nor the wiring drew from the generator.
-    fresh = torch.Generator().manual_seed(21)
-    assert torch.equal(torch.rand(3, generator=rng), torch.rand(3, generator=fresh))
 
-    oracle = pristine_model()
-    assert len(sequences) == 2
-    for sequence, layout in zip(sequences, pieces, strict=True):
+    oracle = pristine_model().requires_grad_(False)
+    oracle_leaf = leaf.detach().clone().requires_grad_()
+    pieces = [_chat_pieces(oracle_leaf), _chat_pieces(prompt="go", answer="ok")]
+    sequences, records, masks = [], [], []
+    for example, layout in zip(examples, pieces, strict=True):
         ids, answer, _ = _flatten(layout, len(layout) - 1)
-        assert isinstance(sequence, _JointSequence)
-        assert sequence.clean_embeds.dtype == torch.float32
-        torch.testing.assert_close(
-            sequence.clean_embeds, _oracle_rows(oracle, layout), rtol=1e-5, atol=1e-6
+        sequences.append(
+            joint.JointSftSequence(
+                clean_embeds=embed_rows(oracle, *layout),
+                target_ids=torch.tensor(ids),
+                answer=torch.tensor(answer),
+                positions=torch.arange(len(ids)),
+            )
         )
-        assert sequence.target_ids.dtype == torch.long
-        assert sequence.target_ids.tolist() == ids
-        assert sequence.answer.dtype == torch.bool
-        assert sequence.answer.tolist() == answer
-        assert torch.equal(sequence.positions, torch.arange(len(ids)))
+        draw = keyed.answer_draw(seed, example.example_id, 1, sum(answer), eps)
+        masks.append(draw.chosen)
+        records.append(joint.BlockCorruption(draw.t, keyed.sequence_mask(answer, draw)))
+    expected = joint.joint_sft_terms(
+        oracle,
+        sequences,
+        block_length=4,
+        mask_token_id=MASK,
+        diffusion_coefficient=0.25,
+        eps=eps,
+        corruption=records,
+    )
+    for found, want in zip(terms, expected, strict=True):
+        assert found.name == want.name
+        assert found.coefficient == want.coefficient
+        assert torch.equal(found.rows, want.rows)
+        assert torch.equal(found.effective_weight, want.effective_weight)
+        torch.testing.assert_close(found.loss_sum, want.loss_sum, rtol=1e-5, atol=1e-6)
+
+    # One S4b joint SFT task per example; its clean rows are the native rows
+    # and its noisy rows hold the mask embedding exactly where the oracle masks.
+    assert len(encoded) == 2
+    mask_row = _oracle_rows(oracle, [[MASK]])[0]
+    for (part, rows), layout, chosen in zip(encoded, pieces, masks, strict=True):
+        assert part.mode == layout_module.JOINT_SFT
+        clean = [row for row in part.rows if row.kind != layout_module.NOISY]
+        noisy = [row for row in part.rows if row.kind == layout_module.NOISY]
+        native = _oracle_rows(oracle, layout)
+        assert rows.dtype == torch.float32 and rows.shape[0] == len(clean) + len(noisy)
+        torch.testing.assert_close(rows[: len(clean)], native, rtol=1e-5, atol=1e-6)
+        answer = native[-len(noisy) :]
+        for index, row in enumerate(noisy):
+            want = mask_row if bool(chosen[row.offset]) else answer[row.offset]
+            torch.testing.assert_close(rows[len(clean) + index], want, rtol=1e-5, atol=1e-6)
 
     combine_terms(terms).backward()
-    start, stop, _ = _flatten(pieces[0])[2][0]
-    # d/d leaf of first / 2 + 0.25 * second / 4 on the observation rows.
-    expected = weights[0][start:stop] / 2.0 + 0.25 * (2.0 * leaf.detach()) / 4.0
-    torch.testing.assert_close(leaf.grad, expected, rtol=1e-5, atol=1e-6)
+    combine_terms(expected).backward()
+    torch.testing.assert_close(leaf.grad, oracle_leaf.grad, rtol=1e-5, atol=1e-6)
     assert all(parameter.grad is None for parameter in backend.module.parameters())
 
 
-def test_joint_sft_needs_a_target_answer_in_every_example(tmp_path, objective):
+def test_joint_sft_needs_a_target_answer_in_every_example(tmp_path, encoded):
     backend = tiny_backend(tmp_path / "tokenizer", policy=JOINT_SFT)
     examples = [_chat_example("a"), Example("plain", (Turn("user", "hi"),))]
     batch = backend.compile(examples, mode="train", rng=torch.Generator().manual_seed(0))
@@ -619,7 +628,7 @@ def test_joint_sft_needs_a_target_answer_in_every_example(tmp_path, objective):
         ValueError, match="^example 'plain' has no target answer; nemotron_joint_sft needs one$"
     ):
         backend.training_terms(batch, rng=torch.Generator().manual_seed(1))
-    assert objective.calls == []
+    assert encoded == []
 
 
 # ------------------------------------------------------- generation wiring
@@ -1020,7 +1029,9 @@ def test_joint_sft_with_the_objective_module(tmp_path):
     batch = backend.compile(
         [_chat_example(rows=leaf)], mode="train", rng=torch.Generator().manual_seed(0)
     )
-    terms = backend.training_terms(batch, rng=torch.Generator().manual_seed(5))
+    rng = torch.Generator().manual_seed(5)
+    terms = backend.training_terms(batch, rng=rng)
+    assert torch.equal(rng.get_state(), torch.Generator().manual_seed(5).get_state())
     combine_terms(terms).backward()
 
     oracle = pristine_model().requires_grad_(False)
@@ -1033,6 +1044,9 @@ def test_joint_sft_with_the_objective_module(tmp_path):
         answer=torch.tensor(answer),
         positions=torch.arange(len(ids)),
     )
+    # The documented keyed rule: batch seed from compile's generator, example "e", turn 1.
+    seed, _ = keyed.batch_seed(0)
+    draw = keyed.answer_draw(seed, "e", 1, sum(answer), 0.002)
     expected = joint.joint_sft_terms(
         oracle,
         [sequence],
@@ -1040,7 +1054,7 @@ def test_joint_sft_with_the_objective_module(tmp_path):
         mask_token_id=MASK,
         diffusion_coefficient=0.25,
         eps=0.002,
-        generator=torch.Generator().manual_seed(5),
+        corruption=[joint.BlockCorruption(draw.t, keyed.sequence_mask(answer, draw))],
     )
     combine_terms(expected).backward()
 

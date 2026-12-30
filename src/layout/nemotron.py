@@ -84,7 +84,12 @@ Corruption. :func:`draw_corruption` draws each answer from its own generator,
 seeded by ``(seed, sample_id, turn_id)``, so packing, batching and order never
 change a draw. Like ``nemotron_joint_sft.sample_corruption`` it draws ``t``
 first and then one uniform per answer row, with ``p = (1 - eps) * t + eps``.
-These draws differ from M13's single-stream draws for the same seed.
+These draws differ from M13's single-stream draws for the same seed. With
+``keys`` (a stable name per sample ID, such as the example ID) the generator
+is seeded by ``(seed, key, turn_id)`` instead
+(:func:`keyed_corruption_seed`), so the draw does not depend on the integer
+sample ID a pack gave the sample either. The Nemotron adapter draws one batch
+seed per compile and passes its example IDs as the keys.
 
 Backward compatibility. For a single-turn, prefix-only conversation
 (observations before the text of the prompt turns and one final target
@@ -145,6 +150,7 @@ DEFAULT_MAX_MASK_BYTES = 64 * 1024 * 1024
 
 _KIND_CODE = {kind: index for index, kind in enumerate(ROW_KINDS)}
 _SEED_LABEL = "prism.layout.nemotron.corruption.v1"
+_KEYED_SEED_LABEL = "prism.layout.nemotron.corruption.keyed.v1"
 _CHUNK_ELEMENTS = 1 << 22
 
 SlotKey = tuple[int, int, int, str]
@@ -1131,16 +1137,64 @@ def corruption_seed(seed: int, sample_id: int, turn_id: int) -> int:
     return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big") & ((1 << 63) - 1)
 
 
+def keyed_corruption_seed(seed: int, key: str, turn_id: int) -> int:
+    """Return the generator seed of one answer named by a stable sample key.
+
+    The key is the caller's logical sample name (for example an example ID),
+    so the seed never depends on the integer sample ID a pack assigned.
+    """
+    _count(seed, "seed", minimum=0)
+    _count(turn_id, "turn_id", minimum=0)
+    if type(key) is not str or not key:
+        raise LayoutError(f"a sample key must be a nonempty string; got {key!r}")
+    text = f"{_KEYED_SEED_LABEL}:{seed}:{turn_id}:{key}"
+    return int.from_bytes(hashlib.sha256(text.encode()).digest()[:8], "big") & ((1 << 63) - 1)
+
+
+def _sample_keys(layout: NemotronLayout, keys: object) -> Mapping[int, str]:
+    if not isinstance(keys, Mapping):
+        raise LayoutError("keys must map sample IDs to stable sample keys")
+    samples = set(layout.sample_ids)
+    if set(keys) != samples:
+        raise LayoutError(
+            f"keys must name exactly the layout's samples {sorted(samples)}; "
+            f"got {sorted(keys, key=repr)}"
+        )
+    values = list(keys.values())
+    for value in values:
+        if type(value) is not str or not value:
+            raise LayoutError(f"a sample key must be a nonempty string; got {value!r}")
+    if len(set(values)) != len(values):
+        raise LayoutError("two samples share one key")
+    return keys
+
+
 def draw_corruption(
-    layout: NemotronLayout, *, seed: int, eps: float = DEFAULT_EPS
+    layout: NemotronLayout,
+    *,
+    seed: int,
+    eps: float = DEFAULT_EPS,
+    keys: Mapping[int, str] | None = None,
 ) -> dict[tuple[int, int], AnswerCorruption]:
     """Draw every answer's corruption from its own ``(seed, sample, turn)`` generator.
+
+    Args:
+        layout: An alignment or joint SFT layout.
+        seed: The batch seed (``>= 0``).
+        eps: Corruption floor: ``p = (1 - eps) * t + eps``.
+        keys: Optional stable key per sample ID. When given, each answer's
+            generator is seeded by ``(seed, key, turn)``
+            (:func:`keyed_corruption_seed`) instead of the integer sample ID,
+            so a sample draws the same flags whatever ID or pack position it
+            gets. It must name every sample of the layout, with distinct
+            nonempty keys.
 
     Returns:
         A mapping from ``(sample_id, turn_id)`` to its :class:`AnswerCorruption`.
 
     Raises:
-        LayoutError: for a layout without corruptible answers or a bad ``eps``.
+        LayoutError: for a layout without corruptible answers, a bad ``eps``
+            or bad ``keys``.
     """
     import torch
 
@@ -1148,11 +1202,17 @@ def draw_corruption(
         raise LayoutError(f"{layout.mode} layouts have no corruption")
     if isinstance(eps, bool) or not isinstance(eps, int | float) or not 0.0 <= eps < 1.0:
         raise LayoutError(f"eps must be a number in [0, 1); got {eps!r}")
+    named = None if keys is None else _sample_keys(layout, keys)
     draws: dict[tuple[int, int], AnswerCorruption] = {}
     for task in layout.tasks:
         for span in task.answers:
             generator = torch.Generator(device="cpu")
-            generator.manual_seed(corruption_seed(seed, span.sample_id, span.turn_id))
+            if named is None:
+                generator.manual_seed(corruption_seed(seed, span.sample_id, span.turn_id))
+            else:
+                generator.manual_seed(
+                    keyed_corruption_seed(seed, named[span.sample_id], span.turn_id)
+                )
             t = torch.rand((), generator=generator, dtype=torch.float32)
             p = (1 - eps) * t + eps
             chosen = torch.rand(span.length, generator=generator, dtype=torch.float32) < p
