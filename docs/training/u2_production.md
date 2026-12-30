@@ -172,6 +172,38 @@ the rows already consumed (the same `trace_dir` file is required). The SciTS his
 scale of the autoregressive transform are not part of a text-route row and are dropped.
 A stream that runs out starts a new epoch.
 
+### KEGG-only smoke run
+
+`PRISM-U2-PRODUCTION-KEGG-SMOKE` trains the library DNA projector on KEGG alone, the way
+BioReason stage 1 does (frozen backbone, frozen NT-2.5B encoder, KEGG only), but through the
+Route A trainer. The stream options live in `configs/u2_kegg_smoke.yaml` (regime
+`single_kegg_qa`, 10 windows, accumulation 2, save every 5, six ranks); the design points to
+it with `+u2_train.config` and sets `+training.max_dna_length=128` so the DNA encoder's slot
+size matches the stream.
+
+Set these in the submitting shell (the launcher forwards them to the job; the config holds
+`${...}` placeholders that the stream expands when it opens):
+
+- `PRISM_KEGG_ROOT`: `$PRISM_DATA_ROOT/dna_local_shards/kegg`
+- `PRISM_KEGG_DNA_TOKENIZER`: a local directory holding the NT tokenizer files
+- the `PRISM_U2_*` asset variables and the pinned split manifest named in the config
+  (`manifest_path`, and `manifest_digest`, a placeholder until filled in)
+
+```bash
+python tools/launch_aurora_unified.py --storage u2 --design PRISM-U2-PRODUCTION-KEGG-SMOKE \
+    --nodes 1 --queue debug --walltime 00:30:00 --project <project> --id u2-kegg-smoke \
+    --use-shared-venv --shared-hf-home <shared-hf-home> --cpus-per-task 8 \
+    --output-dir <run-dir>/u2-kegg-smoke --batch --dry-run --print-script
+```
+
+`max_dna_length` is 128: each span is exactly 128 NT tokens, so the two spans take 256 of the
+768 positions and 512 remain for text. DNA longer than that is truncated, not skipped. Rows
+are skipped only for text reasons (`max_chars` 1200, a reserved marker, malformed); the repo
+cannot say what fraction that is for the real shards, so read the `skipped` count in the
+`u2_stream_kegg_qa_rank<r>.jsonl` files after the run, and switch to `answer_only` if it is
+high. BioReason's 1024 per span cannot be used here (2048 > 768). A real submission still
+needs the approvals listed at the end of this document.
+
 ## 2. Environment
 
 Build the shared venv once, on Aurora, from the checked-in lockfile:

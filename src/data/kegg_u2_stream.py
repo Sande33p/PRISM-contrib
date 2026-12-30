@@ -31,6 +31,7 @@ by the padding; the dataset refuses a ``max_dna_length`` that leaves no room und
 
 from __future__ import annotations
 
+import os
 from collections import Counter
 from collections.abc import Callable, Iterator, Mapping
 from pathlib import Path
@@ -224,8 +225,11 @@ def factories_from_options(
     options: Mapping[str, Any], *, ranks: int
 ) -> dict[int, Callable[[], KeggU2Dataset]]:
     """Return one dataset factory per reference rank from ``native_streams.kegg_qa``."""
-    root = options.get("root")
-    tokenizer_path = options.get("dna_tokenizer")
+    # ``${VAR}`` in a path is read from the job environment, so a run config holds no path.
+    root = os.path.expandvars(options["root"]) if options.get("root") else None
+    tokenizer_path = (
+        os.path.expandvars(options["dna_tokenizer"]) if options.get("dna_tokenizer") else None
+    )
     if not root or not tokenizer_path or options.get("max_dna_length") is None:
         raise ValueError(
             "native_streams.kegg_qa.root, .dna_tokenizer and .max_dna_length are required"

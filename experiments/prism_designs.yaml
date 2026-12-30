@@ -1357,3 +1357,24 @@ experiments:
           training.max_steps: 20
           training.save_every_n_steps: 10
           training.eval_every_n_steps: 10
+
+      # KEGG-only smoke, mirroring BioReason stage 1 (frozen backbone, frozen NT encoder, only
+      # the DNA projector trains) through the Route A trainer. The run config holds the stream
+      # options; PRISM_KEGG_ROOT and PRISM_KEGG_DNA_TOKENIZER (a local NT tokenizer dir) are
+      # read from the job environment. Needs the frozen split manifest named in the config.
+      #   python tools/launch_aurora_unified.py --storage u2 --design PRISM-U2-PRODUCTION-KEGG-SMOKE \
+      #     --nodes 1 --batch --queue debug --walltime 00:30:00 --use-shared-venv --cpus-per-task 8 \
+      #     --dry-run --print-script
+      - id: PRISM-U2-PRODUCTION-KEGG-SMOKE
+        resources:
+          ngpus: 6
+          topology: "6xpu_aurora"
+          walltime: "00:30:00"
+        name: "KEGG-only U2 smoke: frozen backbone and NT encoder, DNA projector trains (1 node)"
+        overrides:
+          data.mixture_preset: "single_kegg_qa"
+          training.max_steps: 10
+          training.save_every_n_steps: 5
+          training.eval_every_n_steps: 10
+          "+training.max_dna_length": 128
+          "+u2_train.config": "configs/u2_kegg_smoke.yaml"
