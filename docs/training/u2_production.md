@@ -105,6 +105,73 @@ saw the same IDs. Resume restarts each stream deterministically from the logged 
 needs that file from the same `trace_dir`. A stream that runs out starts a new epoch. The
 other text-route tasks still need `options.example_loader`.
 
+### Modality rows (ALM core, SciTS QA, KEGG QA) for the arm trainer
+
+The three modality tasks read their native files the same way, with no new on-disk format and
+no per-example IDs. `src/data/modality_u2_streams.py` holds the shared stream (the Tulu 3
+stream's per-rank iteration, resume and sidecar logic), the router and the options parser; one
+module per task wraps the native reader (`alm_u2_stream.py`, `scits_u2_stream.py`,
+`kegg_u2_stream.py`). Rows carry raw `system` / `user` / `answer` text with the modality
+markers removed, and the modality input as a raw tensor in `observations` (never 768-wide
+features): `UnifiedTransformer.observation_records` then runs PRISM's library encoder and
+projector, as for the autoregressive arm. Set it next to or instead of `text_stream`, in the
+`u2_train` options (`backend_train` path only; `u2_arm_adapter` carries 768-wide features and
+refuses `native_streams`):
+
+```yaml
+options:
+  native_streams:
+    alm_core:
+      alm_root: <dir>              # the ALM shard tree
+      orb_cache: <dir>             # the matching cached node features
+      orb_sha256: <hex>            # optional; default is the pinned Orb checkpoint
+      task: describe               # or property (then property_name and subdir are required)
+      subdir: understanding/describe/train
+      max_atoms: 256               # crystals above this are skipped (the AR path truncates)
+      max_chars: 1200
+    scits_qa:
+      root: <dir>                  # holds <subdir>/ with the .tar shards (or a shards/ dir)
+      subdir: text
+      max_steps: 512               # time steps; one step per position is an upper bound
+      max_chars: 1200
+      resampled: true              # the wrapper's endless seeded shard sampling
+      shuffle_buffer: 32768
+    kegg_qa:
+      root: <dir>                  # .arrow, else .jsonl / .json files
+      dna_tokenizer: <local dir>   # loaded with trust_remote_code, local files only
+      max_dna_length: 128          # required; 2 * this must stay under 768
+      answer_style: reasoning_answer   # or answer_only
+      max_chars: 2000
+      seed: 0
+      shuffle_buffer: 10000
+    # every task also accepts trace_dir (default <output_dir>/stream_trace)
+```
+
+Placement: all observation rows form the turn-0 prefix, which is what U2 admits. For ALM and
+SciTS that matches where the autoregressive path puts them (before the user text); KEGG puts
+both DNA spans (reference, then variant) first. Skipped rows (over a cap, a reserved U2
+marker, malformed, no answer) are counted per reason; the counts are in each fingerprint entry
+(`skipped`) and in `stream.skip_counts()`. The caps are heuristics standing in for U2's
+768-position limit, which counts the observation rows too; the exact check stays in U2's
+compile step. KEGG reasoning is long, so `reasoning_answer` may skip many rows; check the
+counts and use `answer_only` if they are high.
+
+KEGG answer text differs from the autoregressive target: that target is `<think>...</think>`
+then `Answer: <answer>X</answer>`, but U2 refuses those tags inside text (its driver
+generates them), so the row is `<reasoning>`, a blank line and `Answer: X`, with no end token.
+
+Fingerprints: per rank and task, `u2_stream_<task>_rank<r>.jsonl` logs window, microbatch,
+lane, position, epoch, a hash of the text plus the bytes of every modality tensor, a running
+chain hash and the skip count. Two arms can be compared by content, not by ID.
+
+Lost compared with ID lookup: replay by ID and a check that two arms saw the same IDs. ALM
+keeps the native shard order, so its rank streams are rank-ordered and repeatable. SciTS and
+KEGG are only seed-reproducible: they repeat for the same seed, shard layout and worker
+count, a rank's order is not tied to the plan's IDs, and resume replays the stream and skips
+the rows already consumed (the same `trace_dir` file is required). The SciTS history mean and
+scale of the autoregressive transform are not part of a text-route row and are dropped.
+A stream that runs out starts a new epoch.
+
 ## 2. Environment
 
 Build the shared venv once, on Aurora, from the checked-in lockfile:
