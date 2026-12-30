@@ -507,6 +507,21 @@ def test_model_config_validates_the_preset_id(install, name):
 
 
 @pytest.mark.parametrize("name", FACTORY_BACKENDS)
+def test_a_missing_preset_id_passes_the_config_and_is_refused_at_model_construction(
+    install, ar_guards, name
+):
+    # The configuration/construction split: ModelConfig accepts a missing preset
+    # id for a factory backend; UnifiedTransformer refuses it before the adapter.
+    harness = install(name)
+    config = _config(name, backend_preset=None)
+    assert config.backend == name and config.backend_preset is None
+    with pytest.raises(ValueError, match=rf"^Backend '{name}' requires a preset id: set model\."):
+        UnifiedTransformer(config)
+    assert harness.calls["create"] == []
+    assert harness.adapter.built == []
+
+
+@pytest.mark.parametrize("name", FACTORY_BACKENDS)
 @pytest.mark.parametrize(
     "case, error, message",
     [

@@ -45,8 +45,11 @@ from .encoders.orb import CachedOrbV3Encoder, cached_orb_lengths
 logger = logging.getLogger(__name__)
 
 # Reserved input keys of the adapter-built backend path (see
-# ``UnifiedTransformer``). AR collators never emit them, so AR batches and
-# AR routing are unchanged.
+# ``UnifiedTransformer``). The supported AR datasets and collators do not
+# produce them, but nothing reserves them on the AR path: generic collation
+# passes a custom sample's key through, and the AR forward reads only the
+# configured modalities and the other keys it names, so such a key is
+# ignored there, not rejected.
 _BACKEND_EXAMPLES_KEY = "_examples"
 _BACKEND_PROMPTS_KEY = "_prompts"
 _BACKEND_RNG_KEY = "_rng"
