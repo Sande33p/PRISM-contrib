@@ -598,7 +598,12 @@ def test_time_series_override_arithmetic_at_the_stand_in_width(monkeypatch, back
 @pytest.mark.parametrize(
     ("overrides", "error", "message"),
     [
-        ({"time_series": {"bogus": 1}}, TypeError, "unexpected keyword argument 'bogus'"),
+        # The shared frontend refuses unknown keys by name before any encoder loads.
+        (
+            {"time_series": {"bogus": 1}},
+            ValueError,
+            r"Unknown projector override keys for 'time_series': \['bogus'\]",
+        ),
         ({"crystal": {"norm_mode": "none"}}, ValueError, r"absent projectors: \['crystal'\]"),
         ({"graph": {"norm_mode": "none"}}, ValueError, r"Unsupported projector overrides"),
         ({"time_series": ["l2_token"]}, TypeError, "'time_series' must be a mapping"),
