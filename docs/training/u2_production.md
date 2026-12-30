@@ -1,0 +1,180 @@
+# U2 production run on Aurora
+
+How to train the frozen U2 diffusion LM through PRISM's own `src/train.py`, data
+loaders and Aurora launchers: data prep, environment, a dry-run job, the real
+run and resume. Nothing here is run for you; every step that submits work,
+copies data or changes shared storage needs an explicit go-ahead (see
+[Steps that need approval](#steps-that-need-approval)).
+
+The U2 transformer stays frozen. Only the modality projectors (and optionally
+the library encoders) train, under DDP on the trainable modules only.
+
+## What is configured where
+
+| Piece | File |
+|---|---|
+| Model group (u2_native backend plus the four modalities) | `src/conf/model/u2_native_omnimodal.yaml` |
+| Training group (matched budget, `training.u2.*` options) | `src/conf/training/u2_production.yaml` |
+| Text-route mixture preset `u2_text_route_tulu3` | `src/conf/data/omnimodal_part1.yaml` |
+| Design `PRISM-U2-PRODUCTION` and its variants | `experiments/prism_designs.yaml` |
+| Launcher | `tools/launch_aurora_unified.py --storage u2` (dispatches to `tools/launch_aurora_web.py`; `tools/launch_aurora_daos.py` takes the same flags) |
+| Data readiness check (login node, read-only) | `tools/u2_data_readiness.py` |
+
+Variants of the design (each 6 XPU ranks per node, walltime 06:00:00):
+
+| Variant | Mixture | Use |
+|---|---|---|
+| `PRISM-U2-PRODUCTION-TEXT-ROUTE` | text_lm, alm_core, scits_qa, kegg_qa | the production run |
+| `PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2` | same, Intern-S2 time-series encoder | needs the intern-s2 venv; pass `model.ts_encoder_id=<id>` on the command line |
+| `PRISM-U2-PRODUCTION-SMOKE` | same | 20 steps, save and eval every 10 |
+| `PRISM-U2-PRODUCTION-SIX-TASK` | all six tasks plus text | refused by the trainer until the structured decoders are trained |
+
+## 1. Data prep
+
+The loaders read six roots, named as in `src/conf/data/omnimodal_part1.yaml`:
+
+| Variable | Layout the loaders expect |
+|---|---|
+| `PRISM_ALM_ROOT` | `understanding/describe/` (alm_core) and, for alm_edit, `generation/<bucket>/`; each bucket has `manifest.json` (a complete release listing) and `<split>/<shard>.tar` |
+| `PRISM_ALM_ORB_CACHE` | `<family>/<bucket>/<split>/<shard stem>/{manifest.json,features.tar}`, built with the pinned OrbV3 checkpoint |
+| `PRISM_SCITS_ROOT` | `text/` and `numerical/`, each with `manifest.json`, `shards/` and `val_shards/` |
+| `PRISM_KEGG_ROOT` | the Arrow train split; must be `$PRISM_DATA_ROOT/dna_local_shards/kegg` (val and test live in `dna_local_shards_val/kegg` and `dna_local_shards_test/kegg`, each with `state.json`) |
+| `PRISM_DREAM_ROOT` | `train.txt`, `val.txt`, `filtered_test_data_with_MAUDE_expression.txt` |
+| `PRISM_TULU3_ROOT` | `data/*.parquet` (or `*.parquet` at the root) |
+
+`PRISM_DATA_ROOT` is the root the streamed loaders read. The launcher turns each
+variable that is set in the environment (or `.env`) into the matching `data.*`
+Hydra override and exports it to every rank.
+
+The U2 backend also needs its asset variables, the `PRISM_U2_*` set: asset
+locations plus pinned manifest digests. The authoritative list is `ASSET_ENV`
+in `src/backends/u2_options.py`; the tokenizer digest is optional. Assets must
+already be in project storage: nothing is downloaded at run time, and the job
+sets `HF_HUB_OFFLINE`, `TRANSFORMERS_OFFLINE` and `HF_DATASETS_OFFLINE`.
+
+Check readiness on the login node (read-only; it lists directories and reads
+small JSON files, it does not hash shards, import torch or touch the network):
+
+```bash
+python tools/u2_data_readiness.py --scope text-route \
+    --split-manifest "$RUN_DIR/split_manifest.json" \
+    --split-manifest-digest "$SPLIT_MANIFEST_DIGEST"
+# --scope six-task also checks alm_edit, scits_forecast and dream_expr
+# --json prints one JSON object; exit 0 ready, 1 not ready, 2 usage error
+```
+
+It checks that every root exists and has its layout, that the OrbV3 caches
+carry the pinned checkpoint digest, that the `PRISM_U2_*` locations exist and
+their pinned digests match the files, and that the locked split manifest loads
+with the expected digest and covers the scope's tasks with a ready train
+partition. Build that manifest once with `tools/build_split_manifest.py` (see
+`docs/diffusion/split-manifest.md`); that is the full content check.
+
+## 2. Environment
+
+Build the shared venv once, on Aurora, from the checked-in lockfile:
+
+```bash
+VENV_PATH=<project-storage>/prism-envs/py3.12 bash tools/build_aurora_env.sh
+```
+
+The script runs `module load frameworks/2025.3.1` itself (override with
+`FRAMEWORKS_MODULE`), creates the venv with `--system-site-packages` and
+refuses to overwrite an existing path without `--rebuild`. Interactive shells
+that run the script's steps by hand should wrap the module load in `set +u` /
+`set -u`: Lmod aborts under `nounset`. The generated job script checks that
+`mpiexec` is on `PATH` after its module loads and stops with exit 127 if not.
+
+Which transformers each part needs (the two variants cannot share a venv):
+
+| Venv | transformers | Serves |
+|---|---|---|
+| default (no flag) | 4.57.6 (the module's) | U2 text tokenizer and preflight, linear time-series projector, SigLIP, the DNA encoder |
+| `--intern-s2` overlay | 5.2.0 (with its coupled huggingface-hub 1.32.0 and hf_xet 1.6.0) | the `intern_s2` and `intern_s2_397b` time-series encoders; breaks vLLM's declared range, so build it on a second `VENV_PATH` |
+
+The production variant uses the default venv. Use the overlay venv only for
+`PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2`. The U2 text tokenizer needs
+transformers, torch and safetensors; the launcher requires `--use-shared-venv`
+for U2 (the packed-tarball path is not supported), with `VENV_PATH` set in `.env`
+or the environment.
+
+## 3. Dry-run job
+
+A dry run writes the PBS script under `jobs/` and prints the plan. It never
+calls `qsub`.
+
+```bash
+export VENV_PATH=<project-storage>/prism-envs/py3.12
+# plus the PRISM_*_ROOT and PRISM_U2_* variables above
+python tools/launch_aurora_unified.py --storage u2 \
+    --nodes 4 --queue <queue> --project <project> --id u2-prod-001 \
+    --use-shared-venv --shared-hf-home <shared-hf-home> \
+    --cpus-per-task 8 --output-dir <run-dir>/u2-prod-001 \
+    --batch --dry-run --print-script
+```
+
+`--storage u2` picks the design `PRISM-U2-PRODUCTION-TEXT-ROUTE` unless you pass
+`--design`. With 6 ranks per node and 8 CPUs per rank (`--cpus-per-task 8`; the
+default of 16 would not fit 6 ranks on a node) the output has this shape:
+
+1. A `WARNING: U2 asset variables not set: ...` line for each unset `PRISM_U2_*`
+   variable (an error, exit 1, when not a dry run).
+2. A line `U2 run: N variables forwarded, offline flags set, DDP, 6 ranks per node`.
+3. `--- Job script ---` and the full PBS script: modules, the `PRISM_U2_*` and
+   `PRISM_*_ROOT` exports, the offline flags, `DIST_STRATEGY="ddp"`, the pre-run
+   checks and the per-rank environment (`ZE_AFFINITY_MASK=$LOCAL_RANK`, so each
+   rank sees its tile as `xpu:0`).
+4. `--- mpiexec line ---`: `mpiexec $HOSTFILE_ARG -n <6 x nodes> -ppn 6 --cpu-bind depth --depth 8 bash -lc '...'`.
+5. `--- train command (run by every rank) ---`: `python src/train.py
+   model=u2_native_omnimodal training=u2_production data.mixture_config=... data.mixture_preset=u2_text_route_tulu3
+   data.sample_every=microbatch training.max_steps=5000 training.u2.text_route_only=True system.seed=42
+   data.<root>=... training.device=xpu exp.id=... hydra.run.dir=<run-dir>/u2-prod-001`.
+
+Read the plan, then check it against section 1 before any real submission. Use
+`--tile-stride 2` to give each rank every second tile (default 1: tiles 0 to 5).
+
+## 4. Real run and resume
+
+A real run is the same command without `--dry-run`, after approval. The script
+is written to `jobs/` and submitted with `qsub`; logs go under `logs/<design>/`.
+
+To resume from a saved step, add the checkpoint directory (full native resume of
+model, optimizer, scheduler and step counter):
+
+```bash
+python tools/launch_aurora_unified.py --storage u2 ...same flags... \
+    --resume-from-checkpoint <checkpoint-dir>
+```
+
+The launcher passes it on as `training.resume_from_checkpoint=<path>`.
+`--resume-weights-only` loads weights without optimizer state and cannot be
+combined with it. Keep the same node count, seed and data roots. `training.u2.resume_verify`
+(default true) asks the trainer branch to verify the checkpoint's recorded
+digests before continuing; its exact checks are defined there.
+
+## Steps that need approval
+
+Each of these needs the user's explicit go-ahead; none is done by the launcher
+in dry-run mode:
+
+- `qsub` of any real or smoke job, and the node-hours it spends.
+- Staging or uploading data, assets or checkpoints to Aurora project storage.
+- Building or rebuilding a venv on Aurora (`build_aurora_env.sh`).
+- Building the split manifest on Aurora, if it reads the full data.
+- Changing files in a shared Aurora tree (including restoring or moving test
+  directories there).
+- `git push`, opening or merging a pull request.
+- Starting a six-task run (the trainer refuses it until the structured decoders
+  train) or an Intern-S2 run (second venv).
+
+## Open points
+
+- The trainer branch (`u2_native` in `src/train.py`, teaching it the adapter-built
+  backend) lives in a separate worktree; this change is the launcher, config and
+  readiness half and does not edit `src/train.py`.
+- The builder for the rows and features store that `training.u2.example_store.*`
+  points at is not in the repository yet.
+- `--tile-stride` is untested on Aurora; the default of 1 matches every other
+  launcher.
+- The `training.u2.*` keys are read with `cfg.training.get(...)` by the trainer
+  branch; their meaning is fixed by the trainer, not by the config file.

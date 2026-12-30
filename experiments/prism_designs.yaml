@@ -1303,3 +1303,57 @@ experiments:
         overrides:
           model.freeze_backbone: false
           "+training.freeze_llm": false
+
+  # ---------------------------------------------------------------------------
+  # U2 (u2_native) production training through src/train.py (docs/training/u2_production.md).
+  # Six XPU tiles per node, DDP over the trainable modules only; the frozen U2 transformer is
+  # not wrapped. The PRISM_U2_* asset variables and the PRISM_*_ROOT data variables are
+  # forwarded from the submitting shell by the launchers (the data roots also become data.*
+  # overrides); nothing here holds a path. The Intern-S2 variant also needs
+  # model.ts_encoder_id=<weights file> on the command line.
+  # ---------------------------------------------------------------------------
+  - id: PRISM-U2-PRODUCTION
+    name: "U2 production: frozen u2_native, library encoders + projectors, text-route tasks"
+    resources: &u2_resources
+      ngpus: 6
+      topology: "6xpu_aurora"
+      walltime: "06:00:00"
+    common_overrides:
+      model: u2_native_omnimodal
+      training: u2_production
+      data.mixture_config: "src/conf/data/omnimodal_part1.yaml"
+      data.mixture_preset: "u2_text_route_tulu3"
+      data.sample_every: "microbatch"
+      training.max_steps: 5000
+      training.u2.text_route_only: true
+      system.seed: 42
+    variants:
+      - id: PRISM-U2-PRODUCTION-TEXT-ROUTE
+        resources: *u2_resources
+        name: "text-route-first mixture (text_lm, alm_core, scits_qa, kegg_qa), linear time-series projector"
+        overrides: {}
+
+      - id: PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2
+        resources: *u2_resources
+        name: "text-route-first mixture with the Intern-S2 time-series encoder (needs the intern-s2 venv)"
+        overrides:
+          model.ts_projector: "intern_s2_397b"
+          model.d_ts: 4096
+          model.ts_variates: 10
+          model.ts_load_pretrained: true
+          model.normalize_ts_in_encoder: true
+
+      - id: PRISM-U2-PRODUCTION-SIX-TASK
+        resources: *u2_resources
+        name: "six-task mixture; refused by the trainer until structured decoders are trained"
+        overrides:
+          data.mixture_preset: "joint_6task_tulu3"
+          training.u2.text_route_only: false
+
+      - id: PRISM-U2-PRODUCTION-SMOKE
+        resources: *u2_resources
+        name: "20-step smoke on the text-route mixture"
+        overrides:
+          training.max_steps: 20
+          training.save_every_n_steps: 10
+          training.eval_every_n_steps: 10

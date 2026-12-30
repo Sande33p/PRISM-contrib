@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Unified PRISM launcher dispatcher.
 
-Single entry point for the three Aurora launchers. Picks the right one
+Single entry point for the Aurora launchers. Picks the right one
 based on `--storage`, then `exec`s it with all remaining flags forwarded
 verbatim. No flag duplication, no risk to the qsub path — the chosen
 launcher is invoked exactly as if you'd called it directly.
@@ -25,6 +25,11 @@ Storage backends:
                           (WebDataset shards on Lustre, staged to /tmp on each node)
     lustre             -> tools/launch_aurora.py
                           (Plain Lustre, generic)
+    u2                 -> tools/launch_aurora_web.py
+                          (U2 production: u2_native trained by src/train.py from the
+                          PRISM_*_ROOT data folders, no shard staging; the design
+                          defaults to PRISM-U2-PRODUCTION-TEXT-ROUTE; see
+                          docs/training/u2_production.md)
 
 To see the flags accepted by a specific backend:
     python tools/launch_aurora_unified.py --storage daos --help
@@ -48,7 +53,11 @@ _LAUNCHERS: dict[str, str] = {
     "daos": "tools/launch_aurora_daos.py",
     "lustre": "tools/launch_aurora.py",
     "webdataset-staged": "tools/launch_aurora_web.py",
+    "u2": "tools/launch_aurora_web.py",
 }
+
+# Design a `--storage u2` launch uses when the caller gives none.
+U2_DEFAULT_DESIGN = "PRISM-U2-PRODUCTION-TEXT-ROUTE"
 
 
 def _build_parser() -> argparse.ArgumentParser:
@@ -69,7 +78,7 @@ def _build_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--storage",
         choices=tuple(_LAUNCHERS),
-        help="Storage backend: daos | lustre | webdataset-staged",
+        help="Storage backend: daos | lustre | webdataset-staged | u2",
     )
     parser.add_argument(
         "-h",
@@ -107,6 +116,10 @@ def main(argv: list[str] | None = None) -> int:
 
     # Build the forwarded command. `--storage X --help` should produce
     # `python launcher.py --help` so the user sees the launcher's flag list.
+    if args.storage == "u2" and not any(
+        item == "--design" or item.startswith("--design=") for item in rest
+    ):
+        rest = ["--design", U2_DEFAULT_DESIGN, *rest]
     cmd = [sys.executable, str(launcher_path), *rest]
     if args.help:
         cmd.append("--help")
