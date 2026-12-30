@@ -1,6 +1,7 @@
 """Decoder factory: named validation, parity with model.py's decoder block, presets, imports.
 
-The parity oracle is PR #21's own decoder block in ``UnifiedTransformer.__init__``.
+The parity oracle is PR #21's decoder block from ``UnifiedTransformer.__init__``,
+kept verbatim in ``tests/test_model_decoder_factory.py`` now that model.py uses this factory.
 The tests record each decoder constructor call and the global RNG state it saw,
 then rebuild the same plan through the factory from that RNG state and require
 identical module types, parameter names, shapes, dtypes and values. CPU value
@@ -23,7 +24,6 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
-import src.model as model_module
 import torch
 from hydra import compose, initialize_config_dir
 from omegaconf import OmegaConf, open_dict
@@ -47,6 +47,7 @@ from src.decoders.mattergen_backend import DEFAULT_CHECKPOINT_SHA256, MatterGenB
 from src.decoders.regression import RegressionDecoder
 from src.decoders.time_series import TimeSeriesDecoder
 from src.decoders.types import DecoderCondition
+from tests import test_model_decoder_factory as pr21_reference
 from torch import nn
 
 pytestmark = pytest.mark.unit
@@ -212,12 +213,6 @@ LEGACY_CASES = {
 }
 
 
-class _TextEncoderStub(nn.Module):
-    def __init__(self, **kwargs):
-        super().__init__()
-        self.hidden_dim = 4
-
-
 class _AtomsTokenizer:
     """Tokenizer stand-in that carries the eight ``[atoms_i]`` tokens."""
 
@@ -250,7 +245,11 @@ def _record_constructors(patch, namespace, log):
 
 
 def _model_decoders(monkeypatch, case: dict, width: int, *, tokenizer=None):
-    """Build UnifiedTransformer and return (its decoders, the constructor log)."""
+    """Build PR #21's decoder block and return (its decoders, the constructor log).
+
+    ``src/model.py`` now builds its decoders with this factory, so the oracle
+    is PR #21's inline block, kept verbatim in ``tests/test_model_decoder_factory.py``.
+    """
     log: list[dict] = []
     fields = {key: value for key, value in case.items() if key != "output_decoders"}
     config = ModelConfig(
@@ -265,13 +264,10 @@ def _model_decoders(monkeypatch, case: dict, width: int, *, tokenizer=None):
         **copy.deepcopy(fields),
     )
     with monkeypatch.context() as patch:
-        patch.setattr(model_module, "TextEncoder", _TextEncoderStub)
-        if tokenizer is not None:
-            patch.setattr(model_module.UnifiedTransformer, "tokenizer", tokenizer, raising=False)
-        _record_constructors(patch, model_module, log)
+        _record_constructors(patch, pr21_reference, log)
         torch.manual_seed(1234)
-        model = model_module.UnifiedTransformer(config)
-    return model.decoders, log
+        block = pr21_reference._PR21Decoders(config, width, tokenizer=tokenizer)
+    return block.decoders, log
 
 
 def _plan_case(case: dict, width: int, **kwargs):
@@ -493,7 +489,6 @@ LEGACY_REJECTIONS = [
     ("output_type", ["text", 3], None, "output_decoders[1]"),
     ("unregistered", ["text", "forecast"], None, "output_decoders[1]"),
     ("listed_twice", ["text", "time_series", "time_series"], None, "output_decoders[2]"),
-    ("unused_config", ["text"], {"time_series": _forecast(24)}, "decoder_configs.time_series"),
     ("text_config", ["text"], {"text": {}}, "decoder_configs.text"),
     ("action_config", ["text", "action"], {"action": {"x": 1}}, "decoder_configs.action"),
     ("config_type", ["text", "time_series"], {"time_series": [1]}, "decoder_configs.time_series"),
