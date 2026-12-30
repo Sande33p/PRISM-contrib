@@ -292,6 +292,14 @@ def _plan_time_series(
                 if name not in generator and default is not None:
                     generator[name] = default
                     injected.append(f"generator.{name}")
+            if "num_vars" not in generator and variates_default is None:
+                # PR #21 set generator.num_vars to ts_variates even when it was
+                # None, so its constructor refused; keep that refusal.
+                raise DecoderConfigError(
+                    f"{key}.generator.num_vars",
+                    "is not set and ts_variates is None; PR #21 refuses a nested "
+                    "generator without num_vars",
+                )
         else:
             for name in ("horizon", "num_vars"):
                 if name not in generator:
@@ -386,11 +394,22 @@ def _plan_time_series(
 
 def _plan_dna_expression(config: dict[str, Any], width: int, *, strict: bool) -> DecoderSpec:
     key = "decoder_configs.dna_expression"
+    extra = [name for name in config if name not in _DNA_FIELDS]
+    if extra and not strict:  # PR #21's wording for the legacy decoder block
+        raise DecoderConfigError(
+            f"{key}.{extra[0]}",
+            f"Unknown dna_expression decoder configuration fields: {sorted(extra)}",
+        )
     _check_fields(config, _DNA_FIELDS, key)
     options = dict(config)
     output_dim = options.pop("output_dim", 1)
     if type(output_dim) is not int or output_dim != 1:
-        raise DecoderConfigError(f"{key}.output_dim", f"must be integer 1, got {output_dim!r}")
+        raise DecoderConfigError(
+            f"{key}.output_dim",
+            f"must be integer 1, got {output_dim!r}"
+            if strict
+            else f"dna_expression decoder requires output_dim=1, got {output_dim!r}",
+        )
     options.setdefault("pool", "dna_span")
     if options["pool"] not in _DNA_POOLS:
         raise DecoderConfigError(
@@ -489,6 +508,14 @@ def _plan_crystal(
             ids = _token_ids(list(atom_query_ids), "atom_query_ids")
             options["atom_token_ids"] = list(ids)
         else:
+            if "atom_token_ids" in options or "readout" in options:
+                # PR #21 reads the tokenizer only when neither key is set; a null
+                # value keeps its constructor's refusal.
+                raise DecoderConfigError(
+                    ids_key,
+                    "CrystalDecoder requires atom_token_ids (e.g. [atoms_0..7] IDs) or a "
+                    "readout config",
+                )
             fallback = _tokenizer_atom_ids(tokenizer)
             if fallback is None:
                 raise DecoderConfigError(
@@ -618,6 +645,12 @@ def plan_decoders(
         if not isinstance(name, str):
             raise DecoderConfigError(item, f"must be a decoder name, got {name!r}")
         if name not in DECODERS:
+            if not strict:  # PR #21's wording for the legacy decoder block
+                raise DecoderConfigError(
+                    item,
+                    f"Unknown output decoder '{name}'. Known: {sorted(DECODERS)} "
+                    "(additional decoders land in Phase 2+).",
+                )
             raise DecoderConfigError(
                 item, f"{name!r} is not a registered output; registered: {sorted(DECODERS)}"
             )
@@ -633,6 +666,10 @@ def plan_decoders(
 
     for name in configs:
         if name not in seen:
+            if not strict:
+                # PR #21 ignores configurations of outputs it does not build
+                # (presets narrow output_decoders and keep the full configs).
+                continue
             raise DecoderConfigError(
                 f"decoder_configs.{name}", "configures an output that is not in output_decoders"
             )
@@ -680,14 +717,22 @@ def plan_decoders(
                     atom_query_ids=atom_query_ids,
                 )
             )
-        elif name == "geometry":
+        elif name == "geometry":  # legacy path only; PR #21's wording
             for required in ("num_points", "num_channels"):
                 if required not in config:
-                    raise DecoderConfigError(f"decoder_configs.geometry.{required}", "is required")
+                    raise DecoderConfigError(
+                        f"decoder_configs.geometry.{required}",
+                        "geometry decoder requires decoder_configs['geometry'] "
+                        "with 'num_points' and 'num_channels'.",
+                    )
             specs.append(DecoderSpec(name, config))
-        elif name == "graph":
+        elif name == "graph":  # legacy path only; PR #21's wording
             if "out_dim" not in config:
-                raise DecoderConfigError("decoder_configs.graph.out_dim", "is required")
+                raise DecoderConfigError(
+                    "decoder_configs.graph.out_dim",
+                    "graph decoder requires decoder_configs['graph'] with "
+                    "'out_dim' (and optionally task='regression'|'classification').",
+                )
             specs.append(DecoderSpec(name, config))
         else:  # image: passed through unchanged
             specs.append(DecoderSpec(name, config))

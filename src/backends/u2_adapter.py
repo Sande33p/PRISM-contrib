@@ -896,7 +896,9 @@ class U2Backend:
                 sums = masked_categorical_sums(output.logits, output.labels, output.weights)
                 numerators.append(sums.numerator)
                 weights.append(sums.effective_weight)
-                supervised = output.rows[output.labels != IGNORE_INDEX].cpu()
+                supervised = output.rows[
+                    (output.labels != IGNORE_INDEX).to(output.rows.device)
+                ].cpu()
                 rows.append(torch.stack((torch.full_like(supervised, index), supervised), dim=1))
             numerator = numerators[0]
             for value in numerators[1:]:

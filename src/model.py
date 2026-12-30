@@ -28,8 +28,9 @@ import torch.nn as nn
 
 from .backends import has_execution_factory, resolve_backend
 from .config import ModelConfig
-from .decoders import (
-    DECODERS,
+from .decoders import (  # noqa: F401
+    # The factory builds the output decoders; the classes stay importable
+    # from src.model because existing tests read them here.
     CrystalDecoder,
     GeometryDecoder,
     GraphDecoder,
@@ -39,6 +40,7 @@ from .decoders import (
     TimeSeriesDecoder,
 )
 from .decoders.conditioning import align_text_targets, compile_inputs
+from .decoders.factory import build_decoders, plan_decoders
 from .decoders.task_routes import STRUCTURED_TASK_ROUTES
 from .decoders.types import DecoderCondition, DecoderResult
 from .frontend import widths as frontend_widths
@@ -903,119 +905,56 @@ class UnifiedTransformer(nn.Module):
         )
         # === Output decoders (Phase 1) ===
         # self.decoders is the config-driven home for output decoders owned by
-        # this module (currently just text; Phase 2+ adds time_series, etc.).
-        # The VLA action decoder is the one legacy exception — it stays as
-        # self.action_head (built in the VLA block below) because the VLA
-        # trainer and existing checkpoints hard-code the `action_head.*`
-        # parameter name.
-        self.decoders = nn.ModuleDict()
-        decoder_cfgs = config.decoder_configs or {}
-        for _dec_name in config.output_decoders:
-            if _dec_name == "text":
-                # Parameter-less on the HF-backbone path (the LM head lives in
-                # the backbone); carries the shifted-CE loss.
-                self.decoders["text"] = LMHeadDecoder()
-            elif _dec_name in ("action", "regression"):
-                # Owned by the VLA block as self.action_head — skip here to
-                # avoid double-registering parameters.
-                continue
-            elif _dec_name == "dna_expression":
-                dna_expr_cfg = dict(decoder_cfgs.get("dna_expression", {}))
-                extra = set(dna_expr_cfg) - {"output_dim", "pool", "target_mean", "target_std"}
-                if extra:
-                    raise ValueError(
-                        f"Unknown dna_expression decoder configuration fields: {sorted(extra)}"
+        # this module. S2's factory plans them at D = target_dim, naming any
+        # rejected key before a module is built, and builds them in plan order
+        # with the text decoder last when it is not configured. The VLA action
+        # decoder is the one legacy exception — it stays as self.action_head
+        # (built in the VLA block below) because the VLA trainer and existing
+        # checkpoints hard-code the `action_head.*` parameter name, so the plan
+        # skips "action" and "regression".
+        if self._execution_backend is None:
+            # Legacy path: PR #21's modules and refusals. The tokenizer's
+            # [atoms_i] tokens supply the crystal query IDs when none are set.
+            decoder_plan = plan_decoders(
+                config.output_decoders,
+                config.decoder_configs,
+                width=target_dim,
+                ts_forecast_horizon=config.ts_forecast_horizon,
+                ts_variates=config.ts_variates,
+                loss_weights=config.decoder_loss_weights,
+                tokenizer=getattr(self, "backbone_tokenizer", None)
+                or getattr(self, "tokenizer", None),
+            )
+        else:
+            # Backend path: the identity selects the strict preset rules and
+            # must agree with target_dim. The model's own atoms query table
+            # supplies the crystal query IDs, which lie outside the backend
+            # vocabulary.
+            decoder_plan = plan_decoders(
+                config.output_decoders,
+                config.decoder_configs,
+                width=target_dim,
+                identity=self._execution_backend.identity,
+                ts_forecast_horizon=config.ts_forecast_horizon,
+                ts_variates=config.ts_variates,
+                loss_weights=config.decoder_loss_weights,
+                atom_query_ids=(
+                    list(self.atoms_query_table.ids)
+                    if self.atoms_query_table is not None
+                    and not (
+                        {"atom_token_ids", "readout"}
+                        & set((config.decoder_configs or {}).get("crystal") or {})
                     )
-                output_dim = dna_expr_cfg.pop("output_dim", 1)
-                if type(output_dim) is not int or output_dim != 1:
-                    raise ValueError(
-                        f"dna_expression decoder requires output_dim=1, got {output_dim!r}"
-                    )
-                dna_expr_cfg.setdefault("pool", "dna_span")
-                self.decoders["dna_expression"] = RegressionDecoder(
-                    input_dim=target_dim, output_dim=1, **dna_expr_cfg
-                )
-            elif _dec_name == "crystal":
-                crystal_cfg = dict(decoder_cfgs.get("crystal", {}))
-                if (
-                    self.atoms_query_table is not None
-                    and "atom_token_ids" not in crystal_cfg
-                    and "readout" not in crystal_cfg
-                ):
-                    # Backend presets read the model's own query IDs, which lie
-                    # outside the backend vocabulary.
-                    crystal_cfg["readout"] = self.atoms_query_table.readout_config(
-                        crystal_cfg.pop("context_tokens", 128)
-                    )
-                if "atom_token_ids" not in crystal_cfg and "readout" not in crystal_cfg:
-                    tok = getattr(self, "backbone_tokenizer", None) or getattr(self, "tokenizer", None)
-                    if tok is not None and hasattr(tok, "get_vocab"):
-                        vocab = tok.get_vocab()
-                        atom_names = [f"[atoms_{i}]" for i in range(8)]
-                        if all(name in vocab for name in atom_names):
-                            crystal_cfg["atom_token_ids"] = [int(vocab[name]) for name in atom_names]
-                self.decoders["crystal"] = CrystalDecoder(
-                    d_model=target_dim, **crystal_cfg
-                )
-            elif _dec_name == "time_series":
-                # Direct multi-horizon quantile forecaster. Reads pooled
-                # backbone hidden states; defaults pull from the time-series
-                # model config so a bare ["text","time_series"] works.
-                ts_cfg = dict(decoder_cfgs.get("time_series", {}))
-                if ts_cfg.get("generator") is not None:
-                    # Keep native nesting: injecting flat defaults would mix
-                    # the legacy and explicit constructor contracts.
-                    if isinstance(ts_cfg["generator"], Mapping):
-                        generator_cfg = dict(ts_cfg["generator"])
-                        generator_cfg.setdefault("horizon", config.ts_forecast_horizon)
-                        generator_cfg.setdefault("num_vars", config.ts_variates)
-                        ts_cfg["generator"] = generator_cfg
-                else:
-                    ts_cfg.setdefault("horizon", config.ts_forecast_horizon)
-                    ts_cfg.setdefault("num_vars", config.ts_variates)
-                self.decoders["time_series"] = TimeSeriesDecoder(
-                    d_model=target_dim, **ts_cfg
-                )
-            elif _dec_name == "image":
-                self.decoders["image"] = ImageDecoder(
-                    d_model=target_dim, **dict(decoder_cfgs.get("image", {}))
-                )
-            elif _dec_name == "geometry":
-                # Field-regression head (inverse of GeometryEncoder/Walrus).
-                # num_points/num_channels are field-specific — must be given in
-                # decoder_configs["geometry"].
-                geo_cfg = dict(decoder_cfgs.get("geometry", {}))
-                if "num_points" not in geo_cfg or "num_channels" not in geo_cfg:
-                    raise ValueError(
-                        "geometry decoder requires decoder_configs['geometry'] "
-                        "with 'num_points' and 'num_channels'."
-                    )
-                self.decoders["geometry"] = GeometryDecoder(
-                    d_model=target_dim, **geo_cfg
-                )
-            elif _dec_name == "graph":
-                # Per-node head (inverse of GraphEncoder/GraphMAE2) — node
-                # feature/property prediction only, never structure generation.
-                # out_dim is task-specific — must be given in
-                # decoder_configs["graph"].
-                graph_cfg = dict(decoder_cfgs.get("graph", {}))
-                if "out_dim" not in graph_cfg:
-                    raise ValueError(
-                        "graph decoder requires decoder_configs['graph'] with "
-                        "'out_dim' (and optionally task='regression'|'classification')."
-                    )
-                self.decoders["graph"] = GraphDecoder(d_model=target_dim, **graph_cfg)
-            else:
-                raise ValueError(
-                    f"Unknown output decoder '{_dec_name}'. Known: "
-                    f"{sorted(DECODERS)} (additional decoders land in Phase 2+)."
-                )
+                    else None
+                ),
+            )
+        # Plain data, not a submodule or tensor, so state_dict() is unchanged.
+        self.decoder_plan = decoder_plan
+        self.decoders = build_decoders(decoder_plan)
 
         # self.text_decoder is the forward path's handle on the text decoder.
-        # Always present so the non-VLA path works even if a config omits
-        # "text" from output_decoders.
-        if "text" not in self.decoders:
-            self.decoders["text"] = LMHeadDecoder()
+        # Always present (the plan appends it) so the non-VLA path works even
+        # if a config omits "text" from output_decoders.
         self.text_decoder = self.decoders["text"]
 
         if self.is_vla:

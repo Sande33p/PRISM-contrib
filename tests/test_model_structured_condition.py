@@ -125,13 +125,43 @@ def _build(
     harness.adapter.identity = identity
     torch.manual_seed(7)
     toy = ToyMatterGen()
+    # The factory has no field for an injected backend, so stand the toy in
+    # for the class CrystalDecoder builds when none is passed.
+    monkeypatch.setattr("src.decoders.crystal.MatterGenBackend", lambda **_kw: toy)
     model = UnifiedTransformer(
         _config(
             name,
             output_decoders=list(decoders),
             ts_forecast_horizon=3,
             ts_variates=2,
-            decoder_configs={"crystal": {"backend": toy}},
+            decoder_configs={
+                key: value
+                for key, value in {
+                    "crystal": {
+                        "checkpoint_dir": "<csp>",
+                        "ipa_init_mode": "C",
+                        "ipa_c_scale": 0.001,
+                        "bridge_out_proj_init_std": 0.0,
+                    },
+                    "time_series": {
+                        "readout": {"type": "pool", "layers": "final", "pool": "last"},
+                        "bridge": {"type": "identity"},
+                        "generator": {
+                            "type": "linear_quantile",
+                            "horizon": 3,
+                            "num_vars": 2,
+                            "quantiles": [0.1, 0.5, 0.9],
+                        },
+                    },
+                    "dna_expression": {
+                        "output_dim": 1,
+                        "pool": "dna_span",
+                        "target_mean": 1.25,
+                        "target_std": 0.75,
+                    },
+                }.items()
+                if key in decoders
+            },
         )
     )
     return harness, model.eval(), toy
