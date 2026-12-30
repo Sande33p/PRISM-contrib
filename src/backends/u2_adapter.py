@@ -57,6 +57,7 @@ from .execution import (
     BackendCapabilities,
     BackendIdentity,
     CleanContext,
+    CompileMode,
     Completion,
     ContextStates,
     Example,
@@ -115,6 +116,15 @@ def _stage(label: str) -> Iterator[None]:
         raise U2AssetError(f"u2_native {label} failed: {exc}") from exc
 
 
+def _given(value: str | None, name: str) -> str:
+    """Return one configured asset option; ``create_backend`` names all unset ones first."""
+    if value is None:
+        raise U2AssetError(
+            f"u2_native asset {name} (${ASSET_ENV[name]}) is not configured; nothing is downloaded"
+        )
+    return value
+
+
 # Pinned manifest checks, as the v1 engtest applies them before loading.
 
 
@@ -160,7 +170,9 @@ def _check_source_manifests(options: U2NativeOptions) -> None:
     a ``files`` object) that ``verify_manifest(kind="source")`` checks.
     """
     preflight = _pinned_json(
-        Path(options.source_manifest), options.source_manifest_sha256, "source_manifest"
+        Path(_given(options.source_manifest, "source_manifest")),
+        _given(options.source_manifest_sha256, "source_manifest_sha256"),
+        "source_manifest",
     )
     if not isinstance(preflight, list) or not all(isinstance(e, dict) for e in preflight):
         raise U2AssetError(
@@ -168,8 +180,8 @@ def _check_source_manifests(options: U2NativeOptions) -> None:
             "list of file entries), not the imported-source trust manifest"
         )
     imported = _pinned_json(
-        Path(options.imported_source_manifest),
-        options.imported_source_manifest_sha256,
+        Path(_given(options.imported_source_manifest, "imported_source_manifest")),
+        _given(options.imported_source_manifest_sha256, "imported_source_manifest_sha256"),
         "imported_source_manifest",
     )
     if not isinstance(imported, dict) or not isinstance(imported.get("files"), dict):
@@ -193,13 +205,15 @@ class _Loaded:
 def _load_assets(options: U2NativeOptions, device: torch.device) -> _Loaded:
     """Verify and strict-load the pinned assets in the v1 engtest and parity order."""
     _check_source_manifests(options)
-    source_root = Path(options.source_root)
-    checkpoint_root = Path(options.checkpoint_root)
+    source_root = Path(_given(options.source_root, "source_root"))
+    checkpoint_root = Path(_given(options.checkpoint_root, "checkpoint_root"))
     with _stage("imported-source verification"):
         source = verify_manifest(
             source_root,
-            Path(options.imported_source_manifest),
-            expected_sha256=options.imported_source_manifest_sha256,
+            Path(_given(options.imported_source_manifest, "imported_source_manifest")),
+            expected_sha256=_given(
+                options.imported_source_manifest_sha256, "imported_source_manifest_sha256"
+            ),
             kind="source",
         )
     require_import_runtime(device)
@@ -210,8 +224,8 @@ def _load_assets(options: U2NativeOptions, device: torch.device) -> _Loaded:
     with _stage("asset verification"):
         files = verify_manifest(
             checkpoint_root,
-            Path(options.asset_manifest),
-            expected_sha256=options.asset_manifest_sha256,
+            Path(_given(options.asset_manifest, "asset_manifest")),
+            expected_sha256=_given(options.asset_manifest_sha256, "asset_manifest_sha256"),
             kind="checkpoint",
             variant_prefix="nvidia/",
         )
@@ -233,7 +247,7 @@ def _load_assets(options: U2NativeOptions, device: torch.device) -> _Loaded:
                 dtype="bfloat16",
                 artifact_hashes={k: v["sha256"] for k, v in files.files.items()},
             ),
-            source_manifest=Path(options.source_manifest),
+            source_manifest=Path(_given(options.source_manifest, "source_manifest")),
         )
         report.require_metadata()
     with _stage("checkpoint load"):
@@ -637,7 +651,7 @@ class U2Backend:
         )
 
     def compile(
-        self, examples: Sequence[Example], *, mode: str, rng: torch.Generator
+        self, examples: Sequence[Example], *, mode: CompileMode, rng: torch.Generator
     ) -> BackendBatch:
         """Compile one v1 text-only denoising pack per example.
 
