@@ -32,6 +32,7 @@ from __future__ import annotations
 
 import hashlib
 import importlib
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
@@ -43,6 +44,7 @@ from torch import Tensor, nn
 from src.backends import u2_adapter
 from src.backends.execution import BackendBatch, Example, Observation, Turn
 from src.backends.factory import parse_backend_options
+from src.backends.u2_options import ASSET_ENV
 from src.benchmark import plan as bplan
 from src.data.diffusion_batch import IGNORE_INDEX
 from src.data.replay_trace import ScheduleRecord
@@ -62,6 +64,8 @@ _ALLOWED_OPTIONS = frozenset(
         "projector_seed",
         "projector_state",
         "example_loader",
+        "example_store",
+        "text_route_only",
     }
 )
 
@@ -323,13 +327,25 @@ def _projector(config: aw.WorkflowConfig, options: Mapping[str, Any]) -> U2Conti
     return projector
 
 
+def _with_environment(backend_options: Mapping[str, Any]) -> dict[str, Any]:
+    """Fill asset options the config leaves unset from the preset's environment variables."""
+    filled = dict(backend_options)
+    for key, variable in ASSET_ENV.items():
+        if filled.get(key) is None and os.environ.get(variable):
+            filled[key] = os.environ[variable]
+    return filled
+
+
 def build_adapter(config: aw.WorkflowConfig) -> U2ArmAdapter:
     """Adapter factory: build the pinned local U2 backend and a seeded projector.
 
     ``config.options`` holds ``backend_options`` (the ``u2_native`` option mapping with the
     pinned local assets), ``device`` (``cpu``, ``cuda:<i>`` or ``xpu:<i>``), optional
     ``preset``, ``projector_seed`` and ``projector_state`` (a state dict file, loaded with
-    ``weights_only``). Nothing is downloaded.
+    ``weights_only``). An asset option the config leaves unset is read from its
+    ``PRISM_U2_*`` variable (``src.backends.u2_options.ASSET_ENV``). ``example_store`` and
+    ``text_route_only`` belong to the provider and the plan (``src.training.u2_example_store``)
+    and are only accepted here. Nothing is downloaded.
     """
     if config.arm != bplan.U2_ARM:
         raise U2ArmError(f"this adapter trains {bplan.U2_ARM}, not {config.arm!r}")
@@ -342,7 +358,7 @@ def build_adapter(config: aw.WorkflowConfig) -> U2ArmAdapter:
     backend_options = options.get("backend_options")
     if not isinstance(backend_options, Mapping):
         raise U2ArmError("options['backend_options'] (a mapping) is required")
-    parsed = parse_backend_options(bplan.U2_ARM, backend_options)
+    parsed = parse_backend_options(bplan.U2_ARM, _with_environment(backend_options))
     backend = u2_adapter.create_backend(
         parsed, preset=str(options.get("preset", "u2_native")), device=options.get("device")
     )
