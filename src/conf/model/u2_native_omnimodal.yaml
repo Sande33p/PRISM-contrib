@@ -17,6 +17,9 @@ defaults:
   - u2_native
   - _self_
 
+backend: u2_native
+preset: u2_native_omnimodal
+
 modalities:
   - "text"
   - "dna"

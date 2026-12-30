@@ -34,8 +34,11 @@ from _launch_common import (  # noqa: E402
     load_dotenv,
     load_model_group_config,
     lookup_experiment,
-    mpiexec_lines,
     resolve_hydra_override,
+    unique_hf_cache_dirs,
+)
+from _launch_u2 import (  # noqa: E402
+    mpiexec_lines,
     train_command_lines,
     u2_backend_selected,
     u2_data_overrides,
@@ -43,7 +46,6 @@ from _launch_common import (  # noqa: E402
     u2_forwarded_env,
     u2_missing_assets,
     u2_required_asset_vars,
-    unique_hf_cache_dirs,
 )
 
 

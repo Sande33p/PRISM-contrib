@@ -165,7 +165,8 @@ def test_design_variants_are_complete():
 
 
 def test_u2_backend_selected_follows_defaults():
-    from tools._launch_common import load_model_group_config, u2_backend_selected
+    from tools._launch_common import load_model_group_config
+    from tools._launch_u2 import u2_backend_selected
 
     group = load_model_group_config(REPO_ROOT, "u2_native_omnimodal")
     assert u2_backend_selected(group, {}, [], REPO_ROOT) is True
