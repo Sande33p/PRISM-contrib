@@ -217,6 +217,18 @@ _OPENS: Final = MappingProxyType({")": "(", "]": "[", "}": "{"})
 # backslashes and its UTF-16 code unit, in either letter case. The run is a
 # power of two unless it holds a literal backslash (``_is_pure_escape``).
 _HOST_ESCAPE: Final = re.compile(r"(\\+)u([0-9A-Fa-f]{4})")
+# A JSON string escape at one level of JSON, wherever it is in a string
+# (``_json_views``): '\"', '\\', '\/', '\b', '\f', '\n', '\r', '\t' or a
+# '\uXXXX' in either letter case. Any other backslash is kept as it is.
+_JSON_ESCAPE: Final = re.compile(r"\\(?:([\"\\/bfnrt])|u([0-9A-Fa-f]{4}))")
+_JSON_SIMPLE_ESCAPES: Final = MappingProxyType(
+    {'"': '"', "\\": "\\", "/": "/", "b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+)
+# How many levels of JSON escapes ``_json_views`` decodes. A level that decodes
+# an escape shortens the text, and a run of 2**k backslashes takes k + 1
+# levels, so json.dumps's own output resolves long before this; text that still
+# holds an escape after it is not resolved, and the gate refuses it.
+_MAX_JSON_LEVELS: Final = 32
 # A URI scheme at the start of a ``${oc.env:VAR,default}`` default.
 _SCHEME: Final = re.compile(r"[A-Za-z][A-Za-z0-9+.\-]*:")
 
@@ -476,7 +488,9 @@ class OlmoPr21Resolution:
         ``<site-default>`` and any other absolute path ``<private-path>``. A
         path with repeated leading slashes is absolute, and a ``file:``, ``s3:``
         or other URI that is not ``http`` or ``https`` names a site location,
-        so it keeps only its scheme (``file:<private-path>``). The config is
+        so it keeps only its scheme (``file:<private-path>``). A path spelled
+        with JSON escapes ('\\/', '\\u002f'), in a bare JSON string, an object
+        or an override, is redacted where it is spelled. The config is
         published as ``public_config_json`` with its own digest,
         ``public_config_sha256``; ``private_config_sha256`` is the digest of the
         exact config, which this record does not hold. Nothing executable is
@@ -2025,7 +2039,11 @@ def check_publishable(record: Any, *, private_roots: Iterable[str] = ()) -> None
     """Reject a record meant for publication that still holds a private path.
 
     Every key and string is checked, and a string that holds JSON is parsed and
-    checked too. An absolute or home-relative path is rejected, with any number
+    checked too. So is each level of the JSON escapes in a string, wherever
+    they are (``_json_views``): in a bare JSON string, an override or prose an
+    escaped slash ('\\/', '\\u002f') is judged as the path it spells, and a
+    string whose escapes do not resolve within ``_MAX_JSON_LEVELS`` levels is
+    rejected. An absolute or home-relative path is rejected, with any number
     of leading slashes and whatever URI scheme precedes it (``file:``, ``s3:``),
     and it runs to the end of its token, brackets included. Only the scheme,
     authority and path of an ``http`` or ``https`` URL whose authority is a
@@ -2072,10 +2090,18 @@ def _check_public(value: Any, where: str, roots: tuple[str, ...], problems: list
 
 
 def _is_private(text: str, roots: tuple[str, ...]) -> bool:
-    return (
-        next(_site_paths(text), None) is not None
-        or "//" in _outside_public_urls(text)
-        or any(root in text for root in roots)
+    """Whether ``text`` holds a private path as it is or at any level of JSON escapes.
+
+    Each level ``_json_views`` decodes is checked like the text itself, so an
+    escaped spelling ('\\/', '\\u002f') is judged as the path it spells. Text
+    whose escapes do not resolve within ``_MAX_JSON_LEVELS`` is private.
+    """
+    views, resolved = _json_views(text)
+    return not resolved or any(
+        next(_site_paths(view), None) is not None
+        or "//" in _outside_public_urls(view)
+        or any(root in view for root in roots)
+        for view in (text, *(view for view, _ in views))
     )
 
 
@@ -2289,8 +2315,82 @@ def _nested_json(text: str) -> Any:
         return _MISSING
 
 
+def _json_unescape(text: str) -> tuple[str, list[int]] | None:
+    """Decode one level of JSON string escapes wherever they are in ``text``.
+
+    Return the decoded text and, for each of its indices and its end, the
+    index in ``text`` where that character's spelling starts; None if
+    ``text`` holds no escape (``_JSON_ESCAPE``). Escapes are read left to
+    right as ``json.loads`` reads a string, so '\\\\/' is a backslash and then
+    '/', and a high surrogate escape right before a low one is one character.
+    Where a JSON payload starts does not matter: a bare string, an object, a
+    ``key='...'`` override, a CLI entry and prose are decoded alike.
+    """
+    escapes = list(_JSON_ESCAPE.finditer(text))
+    if not escapes:
+        return None
+    chars: list[str] = []
+    origin: list[int] = []
+    last = 0
+    index = 0
+    while index < len(escapes):
+        escape = escapes[index]
+        index += 1
+        chars.append(text[last : escape.start()])
+        origin.extend(range(last, escape.start()))
+        last = escape.end()
+        if escape.group(1) is not None:
+            chars.append(_JSON_SIMPLE_ESCAPES[escape.group(1)])
+        else:
+            code = int(escape.group(2), 16)
+            low = escapes[index] if index < len(escapes) else None
+            if (
+                0xD800 <= code < 0xDC00
+                and low is not None
+                and low.start() == last
+                and low.group(2) is not None
+                and 0xDC00 <= int(low.group(2), 16) < 0xE000
+            ):
+                code = 0x10000 + (code - 0xD800) * 0x400 + (int(low.group(2), 16) - 0xDC00)
+                last = low.end()
+                index += 1
+            chars.append(chr(code))
+        origin.append(escape.start())
+    chars.append(text[last:])
+    origin.extend(range(last, len(text) + 1))
+    return "".join(chars), origin
+
+
+def _json_views(text: str) -> tuple[list[tuple[str, list[int]]], bool]:
+    """Return each level of JSON escapes in ``text`` decoded, and whether they resolved.
+
+    Level k is level k - 1 with its escapes decoded (``_json_unescape``),
+    with a map from each of its indices to an index in ``text``, so a span
+    found in it is a span of ``text``. The levels stop where no escape is
+    left, at most ``_MAX_JSON_LEVELS`` of them; False if one is left there.
+    The publication gate, the private roots and the redactor all read
+    escaped spellings through this.
+    """
+    views: list[tuple[str, list[int]]] = []
+    current = text
+    for _ in range(_MAX_JSON_LEVELS):
+        decoded = _json_unescape(current)
+        if decoded is None:
+            return views, True
+        current, step = decoded
+        if views:
+            mapped = views[-1][1]
+            step = [mapped[position] for position in step]
+        views.append((current, step))
+    return views, _JSON_ESCAPE.search(current) is None
+
+
 def _private_roots(record: Any) -> set[str]:
-    """Return every site path in ``record``, nested JSON included."""
+    """Return every site path in ``record``, nested JSON and JSON escapes included.
+
+    A site path that only a level of JSON escapes shows is a root both as it
+    is decoded and as it is spelled in ``record``.
+    """
     roots: set[str] = set()
     if isinstance(record, Mapping):
         for key, item in record.items():
@@ -2300,6 +2400,9 @@ def _private_roots(record: Any) -> set[str]:
             roots |= _private_roots(item)
     elif isinstance(record, str):
         roots.update(record[start:end] for start, end in _site_paths(record))
+        for view, origin in _json_views(record)[0]:
+            for start, end in _site_paths(view):
+                roots.update((view[start:end], record[origin[start] : origin[end]]))
         nested = _nested_json(record)
         if nested is not _MISSING:
             roots |= _private_roots(nested)
@@ -2320,18 +2423,52 @@ def _redact_text(text: str, named: Mapping[str, str]) -> str:
     fragment is not, and a URL with any other authority keeps only its scheme
     (``https:<private-path>``). The publication gate finds the same
     site paths, so whatever this leaves passes it unless a doubled slash
-    outside a public URL is left.
+    outside a public URL is left. Then a site path that only a level of JSON
+    escapes shows (``_json_views``, '\\/zq7' or '\\u002fzq7') has its spelling
+    in the text replaced the same way (``_redact_escaped``).
     """
     for value, placeholder in named.items():
         text = text.replace(value, placeholder)
     text = _ENV_DEFAULT.sub(_env_default_placeholder, text)
+    return _redact_escaped(_replace_spans(text, _site_paths(text)))
+
+
+def _replace_spans(text: str, spans: Iterable[tuple[int, int]]) -> str:
+    """Replace each of the ordered, disjoint ``spans`` of ``text`` with ``PRIVATE_PATH``."""
     kept: list[str] = []
     last = 0
-    for start, end in _site_paths(text):
+    for start, end in spans:
         kept += [text[last:start], PRIVATE_PATH]
         last = end
     kept.append(text[last:])
     return "".join(kept)
+
+
+def _redact_escaped(text: str) -> str:
+    """Replace the spelling of each site path that a level of JSON escapes shows.
+
+    The first level of ``_json_views`` that shows a site path has each one's
+    span in ``text`` replaced with ``PRIVATE_PATH``, and the levels are read
+    again, until none shows one. The placeholder holds no slash or backslash
+    and no escape runs across its '<' and '>', so each round removes a
+    spelled slash for good and this ends.
+    The rest of the text is kept as it is: '"\\"\\\\/zq7\\""' becomes
+    '"\\"<private-path>\\""', still JSON at each level. Text whose escapes do
+    not resolve is left for the publication gate, which refuses it.
+    """
+    for _ in range(len(text) + 1):
+        spans = next(
+            (
+                [(origin[start], origin[end]) for start, end in found]
+                for view, origin in _json_views(text)[0]
+                if (found := list(_site_paths(view)))
+            ),
+            None,
+        )
+        if spans is None:
+            break
+        text = _replace_spans(text, spans)
+    return text
 
 
 def _env_default_placeholder(match: re.Match[str]) -> str:
