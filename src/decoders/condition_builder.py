@@ -252,6 +252,21 @@ def layout_alm_edit(
     The final assistant turn stays open (the anchor is a prefix), so the
     queries follow the allowed prompt directly.
     """
+    return layout_plan(plan, records, codec, queries=True)
+
+
+def layout_plan(
+    plan: ConversationPlan,
+    records: Iterable[ObservationRecord],
+    codec: TextCodec,
+    *,
+    queries: bool,
+) -> ExampleLayout:
+    """Return the run layout of a target-free plan.
+
+    ``queries`` appends the eight crystal readout queries (``alm_edit``); a
+    forecast or expression plan passes ``False`` and has no query run.
+    """
     bound = iter(bind_records(SlotPlan((plan,)), records))
     runs: list[Run] = []
     last = len(plan.turns) - 1
@@ -269,7 +284,8 @@ def layout_alm_edit(
             head.extend(codec.turn_close(turn.role))
         if head:
             runs.append(TextRun(tuple(head), turn.role))
-    runs.append(QueryRun())
+    if queries:
+        runs.append(QueryRun())
     return ExampleLayout(plan.sample_id, tuple(runs))
 
 
@@ -510,6 +526,7 @@ def build_decoder_condition(
     metadata: DecoderMetadata | None = None,
     state_rows: Tensor | None = None,
     targets: Mapping[str, Any] | None = None,
+    require_queries: bool = True,
 ) -> DecoderCondition:
     """Return the target-free condition for the backend's final ``states``.
 
@@ -523,6 +540,9 @@ def build_decoder_condition(
             came from (``-1`` for a state row with none, such as repadding).
             Defaults to the identity. Spans are rebased through it.
         targets: Supervised targets, scanned so none can reach the condition.
+        require_queries: ``True`` (the crystal route) demands the eight
+            queries as the last valid rows; ``False`` (forecast, expression)
+            demands that no query ID or span is present.
 
     Raises:
         ConditionSpanError: for a misaligned map or span.
@@ -572,13 +592,15 @@ def build_decoder_condition(
         provenance=provenance,
         token_ids=token_ids,
     )
-    verify_condition(condition, table)
+    verify_condition(condition, table, require_queries=require_queries)
     if targets is not None:
         assert_target_free(condition, targets)
     return condition
 
 
-def verify_condition(condition: DecoderCondition, table: AtomsQueryTable) -> None:
+def verify_condition(
+    condition: DecoderCondition, table: AtomsQueryTable, *, require_queries: bool = True
+) -> None:
     """Check a condition's spans against its rows and its queries.
 
     Every span lies within the example's valid rows and does not overlap
@@ -594,7 +616,10 @@ def verify_condition(condition: DecoderCondition, table: AtomsQueryTable) -> Non
         raise ConditionSpanError("the condition needs token_ids")
     batch, length = valid.shape
     query = torch.tensor(table.ids, dtype=torch.long, device=ids.device)
-    table.locate(ids, valid)
+    if require_queries:
+        table.locate(ids, valid)
+    elif bool(table.is_metadata(ids).any()) or QUERY_SPAN_KEY in condition.modality_spans:
+        raise ConditionSpanError("this task takes no readout queries but the condition has them")
     for key, per_example in condition.modality_spans.items():
         if len(per_example) != batch:
             raise ConditionSpanError(f"span {key!r} must list every example")
@@ -681,6 +706,34 @@ def assert_target_free(condition: DecoderCondition, targets: Mapping[str, Any]) 
                 and torch.equal(held, target)
             ):
                 raise ConditionLeakError("a tensor in the condition equals a target")
+
+
+def assert_context_target_free(context: AssembledContext, targets: Mapping[str, Any]) -> None:
+    """Refuse assembled input rows that share storage with, or equal, a target.
+
+    Run before the backbone pass; :func:`assert_target_free` repeats the scan
+    on the finished condition.
+
+    Raises:
+        ConditionLeakError: on any such leak.
+    """
+    held_tensors = [context.embeds, context.token_ids, *_tensors(context.provenance)]
+    for target in _tensors(targets):
+        for held in held_tensors:
+            if held.numel() == 0 or target.numel() == 0:
+                continue
+            if held.untyped_storage().data_ptr() == target.untyped_storage().data_ptr():
+                raise ConditionLeakError("the input rows share storage with a target")
+            if (
+                held.shape == target.shape
+                and held.dtype == target.dtype
+                and held.device == target.device
+                and torch.equal(held, target)
+            ):
+                raise ConditionLeakError("the input rows equal a target")
+    for key in _flat_keys(context.provenance):
+        if key in TARGET_KEYS:
+            raise ConditionLeakError(f"the input provenance carries the target-like field {key!r}")
 
 
 def conditions_equal(left: DecoderCondition, right: DecoderCondition) -> bool:
@@ -791,12 +844,14 @@ __all__ = (
     "TextCodec",
     "TextRun",
     "assemble_structured_context",
+    "assert_context_target_free",
     "assert_target_free",
     "build_decoder_condition",
     "build_decoder_metadata",
     "conditions_equal",
     "gather_crystal_rows",
     "layout_alm_edit",
+    "layout_plan",
     "plan_alm_edit",
     "plan_passes",
     "verify_condition",
