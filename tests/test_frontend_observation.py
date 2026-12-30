@@ -2,7 +2,10 @@
 
 from __future__ import annotations
 
+import contextlib
 import dataclasses
+import re
+from collections.abc import Callable
 from pathlib import Path
 from typing import get_args
 
@@ -13,6 +16,7 @@ from src.backends import execution
 from src.frontend.observation import (
     DNA_SEQUENCE_ROLES,
     OBSERVATION_MODALITIES,
+    SUPPORTED_VALUE_DTYPES,
     AbsentObservationError,
     ObservationRecord,
     encoder_key,
@@ -272,3 +276,168 @@ def test_encoder_key_shares_the_parent_dna_encoder() -> None:
     assert {name: encoder_key(name) for name in OBSERVATION_MODALITIES} == expected
     with pytest.raises(ValueError, match="modality"):
         encoder_key("text")
+
+
+# Validity ownership (SF-184-1). Each check runs in normal mode, under
+# torch.no_grad() (version counters) and under torch.inference_mode(), whose
+# inference tensors track no version counter (a construction-time snapshot).
+_MODES: dict[str, Callable[[], contextlib.AbstractContextManager[object]]] = {
+    "normal": contextlib.nullcontext,
+    "no_grad": torch.no_grad,
+    "inference_mode": torch.inference_mode,
+}
+
+#: Caller buffer reuse: (valid, projected_rows) at construction, then later.
+_CALLER_CHANGES = {
+    "valid_to_invalid": (([True, True, True], [0, 1, 2]), ([True, False, True], [0, -1, 2])),
+    "invalid_to_valid": (([True, False, True], [0, -1, 2]), ([True, True, True], [0, 1, 2])),
+    "all_invalid": (([True, True, True], [0, 1, 2]), ([False, False, False], [-1, -1, -1])),
+}
+
+#: In-place change to a record's own copy, which starts as valid [True, False,
+#: True] and projected_rows [0, -1, 2]: (field, change) -> (row or None for
+#: every row, new value).
+_RECORD_CHANGES = {
+    ("valid", "valid_to_invalid"): (0, False),
+    ("valid", "invalid_to_valid"): (1, True),
+    ("valid", "all_invalid"): (None, False),
+    ("projected_rows", "valid_to_invalid"): (0, -1),
+    ("projected_rows", "invalid_to_valid"): (1, 1),
+    ("projected_rows", "all_invalid"): (None, -1),
+}
+
+
+def test_review_reproduction_keeps_the_record_copies() -> None:
+    # SF-184-1 as reported: an all-valid record, then the caller reuses its
+    # buffers to mark row 1 invalid. The record keeps its own copies.
+    values = torch.tensor([[1.0, 2.0], [3.0, 4.0]], requires_grad=True)
+    valid = torch.tensor([True, True])
+    projected = torch.tensor([0, 1])
+    record = ObservationRecord(0, 0, 0, "image", "image-0", "user", values, valid, projected, {})
+    valid[1] = False
+    projected[1] = -1
+    obs = to_backend_observation(record, turn=0, input_width=2)
+    assert record.valid_count == int(record.valid.sum()) == obs.rows.shape[0] == 2
+    assert record.valid.tolist() == [True, True] and record.projected_rows.tolist() == [0, 1]
+    assert obs.rows is values
+
+
+@pytest.mark.parametrize("mode", sorted(_MODES))
+@pytest.mark.parametrize("change", sorted(_CALLER_CHANGES))
+def test_caller_buffer_changes_never_reach_the_record(mode: str, change: str) -> None:
+    # The review's reproduction, both directions and the all-invalid case: the
+    # caller reuses its mask and index buffers after construction.
+    (start_valid, start_rows), (later_valid, later_rows) = _CALLER_CHANGES[change]
+    kept = [row for row, ok in enumerate(start_valid) if ok]
+    leaf = torch.randn(3, 2, generator=_generator(10))
+    for row, ok in enumerate(start_valid):
+        if not ok:
+            leaf[row] = float("nan")  # invalid row: may hold anything
+    leaf.requires_grad_(mode == "normal")
+    with _MODES[mode]():
+        valid, rows = torch.tensor(start_valid), torch.tensor(start_rows)
+        record = _record(values=leaf, valid=valid, projected_rows=rows)
+        assert record.valid is not valid and record.projected_rows is not rows
+        valid.copy_(torch.tensor(later_valid))
+        rows.copy_(torch.tensor(later_rows))
+        obs = to_backend_observation(record, turn=0, input_width=2)
+        assert record.valid_count == int(record.valid.sum()) == obs.rows.shape[0] == len(kept)
+        assert not record.is_absent
+        assert record.valid.tolist() == start_valid
+        assert record.projected_rows.tolist() == start_rows
+    assert record.values is leaf
+    assert (obs.rows is leaf) == (len(kept) == len(start_valid))
+    torch.testing.assert_close(obs.rows.detach(), leaf.detach()[kept], rtol=0, atol=0)
+    if mode == "normal":
+        upstream = torch.randn(len(kept), 2, generator=_generator(11))
+        (obs.rows * upstream).sum().backward()
+        expected = torch.zeros(3, 2)
+        expected[kept] = upstream
+        torch.testing.assert_close(leaf.grad, expected, rtol=0, atol=0)
+
+
+@pytest.mark.parametrize("mode", sorted(_MODES))
+@pytest.mark.parametrize(("name", "change"), sorted(_RECORD_CHANGES))
+def test_in_place_changes_to_the_record_copies_are_refused(
+    mode: str, name: str, change: str
+) -> None:
+    row, value = _RECORD_CHANGES[(name, change)]
+    with _MODES[mode]():
+        record = _record(
+            values=torch.randn(3, 2, generator=_generator(12)),
+            valid=torch.tensor([True, False, True]),
+            projected_rows=torch.tensor([0, -1, 2]),
+        )
+        assert record.valid.is_inference() == (mode == "inference_mode")
+        checks: dict[str, Callable[[], object]] = {
+            "valid_count": lambda: record.valid_count,
+            "is_absent": lambda: record.is_absent,
+            "conversion": lambda: to_backend_observation(record, turn=0, input_width=2),
+        }
+        # No false alarm before the change; reading the copies changes nothing.
+        assert (record.valid_count, record.is_absent) == (2, False)
+        assert to_backend_observation(record, turn=0, input_width=2).rows.shape == (2, 2)
+        assert record.valid.tolist() == [True, False, True]
+        assert int(record.projected_rows.sum()) == 1
+        copy = getattr(record, name)
+        if row is None:
+            copy.fill_(value)
+        else:
+            copy[row] = value
+        message = rf"validity metadata changed after construction \({name} was modified in place\)"
+        for check in checks.values():
+            with pytest.raises(ValueError, match=message):
+                check()
+
+
+def test_supported_value_dtypes_are_the_four_ordinary_precisions() -> None:
+    assert SUPPORTED_VALUE_DTYPES == (torch.float16, torch.bfloat16, torch.float32, torch.float64)
+
+
+#: Every FP8 dtype of the installed torch, plus the known names (absent ones skip).
+_FLOAT8_NAMES = sorted(
+    {"float8_e4m3fn", "float8_e4m3fnuz", "float8_e5m2", "float8_e5m2fnuz", "float8_e8m0fnu"}
+    | {name for name in dir(torch) if name.startswith("float8_")}
+)
+
+
+@pytest.mark.parametrize("name", _FLOAT8_NAMES)
+def test_float8_values_are_refused_never_cast(name: str) -> None:
+    # SF-184-2: FP8 passes the floating check but breaks the filtered backward.
+    dtype = getattr(torch, name, None)
+    if not isinstance(dtype, torch.dtype):
+        pytest.skip(f"torch {torch.__version__} has no {name}")
+    values = torch.ones(4, 3).to(dtype).requires_grad_()
+    message = (
+        f"values dtype {dtype} is not supported; supported dtypes are "
+        "torch.float16, torch.bfloat16, torch.float32, torch.float64"
+    )
+    with pytest.raises(ValueError, match=re.escape(message)):
+        _record(values=values)
+
+
+@pytest.mark.parametrize("path", ["all_valid", "mixed"])
+@pytest.mark.parametrize("dtype", [torch.float16, torch.bfloat16, torch.float32, torch.float64])
+def test_supported_dtypes_convert_on_both_paths_with_exact_gradients(
+    dtype: torch.dtype, path: str
+) -> None:
+    gen = _generator(13)
+    leaf = torch.randn(4, 3, generator=gen).to(dtype)
+    if path == "all_valid":
+        valid, rows, kept = [True, True, True, True], [0, 1, 2, 3], [0, 1, 2, 3]
+    else:
+        valid, rows, kept = [True, False, True, True], [0, -1, 1, 2], [0, 2, 3]
+        leaf[1] = float("nan")
+    leaf.requires_grad_(True)
+    record = _record(values=leaf, valid=torch.tensor(valid), projected_rows=torch.tensor(rows))
+    obs = to_backend_observation(record, turn=0, input_width=3)
+    assert record.values is leaf
+    assert (obs.rows is leaf) == (path == "all_valid")
+    assert obs.rows.dtype == dtype
+    torch.testing.assert_close(obs.rows.detach(), leaf.detach()[kept], rtol=0, atol=0)
+    upstream = torch.randn(len(kept), 3, generator=gen).to(dtype)
+    (obs.rows * upstream).sum().backward()
+    # Hand oracle: the gradient is upstream on the kept rows and zero elsewhere.
+    expected = torch.zeros(4, 3, dtype=dtype)
+    expected[kept] = upstream
+    torch.testing.assert_close(leaf.grad, expected, rtol=0, atol=0)
