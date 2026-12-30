@@ -4,7 +4,9 @@
         --overrides-json '<JSON list of Hydra overrides>' [--report-module <module>] \
         [--missing-checkpoint]
     python -I -B tests/olmo_pr21_freeze_probe.py --repo <checkout> --out <dir> \
-        --loader-calls '<JSON object: case name -> list of Hydra overrides>' [--real-loader]
+        --loader-calls '<JSON object: case name -> list of Hydra overrides>' [--real-loader] \
+        [--local-dirs '<JSON object: case name -> list of load paths>' \
+         [--group-rank <0 or 1> --group-init <init method URL>]]
 
 The probe builds the PR #21 model from ``<checkout>`` with that checkout's own
 Hydra config, ``build_model_config``, ``build_training_config``,
@@ -35,7 +37,18 @@ is faked and its barriers are counted). It records every backbone
 before it, and how construction failed, and writes ``probe.json``. Each
 recorded call raises ``OSError``, so nothing is loaded. With ``--real-loader``
 the call first runs the real ``from_pretrained`` from the local cache and
-records the input-embedding table it returned, or the error it raised.
+records the input-embedding table it returned, or the error it raised. The
+faked group is two gloo ranks, and an all-reduce sums what this rank sent over
+both, as if the other rank had sent the same.
+
+With ``--local-dirs`` each load path of a case runs in its own scratch working
+directory instead, and the paths the case lists find a directory named after
+the backbone ID there. The two rank paths then form one simulated group: a first
+pass stops each rank at its first all-reduce and keeps what it sent, and a
+second pass gives every rank's all-reduce the sum of both. Each path also
+records its all-reduces and the error message. With ``--group-rank`` and
+``--group-init`` the process instead joins a real two-rank gloo group as that
+rank, and builds only that rank's path, with real barriers and all-reduces.
 
 It does not import ``src.benchmark`` unless ``--report-module`` names it, so it
 also runs against another checkout, such as the OLMo baseline worktree. Run it
@@ -76,6 +89,10 @@ ABSENT = "<absent>"
 # Backbone load paths of UnifiedTransformer: name -> local rank (None: one process).
 LOAD_PATHS = {"single": None, "rank0": "0", "rank1": "1"}
 RANK_ENV = ("PALS_LOCAL_RANKID", "LOCAL_RANK")
+# The rank paths are the two ranks of one gloo group.
+GROUP_BACKEND = "gloo"
+GROUP_SIZE = 2
+GROUP_TIMEOUT_SECONDS = 30
 
 TEXT_CONVERSATION = (
     {"role": "system", "content": "You are a helpful assistant."},
@@ -95,6 +112,9 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
     parser.add_argument("--overrides-json", default=None)
     parser.add_argument("--loader-calls", default=None)
     parser.add_argument("--real-loader", action="store_true")
+    parser.add_argument("--local-dirs", default=None)
+    parser.add_argument("--group-rank", default=None, type=int, choices=range(GROUP_SIZE))
+    parser.add_argument("--group-init", default=None)
     parser.add_argument("--report-module", default=None)
     parser.add_argument("--missing-checkpoint", action="store_true")
     args = parser.parse_args(argv)
@@ -104,6 +124,12 @@ def _parse(argv: list[str] | None) -> argparse.Namespace:
         parser.error("--loader-calls takes neither --report-module nor --missing-checkpoint")
     if args.real_loader and args.loader_calls is None:
         parser.error("--real-loader needs --loader-calls")
+    if args.local_dirs is not None and args.loader_calls is None:
+        parser.error("--local-dirs needs --loader-calls")
+    if (args.group_rank is None) != (args.group_init is None):
+        parser.error("give both or neither of --group-rank and --group-init")
+    if args.group_rank is not None and args.local_dirs is None:
+        parser.error("--group-rank needs --local-dirs")
     return args
 
 
@@ -235,18 +261,61 @@ def _check_origins(modules: tuple[Any, ...], repo: Path) -> None:
             raise SystemExit(f"{module.__name__} was not imported from the target checkout")
 
 
+class _Sent(BaseException):
+    """Stops a first group pass at a rank's first all-reduce, keeping what it sent.
+
+    A ``BaseException``, so the model's ``except Exception`` blocks let it through.
+    """
+
+    def __init__(self, sent: list[Any]) -> None:
+        super().__init__(sent)
+        self.sent = sent
+
+
+def _send_and_stop(sent: list[Any]) -> list[Any]:
+    raise _Sent(sent)
+
+
+def _no_other_rank(sent: list[Any]) -> list[Any]:
+    # In a real group this all-reduce would wait for a rank that never sends.
+    raise RuntimeError("the other rank of the group never reached this all-reduce")
+
+
+def _same_on_every_rank(sent: list[Any]) -> list[Any]:
+    return [value * GROUP_SIZE for value in sent]
+
+
 def _record_backbone_loads(
-    model_module: Any, model_config: Any, repo: Path, *, local_rank: str | None, real: bool
+    model_module: Any,
+    model_config: Any,
+    repo: Path,
+    *,
+    local_rank: str | None,
+    real: bool,
+    cwd: Path | None = None,
+    reduce: Any = _same_on_every_rank,
+    detail: bool = False,
 ) -> dict[str, Any]:
-    """Construct the model on one load path; record each backbone load and the failure."""
+    """Construct the model on one load path; record each backbone load and the failure.
+
+    On a rank path, unless a real process group is initialized, the group is
+    faked: ``reduce`` maps what this rank sends to an all-reduce to what it
+    gets back. In a real group the barriers and all-reduces run for real. The
+    model is built in ``cwd`` (default: the checkout). ``detail`` adds each
+    all-reduce and the error message to the record.
+    """
     from unittest import mock
 
     import torch
     import transformers
 
+    dist = torch.distributed
+    real_group = dist.is_available() and dist.is_initialized()
     original = transformers.AutoModelForCausalLM.from_pretrained
+    original_barrier, original_all_reduce = dist.barrier, dist.all_reduce
     calls: list[dict[str, Any]] = []
     barriers = [0]
+    collectives: list[dict[str, Any]] = []
 
     def from_pretrained(*args: Any, **kwargs: Any):
         call = {
@@ -272,8 +341,32 @@ def _record_backbone_loads(
         }
         raise OSError("the probe stops after the backbone load")
 
-    def barrier(*_args: Any, **_kwargs: Any) -> None:
+    def barrier(*args: Any, **kwargs: Any) -> None:
         barriers[0] += 1
+        if real_group:
+            original_barrier(*args, **kwargs)
+
+    def all_reduce(tensor: Any, *args: Any, **kwargs: Any) -> None:
+        op = kwargs.get("op", args[0] if args else dist.ReduceOp.SUM)
+        sent = tensor.tolist()
+        collective = {
+            "op": "SUM" if op == dist.ReduceOp.SUM else repr(op),
+            "options": sorted(kwargs),
+            "dtype": str(tensor.dtype),
+            "shape": list(tensor.shape),
+            "device": str(tensor.device),
+            "sent": sent,
+            "barriers_before": barriers[0],
+            "loads_before": len(calls),
+        }
+        collectives.append(collective)
+        if real_group:
+            original_all_reduce(tensor, *args, **kwargs)
+        elif op != dist.ReduceOp.SUM:
+            raise AssertionError(f"the probe fakes a SUM all-reduce only, not {op!r}")
+        else:
+            tensor.copy_(torch.tensor(reduce(sent), dtype=tensor.dtype))
+        collective["received"] = tensor.tolist()
 
     environ = {key: value for key, value in os.environ.items() if key not in RANK_ENV}
     if local_rank is not None:
@@ -284,26 +377,120 @@ def _record_backbone_loads(
         mock.patch.object(model_module, "TimeSeriesEncoder", _encoder_stub("time_series")),
         mock.patch.object(model_module, "DNAEncoder", _encoder_stub("dna")),
     ]
+    if local_rank is not None and not real_group:
+        patches += [
+            mock.patch.object(dist, "is_initialized", lambda: True),
+            mock.patch.object(dist, "get_backend", lambda *_args, **_kwargs: GROUP_BACKEND),
+            mock.patch.object(dist, "get_world_size", lambda *_args, **_kwargs: GROUP_SIZE),
+        ]
     if local_rank is not None:
         patches += [
-            mock.patch.object(torch.distributed, "is_initialized", lambda: True),
-            mock.patch.object(torch.distributed, "barrier", barrier),
+            mock.patch.object(dist, "barrier", barrier),
+            mock.patch.object(dist, "all_reduce", all_reduce),
         ]
     with contextlib.ExitStack() as stack:
         for patch in patches:
             stack.enter_context(patch)
-        stack.enter_context(_working_directory(repo))
+        stack.enter_context(_working_directory(repo if cwd is None else cwd))
         try:
             model_module.UnifiedTransformer(model_config)
         except Exception as exc:
             error = type(exc).__name__
             cause = type(exc.__cause__).__name__ if exc.__cause__ else None
+            message = str(exc)
         else:
-            error = cause = None
-    return {"calls": calls, "barriers": barriers[0], "error": error, "cause": cause}
+            error = cause = message = None
+    record = {"calls": calls, "barriers": barriers[0], "error": error, "cause": cause}
+    if detail:
+        record.update(message=message, collectives=collectives)
+    return record
 
 
-def _loader_calls(repo: Path, out: Path, cases: dict[str, list[str]], *, real: bool) -> int:
+def _group_loads(
+    model_module: Any,
+    model_config: Any,
+    repo: Path,
+    workdir: Path,
+    local_dir_on: list[str],
+    *,
+    real: bool,
+    group_rank: int | None,
+) -> dict[str, Any]:
+    """Build the model on each load path of one case, each in its own working directory.
+
+    The paths in ``local_dir_on`` find a directory named after the backbone ID
+    in theirs. In a real group only this process's rank path runs. Otherwise the
+    rank paths form one simulated group: a first pass stops each rank at its first
+    all-reduce and keeps what it sent; a second pass gives every rank's all-reduce
+    the sum of both, or fails it if a rank never sent.
+    """
+    unknown = sorted(set(local_dir_on) - set(LOAD_PATHS))
+    if unknown:
+        raise SystemExit(f"--local-dirs names unknown load paths: {unknown}")
+    cwds = {}
+    for path in LOAD_PATHS:
+        cwds[path] = workdir / path
+        cwds[path].mkdir(parents=True)
+        if path in local_dir_on:
+            (cwds[path] / str(model_config.llm_backbone_id)).mkdir(parents=True)
+
+    def run(path: str, reduce: Any = _no_other_rank) -> dict[str, Any]:
+        return _record_backbone_loads(
+            model_module,
+            model_config,
+            repo,
+            local_rank=LOAD_PATHS[path],
+            real=real,
+            cwd=cwds[path],
+            reduce=reduce,
+            detail=True,
+        )
+
+    if group_rank is not None:
+        path = f"rank{group_rank}"
+        return {path: run(path)}
+    sent = {}
+    for path, local_rank in LOAD_PATHS.items():
+        if local_rank is None:
+            continue
+        try:
+            run(path, _send_and_stop)
+        except _Sent as stop:
+            sent[path] = stop.sent
+    matched = len(sent) == GROUP_SIZE and len({len(values) for values in sent.values()}) == 1
+    reduce = _total_of(sent) if matched else _no_other_rank
+    return {path: run(path, reduce) for path in LOAD_PATHS}
+
+
+def _total_of(sent: dict[str, list[Any]]) -> Any:
+    """What every rank's all-reduce returns: the sum of what each rank sent."""
+    total = [sum(values) for values in zip(*sent.values(), strict=True)]
+    return lambda _sent: total
+
+
+def _join_group(rank: int, init_method: str) -> None:
+    import datetime
+
+    import torch.distributed as dist
+
+    dist.init_process_group(
+        GROUP_BACKEND,
+        init_method=init_method,
+        rank=rank,
+        world_size=GROUP_SIZE,
+        timeout=datetime.timedelta(seconds=GROUP_TIMEOUT_SECONDS),
+    )
+
+
+def _loader_calls(
+    repo: Path,
+    out: Path,
+    cases: dict[str, list[str]],
+    *,
+    real: bool,
+    local_dirs: dict[str, list[str]] | None = None,
+    group: tuple[int, str] | None = None,
+) -> int:
     import torch
     from hydra import compose, initialize_config_dir
 
@@ -319,18 +506,39 @@ def _loader_calls(repo: Path, out: Path, cases: dict[str, list[str]], *, real: b
     import src.train as train_module
 
     _check_origins((config_module, model_module, train_module), repo)
+    if local_dirs is not None and set(local_dirs) - set(cases):
+        raise SystemExit(
+            f"--local-dirs names unknown cases: {sorted(set(local_dirs) - set(cases))}"
+        )
+    if group is not None:
+        _join_group(*group)
     results = {}
-    for name, cfg in configs.items():
-        model_config = train_module.build_model_config(cfg)
-        record = _model_config_record(model_config)
-        record["llm_backbone_snapshot"] = getattr(model_config, "llm_backbone_snapshot", ABSENT)
-        paths = {
-            path: _record_backbone_loads(
-                model_module, model_config, repo, local_rank=local_rank, real=real
-            )
-            for path, local_rank in LOAD_PATHS.items()
-        }
-        results[name] = {"model_config": record, "paths": paths}
+    try:
+        for name, cfg in configs.items():
+            model_config = train_module.build_model_config(cfg)
+            record = _model_config_record(model_config)
+            record["llm_backbone_snapshot"] = getattr(model_config, "llm_backbone_snapshot", ABSENT)
+            if local_dirs is None:
+                paths = {
+                    path: _record_backbone_loads(
+                        model_module, model_config, repo, local_rank=local_rank, real=real
+                    )
+                    for path, local_rank in LOAD_PATHS.items()
+                }
+            else:
+                paths = _group_loads(
+                    model_module,
+                    model_config,
+                    repo,
+                    out / "cwd" / name,
+                    local_dirs.get(name, []),
+                    real=real,
+                    group_rank=None if group is None else group[0],
+                )
+            results[name] = {"model_config": record, "paths": paths}
+    finally:
+        if group is not None:
+            torch.distributed.destroy_process_group()
     summary = {"cases": results}
     (out / "probe.json").write_text(json.dumps(summary, indent=2, sort_keys=True) + "\n")
     return 0
@@ -347,7 +555,14 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit("set ACCELERATE_USE_CPU=1 so the trainer runs on the CPU")
     sys.path.insert(0, str(repo))
     if args.loader_calls is not None:
-        return _loader_calls(repo, out, json.loads(args.loader_calls), real=args.real_loader)
+        return _loader_calls(
+            repo,
+            out,
+            json.loads(args.loader_calls),
+            real=args.real_loader,
+            local_dirs=None if args.local_dirs is None else json.loads(args.local_dirs),
+            group=None if args.group_rank is None else (args.group_rank, args.group_init),
+        )
     overrides = json.loads(args.overrides_json)
 
     from unittest import mock

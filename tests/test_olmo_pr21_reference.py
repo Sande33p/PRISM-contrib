@@ -713,6 +713,220 @@ def test_an_unredacted_record_is_not_published(monkeypatch, resolution):
         resolution.public_record()
 
 
+# Site locations with more than one leading slash or a URI scheme (PRI-152), and
+# their redaction, written by hand: a scheme other than http or https stays as a
+# label and the location after it becomes <private-path>. s3: and gs: name
+# storage a run reads or writes, so they are site locations too, not public URLs.
+SITE_LOCATIONS = (
+    ("//site/private/run", "<private-path>"),
+    ("///site/private/run", "<private-path>"),
+    ("file:///site/private/run", "file:<private-path>"),
+    ("file:/site/private/run", "file:<private-path>"),
+    ("file://localhost/site/private/run", "file:<private-path>"),
+    ("s3://bucket/private/run", "s3:<private-path>"),
+    ("gs://bucket/private/run", "gs:<private-path>"),
+)
+LOCATIONS = tuple(location for location, _ in SITE_LOCATIONS)
+
+
+def _in_every_context(location: str) -> tuple[str, ...]:
+    """Run-plumbing extras that hold ``location`` in each place a path can be."""
+    return (
+        f"hydra.run.dir={location}",
+        f"hydra.sweep.dir='{location}'",
+        f"hydra.sweep.subdir='a,{location}'",
+        f"wandb.project=${{oc.env:PRISM_RUN_ROOT,{location}}}",
+        f'wandb.entity="dir={location}"',
+        f'wandb.mode=\'{{"dir": "{location}"}}\'',
+    )
+
+
+@pytest.mark.parametrize(("location", "redacted"), SITE_LOCATIONS)
+def test_the_public_record_redacts_every_spelling_of_a_site_location(location, redacted):
+    extras = _in_every_context(location)
+    resolved = _resolve(extra_overrides=extras)
+    public = resolved.public_record()
+    shown = [
+        f"hydra.run.dir={redacted}",
+        f"hydra.sweep.dir='{redacted}'",
+        f"hydra.sweep.subdir='a,{redacted}'",
+        "wandb.project=${oc.env:PRISM_RUN_ROOT,<site-default>}",
+        f'wandb.entity="dir={redacted}"',
+        f'wandb.mode=\'{{"dir": "{redacted}"}}\'',
+    ]
+    assert public["extra_overrides"] == shown
+    assert public["hydra_cli"][-len(shown) :] == shown
+    wandb = json.loads(public["public_config_json"])["wandb"]
+    assert wandb["project"] == "${oc.env:PRISM_RUN_ROOT,<site-default>}"
+    assert wandb["entity"] == f"dir={redacted}"
+    assert json.loads(wandb["mode"]) == {"dir": redacted}
+    ref.check_publishable(public)
+    assert "private/run" not in json.dumps(public)
+    # The exact record keeps every value as it was given.
+    private = resolved.private_record()
+    assert private["extra_overrides"] == list(extras)
+    assert private["hydra_cli"][-len(extras) :] == list(extras)
+    exact = json.loads(private["composed_config_json"])["wandb"]
+    assert (exact["project"], exact["entity"], exact["mode"]) == (
+        f"${{oc.env:PRISM_RUN_ROOT,{location}}}",
+        f"dir={location}",
+        f'{{"dir": "{location}"}}',
+    )
+
+
+@pytest.mark.parametrize(("location", "redacted"), SITE_LOCATIONS)
+def test_a_config_leaf_holding_a_site_location_is_redacted(resolution, location, redacted):
+    note = {
+        "whole": location,
+        "quoted": f"'{location}'",
+        "after": [f"dir={location}", f"a,{location}"],
+        "env": f"${{oc.env:PRISM_X,{location}}}",
+        "json": json.dumps({"inner": {"dir": location}}),
+    }
+    exact = json.dumps({**json.loads(resolution.composed_config_json), "note": note})
+    held = dataclasses.replace(
+        resolution,
+        composed_config_json=exact,
+        composed_config_sha256=hashlib.sha256(exact.encode("utf-8")).hexdigest(),
+    )
+    public = held.public_record()
+    published = json.loads(public["public_config_json"])["note"]
+    assert json.loads(published.pop("json")) == {"inner": {"dir": redacted}}
+    assert published == {
+        "whole": redacted,
+        "quoted": f"'{redacted}'",
+        "after": [f"dir={redacted}", f"a,{redacted}"],
+        "env": "${oc.env:PRISM_X,<site-default>}",
+    }
+    ref.check_publishable(public)
+    assert held.private_record()["composed_config_json"] == exact
+
+
+def test_public_urls_and_placeholders_pass_the_public_record_unchanged():
+    extras = (
+        "hydra.run.dir=https://huggingface.co/allenai/OLMo-1B-0724-hf",
+        "hydra.sweep.dir='http://localhost:8080/v1/models?limit=2&sort=name#top'",
+        "hydra.sweep.subdir='<private-path>'",
+        "hydra.job.name='<PRISM_OLMO_SNAPSHOT>'",
+        "hydra.output_subdir='<site-default>'",
+        "wandb.project=${oc.env:PRISM_RUN_URL,https://example.org:8443/a/b}",
+        "wandb.entity=\"${oc.env:PRISM_RUN_URL,'https://example.org/a?x=1&y=two'}\"",
+        "wandb.mode=${oc.env:PRISM_WANDB_MODE,'<site-default>'}",
+    )
+    resolved = _resolve(extra_overrides=extras)
+    public = resolved.public_record()
+    assert public["extra_overrides"] == list(extras)
+    assert public["hydra_cli"][-len(extras) :] == list(extras)
+    wandb = json.loads(public["public_config_json"])["wandb"]
+    assert (wandb["project"], wandb["entity"], wandb["mode"]) == (
+        "${oc.env:PRISM_RUN_URL,https://example.org:8443/a/b}",
+        "${oc.env:PRISM_RUN_URL,'https://example.org/a?x=1&y=two'}",
+        "${oc.env:PRISM_WANDB_MODE,'<site-default>'}",
+    )
+    ref.check_publishable(public)
+
+    # The redacted forms themselves, which Hydra cannot compose, held in the config.
+    note = {
+        "placeholders": [
+            "<private-path>",
+            "<site-default>",
+            SNAPSHOT_PLACEHOLDER,
+            "${oc.env:PRISM_RUN_ROOT,<site-default>}",
+            "file:<private-path>",
+        ],
+        "urls": ["HTTPS://Example.org:443/A/b?c=d", "see <http://example.org/a>, then"],
+    }
+    exact = json.dumps({**json.loads(resolved.composed_config_json), "note": note})
+    held = dataclasses.replace(
+        resolved,
+        composed_config_json=exact,
+        composed_config_sha256=hashlib.sha256(exact.encode("utf-8")).hexdigest(),
+    )
+    shown = held.public_record()
+    assert json.loads(shown["public_config_json"])["note"] == note
+    ref.check_publishable(shown)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "https://huggingface.co/allenai/OLMo-1B-0724-hf",
+        "HTTPS://Example.org:443/A/b?c=d",
+        "http://localhost:8080/v1/models?limit=2&sort=name#top",
+        "see <https://example.org/a>, then http://example.org:80/b",
+        "${oc.env:PRISM_RUN_URL,https://example.org:8443/a/b}",
+        "${oc.env:PRISM_RUN_ROOT,<site-default>}",
+        "<private-path>",
+        "<site-default>",
+        SNAPSHOT_PLACEHOLDER,
+        "file:<private-path>",
+        json.dumps({"url": "https://example.org/a?b=c", "dir": "<private-path>"}),
+    ],
+)
+def test_the_publication_gate_passes_public_urls_and_placeholders(value):
+    ref.check_publishable({"value": value, "after": [f"x={value}", f"a,{value}"]})
+
+
+def _unsanitized_records(location: str) -> list[tuple[dict, str]]:
+    """Records that hold ``location`` unredacted, each with where it is."""
+    return [
+        ({"value": location}, r"\$\.value"),
+        ({"extra_overrides": [f"hydra.run.dir={location}"]}, r"\$\.extra_overrides\[0\]"),
+        ({"cli": [f"data.alm_root=${{oc.env:PRISM_ALM_ROOT,{location}}}"]}, r"\$\.cli\[0\]"),
+        ({"a": [{"b": f"x=a,{location}"}]}, r"\$\.a\[0\]\.b"),
+        ({"note": f"see '{location}'"}, r"\$\.note"),
+        ({"note": f'see "{location}"'}, r"\$\.note"),
+        ({"config": json.dumps({"a": {"b": location}})}, r"\$\.config<json>\.a\.b"),
+        ({location: 1}, r"\$\.<key 0>"),
+    ]
+
+
+@pytest.mark.parametrize("location", LOCATIONS)
+def test_the_publication_gate_refuses_every_spelling_of_a_site_location(location):
+    for record, where in _unsanitized_records(location):
+        with pytest.raises(ref.OlmoPr21PublicationError, match=where) as caught:
+            ref.check_publishable(record)
+        assert "private/run" not in str(caught.value), record
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        "run//site/private/run",
+        "${oc.env:PRISM_RUN_ROOT}//site/private/run",
+        "xhttps://site/private/run",
+        "https:///site/private/run",
+    ],
+)
+def test_the_publication_gate_fails_closed_on_any_other_doubled_slash(value):
+    # No path starts in the first two; the last two are not http or https URLs.
+    with pytest.raises(ref.OlmoPr21PublicationError, match=r"\$\.a") as caught:
+        ref.check_publishable({"a": value})
+    assert "private/run" not in str(caught.value)
+
+
+def test_a_doubled_slash_the_sanitizer_leaves_is_not_published():
+    extras = ("hydra.run.dir=${oc.env:PRISM_RUN_ROOT}//site/private/run",)
+    resolved = _resolve(extra_overrides=extras)
+    with pytest.raises(ref.OlmoPr21PublicationError, match=r"\$\.extra_overrides\[0\]") as caught:
+        resolved.public_record()
+    assert "private/run" not in str(caught.value)
+    assert resolved.private_record()["extra_overrides"] == list(extras)
+
+
+@pytest.mark.parametrize("location", LOCATIONS)
+def test_a_site_location_the_sanitizer_misses_is_not_published(monkeypatch, resolution, location):
+    redact = ref._redact_text
+    monkeypatch.setattr(
+        ref, "_redact_text", lambda text, named: text if location in text else redact(text, named)
+    )
+    held = dataclasses.replace(resolution, extra_overrides=(f"hydra.run.dir={location}",))
+    with pytest.raises(ref.OlmoPr21PublicationError, match=r"\$\.extra_overrides\[0\]") as caught:
+        held.public_record()
+    # Only the missed value is refused: every other site path was redacted.
+    assert "launcher_cli" not in str(caught.value) and "private/run" not in str(caught.value)
+
+
 def _compose(overrides) -> dict:
     from hydra import compose, initialize_config_dir
     from omegaconf import OmegaConf
@@ -1444,6 +1658,97 @@ def test_an_admission_refuses_a_path_hydra_would_parse_differently(tmp_path, par
     arm = dataclasses.replace(ref.OLMO_PR21_ARM, checkpoint=_pin_for(snapshot))
     with pytest.raises(ref.OlmoPr21PinError, match="may hold only letters, digits and"):
         _admit(snapshot_dir=snapshot, pin=arm)
+
+
+CHDIR_MESSAGE = (
+    "could make Hydra change the working directory before train.main runs; the verified "
+    f"tokenizer '{TOKENIZER_DIR}' is a path relative to the repository root"
+)
+PLUMBING = ("wandb.project=prism-bench", "hydra.run.dir=outputs/olmo")
+
+
+@pytest.mark.parametrize(
+    "override",
+    [
+        # Hydra 1.3.2 composes each of these to true: the run would change directory.
+        *(
+            f"hydra.job.chdir={value}"
+            for value in ("true", "True", "TRUE", "yes", "on", "y", "1", "2", "-1", "01")
+        ),
+        *(
+            f"hydra.job.chdir={value}"
+            for value in ("'true'", '"true"', "'yes'", "'1'", "bool(1)", "str(true)")
+        ),
+        # An environment variable decides at launch, whatever the default says.
+        "hydra.job.chdir=${oc.env:PRISM_CHDIR,true}",
+        "hydra.job.chdir=${oc.env:PRISM_CHDIR,false}",
+        # False or unset in Hydra, but not the plain false an admission accepts.
+        *(f"hydra.job.chdir={value}" for value in ("null", "0", "no", "off", "'false'", "bool(0)")),
+        # hydra.job set as a whole can carry chdir.
+        "hydra.job={chdir:true}",
+        "hydra.job={chdir:false}",
+        "hydra.job={name:foo}",
+    ],
+)
+def test_an_admission_refuses_an_override_that_could_change_the_working_directory(
+    admitted, override
+):
+    snapshot, arm, _ = admitted
+    with pytest.raises(ref.OlmoPr21PinError, match=re.escape(CHDIR_MESSAGE)) as caught:
+        _admit(snapshot_dir=snapshot, pin=arm, extra_overrides=(*PLUMBING, override))
+    assert f"extra override {override!r} could make" in str(caught.value)
+
+
+@pytest.mark.parametrize(
+    "extras",
+    [
+        ("hydra.job.chdir=false", "hydra.job.chdir=true"),
+        ("hydra.job.chdir=true", "hydra.job.chdir=false"),
+    ],
+    ids=["false-then-true", "true-then-false"],
+)
+def test_every_chdir_override_is_checked_not_only_the_last(admitted, extras):
+    snapshot, arm, _ = admitted
+    with pytest.raises(ref.OlmoPr21PinError, match=re.escape(CHDIR_MESSAGE)) as caught:
+        _admit(snapshot_dir=snapshot, pin=arm, extra_overrides=extras)
+    assert "extra override 'hydra.job.chdir=true' could make" in str(caught.value)
+
+
+@pytest.mark.parametrize("false", ["false", "False", "FALSE"])
+def test_an_admission_keeps_run_plumbing_and_a_plain_false_chdir(admitted, false):
+    snapshot, arm, _ = admitted
+    extras = (*PLUMBING, f"hydra.job.chdir={false}")
+    admission = _admit(snapshot_dir=snapshot, pin=arm, extra_overrides=extras)
+    assert admission.status == ADMITTED
+    assert admission.resolution.extra_overrides == extras
+    assert admission.executable_cli[-4:] == (*extras, f"+{BINDING_KEY}={snapshot}")
+    assert json.loads(admission.executable_config_json)["wandb"]["project"] == "prism-bench"
+
+
+@pytest.mark.parametrize(
+    ("override", "composed"),
+    [
+        ("hydra.job={chdir:true}", "True"),
+        ("hydra.job.chdir=yes", "True"),
+        ("hydra.job.chdir=${oc.env:PRISM_CHDIR,false}", "'${oc.env:PRISM_CHDIR,false}'"),
+    ],
+)
+def test_the_composed_run_must_keep_the_working_directory(
+    admitted, monkeypatch, override, composed
+):
+    # Defense in depth: with the extras check out of the way, the composed run's
+    # own setting is refused.
+    snapshot, arm, _ = admitted
+    monkeypatch.setattr(ref, "_refuse_working_directory_change", lambda extras, pin: None)
+    with pytest.raises(ref.OlmoPr21PinError, match=re.escape(CHDIR_MESSAGE)) as caught:
+        _admit(snapshot_dir=snapshot, pin=arm, extra_overrides=(override,))
+    assert f"the composed run's hydra.job.chdir={composed} could make" in str(caught.value)
+
+
+def test_planning_keeps_its_extras_policy_for_the_working_directory():
+    # A planning record executes nothing; only an admission refuses (PRI-151).
+    extras = ("hydra.job.chdir=true",)
+    assert _resolve(extra_overrides=extras).hydra_cli[-1:] == extras
 
 
 def test_the_admission_public_record_names_the_snapshot_by_its_variable(admitted):
@@ -2373,6 +2678,270 @@ def test_no_config_or_catalog_binds_the_backbone():
         for path in paths
         if "backbone_snapshot" in path.read_text(encoding="utf-8")
     ] == []
+
+
+# ------------------------------------------- a local backbone directory on one rank
+
+# The reason a rank refuses when the bound backbone id names a directory in its
+# working directory, as src/model.py words it.
+LOCAL_DIRECTORY = (
+    f"llm_backbone_id '{MODEL_ID}' names a local directory, which from_pretrained would load "
+    "instead of the bound snapshot"
+)
+LOAD_PATH_NAMES = ("single", "rank0", "rank1")
+# Case -> (bound to BOUND_SNAPSHOT, the load paths whose working directory holds
+# a directory named MODEL_ID).
+GROUP_CASES = {
+    "rank0_sees_it": (True, ["rank0"]),
+    "rank1_sees_it": (True, ["rank1"]),
+    "both_ranks_see_it": (True, ["rank0", "rank1"]),
+    "one_process_sees_it": (True, ["single"]),
+    "no_path_sees_it": (True, []),
+    "unbound": (False, []),
+    "unbound_every_path_sees_it": (False, list(LOAD_PATH_NAMES)),
+}
+GLOO_PAIR_TIMEOUT = 120  # seconds per rank process; the group itself waits at most 30 s
+
+
+def _peer_refusal(accepted: int) -> str:
+    """What an accepting rank of the two says when the other refused."""
+    return (
+        "another rank refused the bound snapshot, so this rank stops before loading too: "
+        f"only {accepted} of 2 ranks accepted it. A rank refuses when llm_backbone_id "
+        f"'{MODEL_ID}' names a local directory in its working directory, which "
+        "from_pretrained would load instead of the bound snapshot"
+    )
+
+
+def _agreement(sent: int, received: int) -> dict:
+    """A bound rank's one all-reduce: its acceptance as one int64, summed over the group.
+
+    The probe's group is gloo, which reduces CPU tensors. The rank sends it
+    before any barrier and any backbone load.
+    """
+    return {
+        "op": "SUM",
+        "options": ["op"],
+        "dtype": "torch.int64",
+        "shape": [1],
+        "device": "cpu",
+        "sent": [sent],
+        "received": [received],
+        "barriers_before": 0,
+        "loads_before": 0,
+    }
+
+
+def _refused(message: str, collectives: list) -> dict:
+    """A load path that raised the binding's ValueError before any load or barrier."""
+    return {
+        "calls": [],
+        "barriers": 0,
+        "error": "ValueError",
+        "cause": None,
+        "message": message,
+        "collectives": collectives,
+    }
+
+
+def _plain(paths: dict) -> dict:
+    """The load paths without their all-reduces and messages, as the other probes record."""
+    return {
+        name: {key: value for key, value in record.items() if key not in {"message", "collectives"}}
+        for name, record in paths.items()
+    }
+
+
+@pytest.fixture(scope="module")
+def group_loads(tmp_path_factory, resolution):
+    """Each case on the three load paths, each path in its own working directory."""
+    bound = (*resolution.hydra_cli, f"+{BINDING_KEY}={BOUND_SNAPSHOT}")
+    cases = {
+        name: list(bound if is_bound else resolution.hydra_cli)
+        for name, (is_bound, _) in GROUP_CASES.items()
+    }
+    local_dirs = {name: on for name, (_, on) in GROUP_CASES.items()}
+    scratch = tmp_path_factory.mktemp("group_loads")
+    out = scratch / "out"
+    cmd = [sys.executable, "-I", "-B", str(PROBE), "--repo", str(REPO), "--out", str(out)]
+    cmd += ["--loader-calls", json.dumps(cases), "--local-dirs", json.dumps(local_dirs)]
+    result = _run(cmd, cwd=scratch)
+    assert result.returncode == 0, result.stderr[-4000:]
+    return json.loads((out / "probe.json").read_text(encoding="utf-8"))["cases"]
+
+
+@pytest.mark.parametrize(
+    ("case", "refusing"),
+    [
+        ("rank0_sees_it", {"rank0"}),
+        ("rank1_sees_it", {"rank1"}),
+        ("both_ranks_see_it", {"rank0", "rank1"}),
+    ],
+)
+def test_a_local_directory_on_one_rank_stops_both_before_any_barrier(group_loads, case, refusing):
+    paths = group_loads[case]["paths"]
+    accepted = 2 - len(refusing)
+    # Both ranks send to the same all-reduce and get the same count back. Then
+    # each raises before any barrier and any load: a refusing rank with the
+    # reason, the other saying another rank refused.
+    for name in ("rank0", "rank1"):
+        refused = name in refusing
+        message = LOCAL_DIRECTORY if refused else _peer_refusal(accepted)
+        assert paths[name] == _refused(message, [_agreement(0 if refused else 1, accepted)]), name
+    # One process sees no directory and loads as before, with no all-reduce.
+    assert _plain(paths)["single"] == _expected_paths(_bound_call(Path(BOUND_SNAPSHOT)))["single"]
+    assert paths["single"]["collectives"] == []
+
+
+def test_one_process_refuses_a_local_directory_at_once(group_loads):
+    paths = group_loads["one_process_sees_it"]["paths"]
+    assert paths["single"] == _refused(LOCAL_DIRECTORY, [])
+    # The ranks see none, so they agree and load as before.
+    expected = _expected_paths(_bound_call(Path(BOUND_SNAPSHOT)))
+    for name in ("rank0", "rank1"):
+        assert _plain(paths)[name] == expected[name], name
+        assert paths[name]["collectives"] == [_agreement(1, 2)], name
+
+
+def test_bound_ranks_that_both_accept_agree_once_then_load(group_loads):
+    paths = group_loads["no_path_sees_it"]["paths"]
+    assert _plain(paths) == _expected_paths(_bound_call(Path(BOUND_SNAPSHOT)))
+    assert {name: record["collectives"] for name, record in paths.items()} == {
+        "single": [],
+        "rank0": [_agreement(1, 2)],
+        "rank1": [_agreement(1, 2)],
+    }
+
+
+@pytest.mark.parametrize("case", ["unbound", "unbound_every_path_sees_it"])
+def test_an_unbound_run_adds_no_all_reduce(group_loads, unbound_loads, case):
+    assert group_loads[case]["model_config"]["llm_backbone_snapshot"] is None
+    paths = group_loads[case]["paths"]
+    # PR #21's calls and barriers on every path, even beside a directory named
+    # like the backbone id, and no all-reduce.
+    assert _plain(paths) == unbound_loads["selector"]["paths"]
+    assert [paths[name]["collectives"] for name in LOAD_PATH_NAMES] == [[], [], []]
+
+
+@pytest.mark.parametrize(
+    ("backend", "device"),
+    [("gloo", "cpu"), ("xccl", "xpu"), ("nccl", "cuda"), ("mpi", None), ("ccl", None)],
+)
+def test_the_agreement_count_is_made_where_its_backend_reduces(
+    tmp_path, monkeypatch, backend, device
+):
+    import torch
+    import torch.distributed as dist
+    from src.model import _backbone_snapshot_load_kwargs as load_kwargs
+
+    monkeypatch.chdir(tmp_path)
+    made, reduced = [], []
+    make_tensor = torch.tensor
+
+    def tensor(data, *, dtype=None, device=None):
+        made.append((data, dtype, device))
+        # Made on the CPU instead: this test runs without an accelerator.
+        return make_tensor(data, dtype=dtype)
+
+    def all_reduce(count, op=None):
+        reduced.append((count.tolist(), op))
+        count.mul_(2)  # the other rank accepted too
+
+    def accelerator_call(*_args, **_kwargs):
+        raise AssertionError("the agreement called an accelerator API")
+
+    for module in (torch.cuda, torch.xpu):
+        for name in ("is_available", "current_device", "device_count", "set_device"):
+            monkeypatch.setattr(module, name, accelerator_call)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "get_backend", lambda *_args: backend)
+    monkeypatch.setattr(dist, "get_world_size", lambda *_args: 2)
+    monkeypatch.setattr(dist, "all_reduce", all_reduce)
+    monkeypatch.setattr(torch, "tensor", tensor)
+    if device is None:
+        # Every rank of the group shares its backend, so every rank raises here.
+        with pytest.raises(ValueError, match=f"this group's backend is '{backend}'"):
+            load_kwargs(_binding_config(), "hf_ar")
+        assert (made, reduced) == ([], [])
+    else:
+        kwargs = load_kwargs(_binding_config(), "hf_ar")
+        assert kwargs == {"revision": REVISION, "cache_dir": "/x/hub"}
+        assert made == [([1], torch.int64, device)]
+        assert reduced == [([1], dist.ReduceOp.SUM)]
+
+
+def _gloo_pair(scratch: Path, overrides, local_dir_on: list[str]) -> dict:
+    """Run one case as ranks 0 and 1 of one real two-process gloo group on the CPU.
+
+    The ranks meet through a file in ``scratch``, so no fixed port is needed.
+    Each builds only its own rank path, with the real loader, barriers and
+    all-reduce. Returns both rank records.
+    """
+    scratch.mkdir(parents=True)
+    init = (scratch / "rendezvous").as_uri()
+    ranks = []
+    for rank in (0, 1):
+        out, log = scratch / f"rank{rank}", scratch / f"rank{rank}.log"
+        cmd = [sys.executable, "-I", "-B", str(PROBE), "--repo", str(REPO), "--out", str(out)]
+        cmd += ["--loader-calls", json.dumps({"case": list(overrides)}), "--real-loader"]
+        cmd += ["--local-dirs", json.dumps({"case": local_dir_on})]
+        cmd += ["--group-rank", str(rank), "--group-init", init]
+        with log.open("w", encoding="utf-8") as stream:
+            process = subprocess.Popen(
+                cmd, cwd=scratch, env=_offline_env(scratch), stdout=stream, stderr=subprocess.STDOUT
+            )
+        ranks.append((out, log, process))
+    try:
+        for rank, (_, _, process) in enumerate(ranks):
+            try:
+                process.wait(timeout=GLOO_PAIR_TIMEOUT)
+            except subprocess.TimeoutExpired:
+                pytest.fail(f"gloo rank {rank} did not finish within {GLOO_PAIR_TIMEOUT} s")
+    finally:
+        for _, _, process in ranks:
+            if process.poll() is None:
+                process.kill()
+                process.wait()
+    paths = {}
+    for out, log, process in ranks:
+        assert process.returncode == 0, log.read_text(encoding="utf-8")[-4000:]
+        case = json.loads((out / "probe.json").read_text(encoding="utf-8"))["cases"]["case"]
+        paths.update(case["paths"])
+    return paths
+
+
+@pytest.fixture(scope="module")
+def gloo_loads(tmp_path_factory, resolution):
+    """A verified snapshot, and two real gloo pairs bound to it: one with a local directory."""
+    import torch.distributed as dist
+
+    if not (dist.is_available() and dist.is_gloo_available()):
+        pytest.skip("BLOCKED: torch.distributed with the gloo backend is not available")
+    scratch = tmp_path_factory.mktemp("gloo_loads")
+    verified = _fake_snapshot(scratch / "verified", config=LOADABLE_CONFIG)
+    bound = (*resolution.hydra_cli, f"+{BINDING_KEY}={verified}")
+    return verified, {
+        "rank0_sees_it": _gloo_pair(scratch / "refusal", bound, ["rank0"]),
+        "no_rank_sees_it": _gloo_pair(scratch / "control", bound, []),
+    }
+
+
+def test_two_gloo_ranks_both_stop_when_only_one_sees_a_local_directory(gloo_loads):
+    _, loads = gloo_loads
+    # Both ranks reach the one real all-reduce, then both raise; neither loads
+    # or waits at a barrier.
+    assert loads["rank0_sees_it"] == {
+        "rank0": _refused(LOCAL_DIRECTORY, [_agreement(0, 1)]),
+        "rank1": _refused(_peer_refusal(1), [_agreement(1, 1)]),
+    }
+
+
+def test_two_gloo_ranks_that_both_accept_load_the_bound_snapshot(gloo_loads):
+    verified, loads = gloo_loads
+    paths = loads["no_rank_sees_it"]
+    expected = _expected_paths(_bound_call(verified), loaded=_loaded(**VERIFIED_LOAD))
+    assert _plain(paths) == {name: expected[name] for name in ("rank0", "rank1")}
+    assert [paths[name]["collectives"] for name in ("rank0", "rank1")] == [[_agreement(1, 2)]] * 2
 
 
 # ------------------------------------------------- the original PR #21 checkout

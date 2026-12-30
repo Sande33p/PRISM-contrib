@@ -71,9 +71,14 @@ def _backbone_snapshot_load_kwargs(config: ModelConfig, backend: str) -> dict[st
     snapshot, ``<cache>/models--<org>--<name>/snapshots/<revision>``. The
     backbone then loads exactly that revision from that cache; the process's
     default cache and its ``refs/main`` are never read. Unset, nothing is
-    added, so the load is the plain local load by id. The checks run before
-    the first barrier and read only the strings and the working directory, so
-    every rank of a distributed run fails the same way.
+    added, so the load is the plain local load by id.
+
+    Every check runs before the first barrier. The string checks read only the
+    config, so every rank of a distributed run fails them the same way. The
+    local-directory check reads each rank's working directory, which can differ
+    between ranks, so in a process group the ranks agree on it with one
+    all-reduce and all of them raise if any refuses (see
+    ``_refuse_a_local_backbone_directory``).
     """
     snapshot = getattr(config, "llm_backbone_snapshot", None)
     if snapshot is None:
@@ -104,12 +109,65 @@ def _backbone_snapshot_load_kwargs(config: ModelConfig, backend: str) -> dict[st
             "a snapshot-bound backbone needs its own llm_tokenizer_id; the tokenizer "
             "would otherwise load by id from the default cache"
         )
-    if os.path.isdir(str(config.llm_backbone_id)):
-        raise ValueError(
-            f"llm_backbone_id {config.llm_backbone_id!r} names a local directory, which "
-            "from_pretrained would load instead of the bound snapshot"
-        )
+    _refuse_a_local_backbone_directory(config)
     return {"revision": revision, "cache_dir": os.path.dirname(os.path.dirname(snapshots_dir))}
+
+
+# The device of the agreement count for each backend that ``_select_backend``
+# in ``src/training/distributed.py`` picks. gloo reduces CPU tensors; xccl and
+# nccl reduce only tensors on their own accelerator (torch's
+# ``Backend.backend_capability``). A device type without an index is the
+# rank's current device: ``setup_distributed`` sets it to the rank's own
+# device before it creates the group, or keeps device 0 when
+# ``ZE_AFFINITY_MASK`` shows the rank only its own tile.
+_AGREEMENT_DEVICES = {"gloo": "cpu", "xccl": "xpu", "nccl": "cuda"}
+
+
+def _refuse_a_local_backbone_directory(config: ModelConfig) -> None:
+    """Refuse, on every rank at once, a backbone id that names a local directory.
+
+    ``from_pretrained`` would load that directory instead of the bound
+    snapshot. Each rank checks its own working directory. In an initialized
+    process group every rank then adds 1 (accepted) or 0 (refused) to one
+    int64 all-reduce before any rank reaches a loading barrier, and every rank
+    raises unless all of them accepted: a refusing rank with the reason, the
+    others saying another rank refused. Counting acceptances fails closed, as
+    a lost contribution lowers the count. A one-element int64 sum is what the
+    validation readiness gate in ``src/training/trainer_native.py`` reduces on
+    Aurora, where a one-element fp32 sum is recorded as dropping a rank. One
+    process raises at once.
+    """
+    import torch.distributed as dist
+
+    backbone_id = config.llm_backbone_id
+    refused = os.path.isdir(str(backbone_id))
+    reason = (
+        f"llm_backbone_id {backbone_id!r} names a local directory, which "
+        "from_pretrained would load instead of the bound snapshot"
+    )
+    if not (dist.is_available() and dist.is_initialized()):
+        if refused:
+            raise ValueError(reason)
+        return
+    backend = str(dist.get_backend())
+    device = _AGREEMENT_DEVICES.get(backend)
+    if device is None:
+        raise ValueError(
+            "a snapshot-bound backbone is checked on every rank with one all-reduce over a "
+            f"gloo, xccl or nccl process group; this group's backend is {backend!r}"
+        )
+    accepted = torch.tensor([0 if refused else 1], dtype=torch.int64, device=device)
+    dist.all_reduce(accepted, op=dist.ReduceOp.SUM)
+    count, world_size = int(accepted.item()), dist.get_world_size()
+    if refused:
+        raise ValueError(reason)
+    if count != world_size:
+        raise ValueError(
+            "another rank refused the bound snapshot, so this rank stops before loading too: "
+            f"only {count} of {world_size} ranks accepted it. A rank refuses when "
+            f"llm_backbone_id {backbone_id!r} names a local directory in its working "
+            "directory, which from_pretrained would load instead of the bound snapshot"
+        )
 
 
 
