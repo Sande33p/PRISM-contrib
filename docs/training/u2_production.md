@@ -132,9 +132,13 @@ options:
     scits_qa:
       root: <dir>                  # holds <subdir>/ with the .tar shards (or a shards/ dir)
       subdir: text
-      max_steps: 512               # time steps; one step per position is an upper bound
+      max_steps: 512               # keeps the most recent steps; at most model.max_ts_length
+      ts_variates: 10              # = model.ts_variates: pads narrower series with zero channels,
+                                   # keeps the first 10 of wider ones; null keeps the stored ones
       max_chars: 1200
-      resampled: true              # the wrapper's endless seeded shard sampling
+      resampled: false             # true draws shards without a fixed seed, so no replay
+      partition: shards            # or samples (finite mode): every rank reads all shards
+      max_consecutive_skips: 10000 # a rank with no usable row stops with an error
       shuffle_buffer: 32768
     kegg_qa:
       root: <dir>                  # .arrow, else .jsonl / .json files
@@ -153,7 +157,10 @@ both DNA spans (reference, then variant) first. Skipped rows (over a cap, a rese
 marker, malformed, no answer) are counted per reason; the counts are in each fingerprint entry
 (`skipped`) and in `stream.skip_counts()`. The caps are heuristics standing in for U2's
 768-position limit, which counts the observation rows too; the exact check stays in U2's
-compile step. KEGG reasoning is long: with it, every KEGG row read on Aurora (1,159 rows) was
+compile step. SciTS skips no row for its length or channel count, as PR #21 does: it keeps
+the most recent `max_steps` steps and pads or cuts channels to `ts_variates`, and counts each
+change as `adjusted`. A SciTS rank that finds no usable row stops with `ScitsStarvationError`
+instead of looping. KEGG reasoning is long: with it, every KEGG row read on Aurora (1,159 rows) was
 2,023 to 5,249 characters, so `reasoning_answer` skips them all under the 1,200-character cap
 the smokes use (and under 2,000). Both smokes use `answer_only`; check the skip counts.
 
@@ -166,11 +173,13 @@ lane, position, epoch, a hash of the text plus the bytes of every modality tenso
 chain hash and the skip count. Two arms can be compared by content, not by ID.
 
 Lost compared with ID lookup: replay by ID and a check that two arms saw the same IDs. ALM
-keeps the native shard order, so its rank streams are rank-ordered and repeatable. SciTS and
-KEGG are only seed-reproducible: they repeat for the same seed, shard layout and worker
-count, a rank's order is not tied to the plan's IDs, and resume replays the stream and skips
-the rows already consumed (the same `trace_dir` file is required). The SciTS history mean and
-scale of the autoregressive transform are not part of a text-route row and are dropped.
+keeps the native shard order, so its rank streams are rank-ordered and repeatable. SciTS repeats
+only with `resampled: false` (webdataset's resampled mode draws shards without a fixed seed),
+and then reads the same order for every run seed. KEGG is only seed-reproducible: it repeats
+for the same seed, shard layout and worker count. A rank's order is not tied to the plan's
+IDs, and resume replays the stream and skips the rows already consumed (the same
+`trace_dir` file is required). The SciTS history mean and scale of the autoregressive
+transform are not part of a text-route row and are dropped.
 A stream that runs out starts a new epoch.
 
 ### KEGG-only smoke run

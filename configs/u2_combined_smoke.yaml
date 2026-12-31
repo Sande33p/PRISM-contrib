@@ -55,9 +55,10 @@ options:
     scits_qa:
       root: ${PRISM_SCITS_ROOT}
       subdir: text
-      max_steps: 128
+      max_steps: 128            # keeps the most recent 128 steps
+      ts_variates: 10           # must equal model.ts_variates of u2_native_omnimodal
       max_chars: 1200
-      resampled: true
+      resampled: false          # true draws shards without a fixed seed: no replay
       shuffle_buffer: 1000
     kegg_qa:
       root: ${PRISM_KEGG_ROOT}
