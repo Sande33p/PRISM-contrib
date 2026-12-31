@@ -41,7 +41,13 @@ max_dna_length: 1024
 max_crystal_atoms: 1792
 
 is_timeseries: true
-ts_variates: 1
+# 10 channels as in PR #21 (prism_olmo_1b_omnimodal). The linear encoder reads exactly this many,
+# one row per step: the SciTS stream (src/data/scits_u2_stream.py) gives a narrower series zero
+# channels, keeps the first 10 of a wider one and keeps the most recent max_steps steps, so its
+# native_streams.scits_qa.ts_variates (default 10) must equal this value and max_steps must not
+# exceed max_ts_length. With ts_projector=intern_s2_397b set ts_variates: null in the stream
+# (PR #21 passes the stored channels to that encoder).
+ts_variates: 10
 max_ts_length: 512
 normalize_ts_in_encoder: false
 ts_projector: "linear"
