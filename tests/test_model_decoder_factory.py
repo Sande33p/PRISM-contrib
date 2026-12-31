@@ -1001,11 +1001,8 @@ BACKEND_REFUSALS = {
         lambda name: {"time_series": _forecast(_other_width(name))},
         "decoder_configs.time_series.bridge.output_dim",
     ),
-    "crystal_without_query_ids": (
-        ["text", "crystal"],
-        lambda name: {"crystal": {"context_tokens": 128}},
-        "decoder_configs.crystal.atom_token_ids",
-    ),
+    # A crystal output without configured IDs is no longer refused: the model's
+    # own atoms query table supplies them (tests/test_model_structured_condition.py).
     "crystal_ids_inside_the_vocabulary": (
         ["text", "crystal"],
         lambda name: {"crystal": _crystal(range(8))},
@@ -1042,8 +1039,6 @@ def test_backend_refusals_name_the_key_before_any_decoder_is_built(
         assert error.reason.startswith(
             f"is {_other_width(name)} but the decoder width D is {width}"
         )
-    if case_name == "crystal_without_query_ids":
-        assert "pass atom_query_ids or set atom_token_ids" in error.reason
 
 
 @pytest.mark.parametrize("name", sorted(STAND_IN_WIDTHS))
@@ -1201,7 +1196,8 @@ _PROBE = textwrap.dedent("""\
 
     def crystal():
         config = ModelConfig(output_decoders=["text", "crystal"],
-                             decoder_configs={"crystal": {"context_tokens": 128}},
+                             decoder_configs={"crystal": {"atom_token_ids": list(range(8)),
+                                                     "context_tokens": 128}},
                              **BACKEND, **SIZES)
         try:
             model_module.UnifiedTransformer(config)
@@ -1334,11 +1330,6 @@ NEMOTRON_REFUSALS = {
         ["text", "time_series"],
         {"time_series": _forecast(STAND_IN_WIDTHS["u2_native"])},
         "decoder_configs.time_series.bridge.output_dim",
-    ),
-    "crystal_without_query_ids": (
-        ["text", "crystal"],
-        {"crystal": {"context_tokens": 128}},
-        "decoder_configs.crystal.atom_token_ids",
     ),
 }
 

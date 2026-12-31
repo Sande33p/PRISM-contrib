@@ -16,6 +16,7 @@ paths. Everything the module builds is driven by ``ModelConfig``
 (``src/config.py``).
 """
 
+import hashlib
 import logging
 import os
 import random
@@ -40,6 +41,7 @@ from .decoders import (  # noqa: F401
 )
 from .decoders.conditioning import align_text_targets, compile_inputs
 from .decoders.factory import build_decoders, plan_decoders
+from .decoders.task_routes import STRUCTURED_TASK_ROUTES
 from .decoders.types import DecoderCondition, DecoderResult
 from .frontend import widths as frontend_widths
 from .hf_cache import load_cached_tokenizer
@@ -57,6 +59,19 @@ logger = logging.getLogger(__name__)
 _BACKEND_EXAMPLES_KEY = "_examples"
 _BACKEND_PROMPTS_KEY = "_prompts"
 _BACKEND_RNG_KEY = "_rng"
+# Opt-in structured route of an adapter-built backend: one ``ExampleLayout``
+# per example (see ``src.decoders.condition_builder``). Absent, the older
+# merged-embeddings route runs unchanged.
+_STRUCTURED_LAYOUTS_KEY = "_structured_layouts"
+_STRUCTURED_INPUT_KEYS = frozenset(
+    {
+        _STRUCTURED_LAYOUTS_KEY,
+        "_task_id",
+        "time_series_history_mean",
+        "time_series_history_scale",
+        "time_series_target_mask",
+    }
+)
 _BACKEND_LOSS_CAPABILITIES = ("masked_diffusion_loss", "joint_causal_diffusion_loss")
 
 
@@ -411,11 +426,15 @@ class UnifiedTransformer(nn.Module):
         # Empty unless the config binds the backbone to a verified snapshot.
         snapshot_load_kwargs = _backbone_snapshot_load_kwargs(config, backend_descriptor.name)
 
+        # Crystal query table of an adapter-built backend; None on the AR paths.
+        self.atoms_query_table = None
         if has_execution_factory(backend_descriptor.name):
             # Selected before any AR-only step, which the stages below skip.
             self._build_execution_backend(
                 backend_descriptor.name, device=backend_device, dtype=backend_dtype
             )
+            if "crystal" in config.output_decoders:
+                self._build_atoms_query_table()
         elif (
             getattr(config, "backend_options", None) is not None
             or getattr(config, "backend_preset", None) is not None
@@ -908,9 +927,9 @@ class UnifiedTransformer(nn.Module):
             )
         else:
             # Backend path: the identity selects the strict preset rules and
-            # must agree with target_dim. S5's condition builder will supply
-            # the crystal query IDs (W3); until then a crystal output on a
-            # backend needs configured atom_token_ids, or the factory refuses.
+            # must agree with target_dim. The model's own atoms query table
+            # supplies the crystal query IDs, which lie outside the backend
+            # vocabulary.
             decoder_plan = plan_decoders(
                 config.output_decoders,
                 config.decoder_configs,
@@ -919,7 +938,15 @@ class UnifiedTransformer(nn.Module):
                 ts_forecast_horizon=config.ts_forecast_horizon,
                 ts_variates=config.ts_variates,
                 loss_weights=config.decoder_loss_weights,
-                atom_query_ids=None,
+                atom_query_ids=(
+                    list(self.atoms_query_table.ids)
+                    if self.atoms_query_table is not None
+                    and not (
+                        {"atom_token_ids", "readout"}
+                        & set((config.decoder_configs or {}).get("crystal") or {})
+                    )
+                    else None
+                ),
             )
         # Plain data, not a submodule or tensor, so state_dict() is unchanged.
         self.decoder_plan = decoder_plan
@@ -986,6 +1013,34 @@ class UnifiedTransformer(nn.Module):
     def execution_backend(self):
         """The adapter-built ``LanguageBackend``, or ``None`` on the AR paths."""
         return self._execution_backend
+
+    def _build_atoms_query_table(self, *, register: bool = True):
+        """Allocate this backend's crystal query table (state-dict saved).
+
+        The IDs lie outside the backend's vocabulary and the rows are the
+        model's own trainable parameters; the generator is private, so the
+        global RNG stream is untouched and each backend gets its own draw.
+        """
+        # Lazy: the AR route imports no backend or connector module.
+        from .connectors.query_table import AtomsQueryTable
+
+        backend = self._execution_backend
+        identity = backend.identity
+        seed = int.from_bytes(
+            hashlib.sha256(f"atoms_query_table:{identity.backend}".encode()).digest()[:8], "big"
+        ) % (2**63)
+        weight = next(self.language_backend.parameters(), None)
+        table = AtomsQueryTable(
+            backend=identity.backend,
+            vocab_size=identity.vocab_size,
+            width=backend.input_width,
+            generator=torch.Generator().manual_seed(seed),
+            device=None if weight is None else weight.device,
+            dtype=torch.float32 if weight is None else weight.dtype,
+        )
+        if register:
+            self.atoms_query_table = table
+        return table
 
     def _build_execution_backend(self, name: str, *, device, dtype) -> None:
         """Build an adapter-built backend and register its ``module`` once.
@@ -1259,6 +1314,99 @@ class UnifiedTransformer(nn.Module):
             token_ids=merged_token_ids,
         )
         return condition, None, text_positions, x
+
+    def _structured_backend_condition(
+        self, inputs, *, task, generate, targets, native_context, output_specs, decoder_kwargs
+    ):
+        """Target-free condition of a structured task on an adapter-built backend.
+
+        Runs layout -> ``assemble_structured_context`` (the crystal task's
+        eight query rows appended) -> ``backend.encode_context`` ->
+        ``build_decoder_condition``. No text head, sampler, corruption or
+        language loss is involved: only ``embed_tokens`` and
+        ``encode_context`` of the backend are called. Returns the condition
+        and the whitelist-checked decoder metadata.
+        """
+        from .backends.execution import CleanContext, ContextStates
+        from .decoders.condition_builder import (
+            assemble_structured_context,
+            assert_context_target_free,
+            build_decoder_condition,
+            build_decoder_metadata,
+        )
+
+        backend = self._execution_backend
+        name = backend.identity.backend
+        backend.capabilities.require("clean_context_states", backend=name)
+        crystal = STRUCTURED_TASK_ROUTES[task].decoder == "crystal"
+        # Forecast and expression tasks append no queries; a transient,
+        # unregistered table only supplies the embedding guard and the width.
+        table = self.atoms_query_table if crystal else self._build_atoms_query_table(register=False)
+        if table is None:
+            raise ValueError(f"Task {task!r} needs the crystal decoder's query table")
+        extra = sorted(set(inputs) - _STRUCTURED_INPUT_KEYS)
+        if extra:
+            raise ValueError(
+                f"The structured route of backend {name!r} reads only the layouts and the "
+                f"forecast statistics; got {extra}"
+            )
+        layouts = inputs[_STRUCTURED_LAYOUTS_KEY]
+        if not isinstance(layouts, (list, tuple)) or not layouts:
+            raise ValueError(f"{_STRUCTURED_LAYOUTS_KEY!r} must be a nonempty list of layouts")
+        mode = "generate" if generate else "train"
+        metadata = build_decoder_metadata(
+            task,
+            mode,
+            native_context=native_context,
+            output_specs=output_specs,
+            decoder_kwargs=decoder_kwargs,
+        )
+        reference = next(self.language_backend.parameters(), None)
+        context = assemble_structured_context(
+            layouts,
+            embed_tokens=backend.embed_tokens,
+            table=table,
+            dtype=None if reference is None else reference.dtype,
+            device=None if reference is None else reference.device,
+        )
+        assert_context_target_free(context, targets)
+        valid = context.valid
+        length = valid.shape[1]
+        causal = torch.ones(length, length, dtype=torch.bool, device=valid.device).tril()
+        states = backend.encode_context(
+            CleanContext(
+                embeds=context.embeds,
+                valid=valid,
+                positions=valid.long().cumsum(-1).sub(1).clamp_min(0),
+                visibility=valid[:, :, None] & valid[:, None, :] & causal,
+            )
+        )
+        if not isinstance(states, ContextStates):
+            raise TypeError(f"Backend {name!r} encode_context() must return ContextStates")
+        if states.hidden.shape[0] != valid.shape[0] or states.hidden.shape[-1] != self.backbone_dim:
+            raise ValueError(
+                f"Backend {name!r} returned context states of shape {tuple(states.hidden.shape)}; "
+                f"expected [{valid.shape[0]}, L, {self.backbone_dim}]"
+            )
+        device = states.hidden.device
+        state_rows = states.index_map.to(device).masked_fill(~states.valid.to(device), -1)
+        condition = build_decoder_condition(
+            states.hidden,
+            context,
+            table=table,
+            metadata=metadata,
+            state_rows=state_rows,
+            targets=targets,
+            require_queries=crystal,
+        )
+        condition.provenance.update(
+            {
+                "backend": name,
+                "preset": backend.identity.preset,
+                "model_id": backend.identity.model_id,
+            }
+        )
+        return condition, metadata
 
     def get_input_embeddings(self, inputs):
         """Helper to get embeddings from varied inputs."""
@@ -2232,9 +2380,25 @@ class UnifiedTransformer(nn.Module):
         )
         return condition, outputs.logits, text_positions, x
 
+    def _resolve_structured_task(self, inputs, outputs, task_id):
+        """Return the structured task of a layouts request, checked against the outputs."""
+        batch_task = inputs.get("_task_id")
+        if task_id is not None and batch_task is not None and task_id != batch_task:
+            raise ValueError(f"Conflicting task_id={task_id!r} and inputs['_task_id']={batch_task!r}")
+        task = batch_task if task_id is None else task_id
+        if task not in STRUCTURED_TASK_ROUTES:
+            raise ValueError(
+                f"The structured backend route needs task_id in {sorted(STRUCTURED_TASK_ROUTES)}; "
+                f"got {task!r}"
+            )
+        decoder = STRUCTURED_TASK_ROUTES[task].decoder
+        if outputs != [decoder]:
+            raise ValueError(f"Task {task!r} decodes exactly {[decoder]}; got {outputs}")
+        return task
+
     def _route_outputs(self, inputs, targets=None, requested_outputs=None,
                        output_specs=None, native_context=None, decoder_kwargs=None,
-                       generate=False):
+                       generate=False, task_id=None):
         if "text_labels" in inputs:
             raise ValueError("Structured decoding uses explicit targets, not text_labels")
         names = list(self.config.output_decoders if requested_outputs is None else requested_outputs)
@@ -2251,7 +2415,23 @@ class UnifiedTransformer(nn.Module):
         targets = targets or {}
         if set(targets) - set(names):
             raise ValueError("Every target must belong to a requested output")
-        condition, logits, text_positions, x = self._output_condition(inputs)
+        if self._execution_backend is not None and _STRUCTURED_LAYOUTS_KEY in inputs:
+            task = self._resolve_structured_task(inputs, names, task_id)
+            condition, metadata = self._structured_backend_condition(
+                inputs,
+                task=task,
+                generate=generate,
+                targets=targets,
+                native_context=native_context,
+                output_specs=output_specs,
+                decoder_kwargs=decoder_kwargs,
+            )
+            logits = text_positions = x = None
+            native_context = metadata.native_context
+            output_specs = metadata.output_specs
+            decoder_kwargs = metadata.decoder_kwargs
+        else:
+            condition, logits, text_positions, x = self._output_condition(inputs)
         result = DecoderResult(provenance=condition.provenance)
         for name in names:
             kwargs = dict((decoder_kwargs or {}).get(name, {}))
@@ -2301,18 +2481,19 @@ class UnifiedTransformer(nn.Module):
         return result
 
     def forward_outputs(self, inputs, targets=None, requested_outputs=None,
-                        output_specs=None, native_context=None, decoder_kwargs=None):
+                        output_specs=None, native_context=None, decoder_kwargs=None,
+                        task_id=None):
         """Decode named outputs without implicitly supervising instruction text."""
         return self._route_outputs(inputs, targets, requested_outputs, output_specs,
-                                   native_context, decoder_kwargs)
+                                   native_context, decoder_kwargs, task_id=task_id)
 
     @torch.no_grad()
     def predict(self, inputs, requested_outputs=None, output_specs=None,
-                native_context=None, decoder_kwargs=None):
+                native_context=None, decoder_kwargs=None, task_id=None):
         """Generate native outputs (including an image denoising loop)."""
         return self._route_outputs(inputs, requested_outputs=requested_outputs,
                                    output_specs=output_specs, native_context=native_context,
-                                   decoder_kwargs=decoder_kwargs, generate=True)
+                                   decoder_kwargs=decoder_kwargs, generate=True, task_id=task_id)
 
     def forward(
         self, inputs: dict[str, torch.Tensor], labels: torch.Tensor | None = None,
@@ -2334,7 +2515,7 @@ class UnifiedTransformer(nn.Module):
             if labels is not None:
                 raise ValueError("Use explicit targets with requested_outputs, not legacy labels")
             return self.forward_outputs(inputs, targets, requested_outputs, output_specs,
-                                        native_context, decoder_kwargs)
+                                        native_context, decoder_kwargs, task_id=task_id)
         if targets is not None or any(v is not None for v in (output_specs, native_context, decoder_kwargs)):
             raise ValueError("Structured decoding arguments require requested_outputs")
         # name -> (detached mean loss, sample count); read by the trainer for logging.

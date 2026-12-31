@@ -9,9 +9,21 @@ vision-language checkpoint is never selected.
 Every row the model sees enters as an input embedding: text through the
 native token table (masked rows through the mask token's row) and projected
 PRISM observations as continuous rows, followed by
-``model.encoder(inputs_embeds=...)``. Each example and prompt is laid out as
-one compact, unpadded sequence, because the released diffusion branch passes
-no attention mask and a padding mask could not isolate rows.
+``model.encoder(inputs_embeds=...)``.
+
+The backend renders and tokenizes each conversation, checks it, and hands it
+to the Nemotron layout compilers (:mod:`src.layout.nemotron`) as an S0
+conversation plan with its token runs. Their layouts are the ones that run:
+``compile_alignment`` and ``compile_joint_sft`` for training,
+``compile_generation`` for the sampler's prompt rows and ``compile_structured``
+for :meth:`NemotronDiffusionBackend.encode_context`. Every task runs alone
+(``split_by_task``), one encoder call per example, prompt or context segment,
+because the released diffusion branch passes no attention mask. Corruption is
+drawn at compile time: one batch seed from the caller's generator, then one
+generator per answer seeded by the batch seed, the example ID and the answer
+turn (:func:`src.layout.nemotron.draw_corruption` with ``keys``), so an
+example's corruption does not depend on its batch, its position or the other
+examples.
 
 All attention-mode changes go through
 :func:`~src.backends.nemotron_modes.attention_mode`, so a request never
@@ -36,6 +48,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 
+from ..layout import nemotron as layouts
+from ..layout.plan import ConversationPlan, ObservationSlot, TextSegment, TurnPlan
 from . import nemotron_code
 from .capabilities import describe_backend
 from .execution import (
@@ -113,6 +127,8 @@ _IMPLEMENTATION_FILES = (
 # template is split into fixed parts, and never occur in a turn's text.
 _MARK_OPEN = "\ue000"
 _MARK_CLOSE = "\ue001"
+# Exclusive upper bound of the batch seed drawn per compile (int64 range).
+_SEED_BOUND = (1 << 63) - 1
 
 
 class TextCodec(Protocol):
@@ -792,6 +808,10 @@ def load_local_model(
 class CompactSequence:
     """One example or prompt laid out as a compact, unpadded row sequence.
 
+    A compiled batch holds one per example as a read-only view of the clean
+    rows the layout compiler laid out for it. :meth:`NemotronDiffusionBackend._layout`
+    builds the same rows the way M13 did; the tests use it as the M13 reference.
+
     Attributes:
         token_ids: ``[L]`` long; the clean token ID of each text row and
             ``IGNORE_INDEX`` on observation rows (never an input ID).
@@ -815,7 +835,10 @@ class CompactSequence:
 
 @dataclass(frozen=True, eq=False)
 class MaskDraw:
-    """Corruption drawn for one example under ``nemotron_masked_alignment``.
+    """Corruption of one example's answer under ``nemotron_masked_alignment``.
+
+    A compiled batch holds it as a view of the layout corruption, on the
+    rows of the example's :class:`CompactSequence`.
 
     Attributes:
         t: 0-d FP32 time drawn uniformly from [0, 1).
@@ -834,17 +857,160 @@ class NemotronPayload:
 
     Attributes:
         policy: The training policy the batch was compiled for.
-        sequences: One compact sequence per example, in order.
-        draws: Masked-alignment corruption per example, or None.
+        sequences: One compact sequence per example, in order (a view of
+            the clean rows of ``layout``, or of the example's full prompt
+            when it has no target).
+        draws: Under ``nemotron_masked_alignment`` the view of each example's
+            corruption (None for an example without a target); None under
+            ``nemotron_joint_sft``.
+        layout: The compiled training layout of the examples with a target
+            (sample ID = position in the batch), or None if none has one.
+        corruption: The layout corruption per ``(sample ID, answer turn)``,
+            drawn at compile time; None means the batch was never drawn.
+        observations: ``(sample ID, slot)`` to the slot's projected rows on
+            the model device and dtype.
+        seed: The batch seed drawn from the compile generator.
     """
 
     policy: str
     sequences: tuple[CompactSequence, ...]
-    draws: tuple[MaskDraw, ...] | None
+    draws: tuple[MaskDraw | None, ...] | None
+    layout: layouts.NemotronLayout | None = None
+    corruption: Mapping[tuple[int, int], layouts.AnswerCorruption] | None = None
+    observations: Mapping[tuple[int, int], Tensor] | None = None
+    seed: int | None = None
+
+
+@dataclass(frozen=True, eq=False)
+class _Rendered:
+    """One conversation rendered, tokenized and checked (M13's checks), before layout."""
+
+    label: str
+    roles: tuple[str, ...]
+    texts: tuple[str, ...]
+    headers: tuple[tuple[int, ...], ...]
+    contents: tuple[tuple[int, ...], ...]
+    observations: tuple[tuple[Observation, ...], ...]
+    answer: tuple[tuple[int, ...], str, tuple[int, ...]] | None
+    closing: tuple[int, ...]
+
+    def pieces(self) -> list[tuple[list[int] | Tensor, bool]]:
+        """Return M13's pieces: token runs and observation rows, and whether each is answer."""
+        found: list[tuple[list[int] | Tensor, bool]] = []
+        for header, observations, content in zip(
+            self.headers, self.observations, self.contents, strict=True
+        ):
+            found.append((list(header), False))
+            found.extend((obs.rows, False) for obs in observations)
+            found.append((list(content), False))
+        if self.answer is not None:
+            header, _, ids = self.answer
+            found.append((list(header), False))
+            found.append(([*ids, EOS_TOKEN_ID], True))
+        elif self.closing:
+            found.append((list(self.closing), False))
+        return found
+
+
+@dataclass(frozen=True, eq=False)
+class _Conversation:
+    """A conversation in the layout compilers' input form, with its observation rows."""
+
+    tokens: layouts.ConversationTokens
+    rows: dict[tuple[int, int], Tensor]
+    originals: dict[tuple[int, int], Tensor]
 
 
 def _marker(index: int) -> str:
     return f"{_MARK_OPEN}{index}{_MARK_CLOSE}"
+
+
+def _sequence_view(
+    conversation: _Conversation, layout: layouts.NemotronLayout | None
+) -> CompactSequence:
+    """Return the clean rows laid out for one conversation as a compact sequence.
+
+    A conversation with a target is read from the training layout (its
+    clean stream; noisy copies are left out). One without a target is laid
+    out as a structured request (every turn and the closing text), the rows
+    M13 laid out for it.
+    """
+    tokens = conversation.tokens
+    if tokens.plan.target_turns:
+        assert layout is not None
+        (task,) = (task for task in layout.tasks if task.sample_id == tokens.sample_id)
+        rows = layout.rows[task.start : task.stop]
+    else:
+        rows = layouts.compile_structured([tokens]).rows
+    clean = [row for row in rows if row.kind in (layouts.TEXT, layouts.OBSERVATION)]
+    ids: list[int] = []
+    answer: list[bool] = []
+    segments: list[tuple[int, int, Tensor | None]] = []
+    start = 0
+    while start < len(clean):
+        first = clean[start]
+        stop = start + 1
+        while stop < len(clean) and (clean[stop].kind, clean[stop].slot) == (
+            first.kind,
+            first.slot,
+        ):
+            stop += 1
+        if first.kind == layouts.OBSERVATION:
+            segments.append((start, stop, conversation.originals[(first.sample_id, first.slot)]))
+            ids.extend([IGNORE_INDEX] * (stop - start))
+            answer.extend([False] * (stop - start))
+        else:
+            segments.append((start, stop, None))
+            ids.extend(row.token for row in clean[start:stop])
+            answer.extend(row.offset >= 0 for row in clean[start:stop])
+        start = stop
+    token_ids = torch.tensor(ids, dtype=torch.long)
+    return CompactSequence(
+        token_ids=token_ids,
+        is_token=token_ids != IGNORE_INDEX,
+        answer=torch.tensor(answer, dtype=torch.bool),
+        segments=tuple(segments),
+    )
+
+
+def _draw_view(
+    tokens: layouts.ConversationTokens,
+    sequence: CompactSequence,
+    corruption: Mapping[tuple[int, int], layouts.AnswerCorruption],
+) -> MaskDraw | None:
+    """Return one example's alignment corruption on its compact sequence's rows."""
+    if not tokens.plan.target_turns:
+        return None
+    (turn_id,) = tokens.plan.target_turns
+    record = corruption[(tokens.sample_id, turn_id)]
+    masked = torch.zeros(sequence.length, dtype=torch.bool)
+    masked[sequence.answer] = torch.tensor(record.masked, dtype=torch.bool)
+    return MaskDraw(
+        t=torch.tensor(record.t, dtype=torch.float32),
+        p=torch.tensor(record.p, dtype=torch.float32),
+        masked=masked,
+    )
+
+
+def _context_request(sample_id: int, rows: int) -> layouts.ConversationTokens:
+    """One clean-context segment as a structured request for ``compile_structured``.
+
+    The segment's rows are one observation slot of a turn with no template
+    text. The request is a placeholder answer turn with no header: the
+    compiler lays out the turns before a requested answer and its header,
+    never the answer itself, so the task holds the segment's rows alone at
+    positions 0, 1, ...
+    """
+    slot = ObservationSlot(sample_id, 0, 0, "context")
+    plan = ConversationPlan(
+        sample_id,
+        (
+            TurnPlan("user", (slot,)),
+            TurnPlan("assistant", (TextSegment("request"),), target=True),
+        ),
+    )
+    tokens = (layouts.TurnTokens((), ()), layouts.TurnTokens((), ((EOS_TOKEN_ID,),)))
+    return layouts.ConversationTokens(plan, tokens, {slot.key: rows})
 
 
 class NemotronDiffusionBackend:
@@ -976,7 +1142,7 @@ class NemotronDiffusionBackend:
             )
         return ids
 
-    def _layout(
+    def _render(
         self,
         turns: tuple[Turn, ...],
         observations: tuple[Observation, ...],
@@ -984,8 +1150,8 @@ class NemotronDiffusionBackend:
         target: bool,
         add_generation_prompt: bool,
         label: str,
-    ) -> CompactSequence:
-        """Render, tokenize and lay out one conversation as a compact sequence."""
+    ) -> _Rendered:
+        """Render and tokenize one conversation and check it (M13's checks, in M13's order)."""
         turns = self._template_turns(turns, target=target, label=label)
         if target:
             history = turns[:-1]
@@ -1013,40 +1179,97 @@ class NemotronDiffusionBackend:
             closing = parts[-1]
             body = turns
         width = self.input_width
-        pieces: list[tuple[list[int] | Tensor, bool]] = []
+        headers: list[tuple[int, ...]] = []
+        contents: list[tuple[int, ...]] = []
+        placed: list[tuple[Observation, ...]] = []
         texts: list[str] = []
         for index, turn in enumerate(body):
-            pieces.append((self._codec.encode(parts[index]), False))
+            headers.append(tuple(self._codec.encode(parts[index])))
             texts.append(parts[index])
-            for obs in observations:
-                if obs.turn != index:
-                    continue
+            here = tuple(obs for obs in observations if obs.turn == index)
+            for obs in here:
                 if int(obs.rows.shape[1]) != width:
                     raise ValueError(
                         f"{label}: observation {obs.source!r} has width {obs.rows.shape[1]}; "
                         f"the backend input width is {width}"
                     )
-                pieces.append((obs.rows, False))
-            pieces.append((self._content_ids(turn.text, f"{label} turn {index}"), False))
+            placed.append(here)
+            contents.append(tuple(self._content_ids(turn.text, f"{label} turn {index}")))
             texts.append(turn.text)
+        answer = None
+        closing_ids: tuple[int, ...] = ()
         if target:
             header = parts[len(body)]
-            answer = turns[-1].text
-            pieces.append((self._codec.encode(header), False))
-            pieces.append((self._content_ids(answer, f"{label} answer") + [EOS_TOKEN_ID], True))
-            texts.extend((header, answer, self._eos_text))
+            text = turns[-1].text
+            answer = (
+                tuple(self._codec.encode(header)),
+                text,
+                tuple(self._content_ids(text, f"{label} answer")),
+            )
+            texts.extend((header, text, self._eos_text))
         elif closing:
-            pieces.append((self._codec.encode(closing), False))
+            closing_ids = tuple(self._codec.encode(closing))
             texts.append(closing)
+        rendered = _Rendered(
+            label=label,
+            roles=tuple(turn.role for turn in body),
+            texts=tuple(turn.text for turn in body),
+            headers=tuple(headers),
+            contents=tuple(contents),
+            observations=tuple(placed),
+            answer=answer,
+            closing=closing_ids,
+        )
+        pieces = rendered.pieces()
         joint = self._codec.encode("".join(texts))
         separate = [token for piece, _ in pieces if isinstance(piece, list) for token in piece]
         if joint != separate:
             raise ValueError(f"{label}: tokenization changes across a template boundary")
+        rows = 0
+        bos: list[int] = []
+        for piece, _ in pieces:
+            if isinstance(piece, list):
+                bos.extend(rows + i for i, token in enumerate(piece) if token == BOS_TOKEN_ID)
+                rows += len(piece)
+            else:
+                rows += int(piece.shape[0])
+        if not rows:
+            raise ValueError(f"{label} renders to no rows")
+        if rows > self.options.max_sequence_rows:
+            raise ValueError(
+                f"{label} needs {rows} rows; max_sequence_rows is {self.options.max_sequence_rows}"
+            )
+        if bos not in ([], [0]):
+            raise ValueError(f"{label}: BOS may appear once, as the first row; found rows {bos}")
+        return rendered
+
+    def _layout(
+        self,
+        turns: tuple[Turn, ...],
+        observations: tuple[Observation, ...],
+        *,
+        target: bool,
+        add_generation_prompt: bool,
+        label: str,
+    ) -> CompactSequence:
+        """Lay out one conversation as M13 did: one compact sequence of its pieces.
+
+        Training, generation and :meth:`encode_context` run the layout
+        compilers' rows instead; this is M13's reference layout, which the
+        tests compare them with.
+        """
+        rendered = self._render(
+            turns,
+            observations,
+            target=target,
+            add_generation_prompt=add_generation_prompt,
+            label=label,
+        )
         token_ids: list[Tensor] = []
         answer_rows: list[Tensor] = []
         segments: list[tuple[int, int, Tensor | None]] = []
         start = 0
-        for piece, is_answer in pieces:
+        for piece, is_answer in rendered.pieces():
             if isinstance(piece, list):
                 if not piece:
                     continue
@@ -1060,22 +1283,70 @@ class NemotronDiffusionBackend:
             answer_rows.append(torch.full_like(ids, is_answer, dtype=torch.bool))
             segments.append((start, stop, rows))
             start = stop
-        if not token_ids:
-            raise ValueError(f"{label} renders to no rows")
         sequence = torch.cat(token_ids)
-        if start > self.options.max_sequence_rows:
-            raise ValueError(
-                f"{label} needs {start} rows; max_sequence_rows is {self.options.max_sequence_rows}"
-            )
-        bos = (sequence == BOS_TOKEN_ID).nonzero().flatten().tolist()
-        if bos not in ([], [0]):
-            raise ValueError(f"{label}: BOS may appear once, as the first row; found rows {bos}")
         return CompactSequence(
             token_ids=sequence,
             is_token=sequence != IGNORE_INDEX,
             answer=torch.cat(answer_rows),
             segments=tuple(segments),
         )
+
+    def _segment(self, text: str, where: str) -> TextSegment:
+        try:
+            return TextSegment(text)
+        except ValueError as error:
+            raise ValueError(f"{where}: {error}") from error
+
+    def _conversation(self, rendered: _Rendered, sample_id: int) -> _Conversation:
+        """Return a rendered conversation as an S0 plan with its token runs and rows.
+
+        A turn's observations become its slots, in order, before its text, as
+        M13 placed them. A target answer is its text run plus the EOS run.
+        """
+        label = rendered.label
+        device, dtype = self._device, self._dtype
+        plans: list[TurnPlan] = []
+        tokens: list[layouts.TurnTokens] = []
+        slot_rows: dict[layouts.SlotKey, int] = {}
+        rows: dict[tuple[int, int], Tensor] = {}
+        originals: dict[tuple[int, int], Tensor] = {}
+        for turn_id, (role, text, header, content, observations) in enumerate(
+            zip(
+                rendered.roles,
+                rendered.texts,
+                rendered.headers,
+                rendered.contents,
+                rendered.observations,
+                strict=True,
+            )
+        ):
+            items: list[TextSegment | ObservationSlot] = []
+            for obs in observations:
+                slot = ObservationSlot(sample_id, turn_id, len(rows), f"observation-{len(rows)}")
+                items.append(slot)
+                slot_rows[slot.key] = int(obs.rows.shape[0])
+                rows[(sample_id, slot.slot)] = obs.rows.to(device=device, dtype=dtype)
+                originals[(sample_id, slot.slot)] = obs.rows
+            if content:
+                items.append(self._segment(text, f"{label} turn {turn_id}"))
+            plans.append(TurnPlan(role, tuple(items)))  # type: ignore[arg-type]
+            tokens.append(layouts.TurnTokens(header, (content,) if content else ()))
+        if rendered.answer is not None:
+            header, text, ids = rendered.answer
+            if not ids or not text.strip():
+                raise ValueError(
+                    f"{label}: the target answer is blank; a layout plan needs answer text"
+                )
+            where = f"{label} answer"
+            plans.append(TurnPlan("assistant", (self._segment(text, where),), target=True))
+            tokens.append(layouts.TurnTokens(header, (ids,), (EOS_TOKEN_ID,)))
+        conversation = layouts.ConversationTokens(
+            ConversationPlan(sample_id, tuple(plans)),
+            tuple(tokens),
+            slot_rows,
+            closing=rendered.closing,
+        )
+        return _Conversation(conversation, rows, originals)
 
     # ------------------------------------------------------------- embeddings
 
@@ -1122,10 +1393,7 @@ class NemotronDiffusionBackend:
     def _encode(self, rows: Tensor, *, causal: bool) -> Tensor:
         """Run the encoder on one compact ``[n, D]`` sequence; return final normed states."""
         encoder = self.module.encoder
-        if getattr(encoder, "gradient_checkpointing", False) and torch.is_grad_enabled():
-            raise RuntimeError(
-                "gradient checkpointing would recompute layers outside the request's attention mode"
-            )
+        self._check_checkpointing()
         positions = torch.arange(rows.shape[0], device=rows.device)
         extra = {"use_causal_mask": True} if causal else {}
         output = encoder(
@@ -1142,17 +1410,26 @@ class NemotronDiffusionBackend:
     def compile(
         self, examples: Sequence[Example], *, mode: CompileMode, rng: torch.Generator
     ) -> BackendBatch:
-        """Lay out each example as one compact sequence and draw its corruption.
+        """Lay out the examples with the policy's layout compiler and draw their corruption.
 
-        Under ``nemotron_masked_alignment`` each example draws one ``t`` from
-        ``rng``, sets ``p = (1 - eps) * t + eps`` and selects answer rows with
-        probability ``p``. Under ``nemotron_joint_sft`` the objective draws
-        its own corruption in :meth:`training_terms`.
+        The examples with a target answer go to
+        :func:`~src.layout.nemotron.compile_alignment`
+        (``nemotron_masked_alignment``) or
+        :func:`~src.layout.nemotron.compile_joint_sft` (``nemotron_joint_sft``,
+        answer blocks of the model's ``block_size``), with their position in
+        the batch as the sample ID. One batch seed is drawn from ``rng``; each
+        answer's corruption comes from its own generator, seeded by the batch
+        seed, the example ID and the answer turn
+        (:func:`~src.layout.nemotron.draw_corruption` with ``keys``): ``t`` is
+        uniform on [0, 1), ``p = (1 - eps) * t + eps`` and each answer row is
+        corrupted with probability ``p``. So a freshly seeded generator gives
+        an example the same corruption alone, in any batch and at any
+        position.
 
         Args:
             examples: Examples with at most one target turn (the last).
             mode: ``"train"`` or ``"eval"``.
-            rng: Seeded generator for the corruption.
+            rng: Seeded generator; exactly one batch seed is drawn from it.
 
         Returns:
             The batch; ``target_tokens`` counts the eligible answer rows.
@@ -1161,8 +1438,8 @@ class NemotronDiffusionBackend:
             raise TypeError("rng must be a torch.Generator")
         if not examples or not all(isinstance(example, Example) for example in examples):
             raise ValueError("compile needs a nonempty sequence of Example")
-        sequences = tuple(
-            self._layout(
+        rendered = [
+            self._render(
                 example.turns,
                 example.observations,
                 target=example.target_index is not None,
@@ -1170,39 +1447,95 @@ class NemotronDiffusionBackend:
                 label=f"example {example.example_id!r}",
             )
             for example in examples
-        )
+        ]
+        conversations = [self._conversation(item, index) for index, item in enumerate(rendered)]
+        trained = [item.tokens for item in conversations if item.tokens.plan.target_turns]
+        policy = self.options.policy
+        layout = None
+        if trained:
+            if policy == JOINT_SFT:
+                layout = layouts.compile_joint_sft(
+                    trained,
+                    block_length=int(self.module.config.block_size),
+                    strategy=layouts.SPLIT_BY_TASK,
+                )
+            else:
+                layout = layouts.compile_alignment(trained)
+        example_ids = tuple(example.example_id for example in examples)
+        if len(set(example_ids)) != len(example_ids):
+            # The batch contract's own message; checked here because the IDs key the corruption.
+            raise ValueError("example_ids must be distinct")
+        seed = int(torch.randint(0, _SEED_BOUND, (), generator=rng, device=rng.device))
+        corruption: dict[tuple[int, int], layouts.AnswerCorruption] = {}
+        if layout is not None:
+            keys = {item.sample_id: examples[item.sample_id].example_id for item in trained}
+            corruption = layouts.draw_corruption(layout, seed=seed, eps=self.options.eps, keys=keys)
+        sequences = tuple(_sequence_view(item, layout) for item in conversations)
         draws = None
-        if self.options.policy == MASKED_ALIGNMENT:
-            eps = self.options.eps
-            drawn = []
-            for sequence in sequences:
-                t = torch.rand((), generator=rng, device=rng.device, dtype=torch.float32)
-                p = (1 - eps) * t + eps
-                chosen = torch.rand(sequence.length, generator=rng, device=rng.device) < p
-                masked = chosen.cpu() & sequence.answer
-                drawn.append(MaskDraw(t=t.cpu(), p=p.cpu(), masked=masked))
-            draws = tuple(drawn)
+        if policy == MASKED_ALIGNMENT:
+            draws = tuple(
+                _draw_view(item.tokens, sequence, corruption)
+                for item, sequence in zip(conversations, sequences, strict=True)
+            )
+        observations = {key: rows for item in conversations for key, rows in item.rows.items()}
+        payload = NemotronPayload(
+            policy,
+            sequences,
+            draws,
+            layout=layout,
+            corruption=MappingProxyType(corruption),
+            observations=MappingProxyType(observations),
+            seed=seed,
+        )
+        answers = () if layout is None else [s for task in layout.tasks for s in task.answers]
         return BackendBatch(
             backend=BACKEND,
             mode=mode,
-            example_ids=tuple(example.example_id for example in examples),
-            payload=NemotronPayload(self.options.policy, sequences, draws),
-            target_tokens=sum(int(sequence.answer.sum()) for sequence in sequences),
+            example_ids=example_ids,
+            payload=payload,
+            target_tokens=sum(span.length for span in answers),
         )
 
     # -------------------------------------------------------------- training
 
+    def _check_checkpointing(self) -> None:
+        if (
+            getattr(self.module.encoder, "gradient_checkpointing", False)
+            and torch.is_grad_enabled()
+        ):
+            raise RuntimeError(
+                "gradient checkpointing would recompute layers outside the request's attention mode"
+            )
+
+    def _embed_ids(self, token_ids: Tensor) -> Tensor:
+        """Embed layout token runs (CPU long IDs) with the native table on the model device."""
+        return self.module.encoder.embed_tokens(token_ids.to(self._device))
+
+    def _inputs(self, part: layouts.NemotronLayout, payload: NemotronPayload) -> Tensor:
+        assert payload.observations is not None
+        return layouts.input_rows(
+            part,
+            embed=self._embed_ids,
+            observations=payload.observations,
+            mask_token_id=MASK_TOKEN_ID,
+            corruption=payload.corruption,
+        )
+
     def training_terms(self, batch: BackendBatch, *, rng: torch.Generator) -> Sequence[LossTerm]:
         """Return the objective terms of a compiled batch.
 
-        ``nemotron_masked_alignment`` returns one term: the numerator is
-        ``sum(CE_i / p_i)`` over selected answer rows and the denominator is
-        the number of selected rows. ``nemotron_joint_sft`` delegates to
-        ``nemotron_joint_sft.joint_sft_terms`` with ``rng``.
+        Every task of the batch's layout runs alone through
+        :func:`~src.layout.nemotron.encode_layout` with the corruption drawn at
+        compile time. ``nemotron_masked_alignment`` returns one term: the
+        numerator is ``sum(CE_i / p_i)`` over corrupted answer rows and the
+        denominator is their number. ``nemotron_joint_sft`` returns the causal
+        term (every answer row, predicted from the clean row before it) and
+        the block-diffusion term (``sum(CE_i / p)`` over corrupted noisy rows),
+        reduced as ``nemotron_joint_sft.joint_sft_terms`` reduces them.
 
         Args:
             batch: A batch from :meth:`compile` of this backend.
-            rng: Seeded generator (used by the joint SFT objective).
+            rng: Unused; the corruption was drawn by :meth:`compile`.
 
         Returns:
             The named, unreduced loss terms.
@@ -1213,10 +1546,61 @@ class NemotronDiffusionBackend:
         if not isinstance(payload, NemotronPayload) or payload.policy != self.options.policy:
             raise ValueError(f"the batch was not compiled for policy {self.options.policy!r}")
         if payload.policy == JOINT_SFT:
-            return self._joint_sft_terms(payload, batch.example_ids, rng)
-        return (self._masked_alignment_term(payload),)
+            return self._joint_sft_terms(payload, batch.example_ids)
+        return (self._alignment_term(payload),)
+
+    def _alignment_term(self, payload: NemotronPayload) -> LossTerm:
+        """The masked-alignment term over the layout compiler's alignment tasks."""
+        if payload.corruption is None or payload.observations is None:
+            raise ValueError("the batch has no masked-alignment corruption")
+        model = self.module
+        device = self._device
+        total: Tensor | None = None
+        count = 0
+        rows: list[Tensor] = []
+        if payload.layout is not None:
+            self._check_checkpointing()
+            with attention_mode(model, diffusion_lm=True):
+                for part, _ in payload.layout.split():
+                    ((span,),) = (task.answers for task in part.tasks)
+                    record = payload.corruption[(span.sample_id, span.turn_id)]
+                    scored = [target for target in part.targets if record.masked[target.offset]]
+                    if not scored:
+                        continue
+                    states = layouts.encode_layout(model, part, self._inputs(part, payload))
+                    selected = torch.tensor([target.row for target in scored], dtype=torch.long)
+                    logits = model.diffusion_head(states[selected.to(device)])
+                    labels = torch.tensor(
+                        [target.token for target in scored], dtype=torch.long, device=device
+                    )
+                    p = torch.tensor(record.p, dtype=torch.float32, device=device)
+                    # FP32 cross entropy keeps a bf16 backbone's sum and count exact
+                    # enough to reduce across ranks; FP32 backbones are unchanged.
+                    token_loss = F.cross_entropy(logits.float(), labels, reduction="none") / p
+                    total = token_loss.sum() if total is None else total + token_loss.sum()
+                    count += int(selected.numel())
+                    rows.append(
+                        torch.stack([torch.full_like(selected, span.sample_id), selected], dim=1)
+                    )
+        if total is None:
+            # Nothing selected: an exact zero that still reaches the projector.
+            total = torch.zeros((), device=device, dtype=torch.float32)
+            for continuous in payload.observations.values():
+                total = total + continuous.sum().to(device=device, dtype=torch.float32) * 0.0
+        return LossTerm(
+            name=MASKED_ALIGNMENT,
+            loss_sum=total,
+            effective_weight=torch.tensor(float(count), device=total.device, dtype=torch.float32),
+            coefficient=1.0,
+            rows=torch.cat(rows) if rows else torch.zeros((0, 2), dtype=torch.long),
+        )
 
     def _masked_alignment_term(self, payload: NemotronPayload) -> LossTerm:
+        """M13's masked-alignment term over compact sequences and whole-sequence draws.
+
+        :meth:`training_terms` runs :meth:`_alignment_term`; this is M13's
+        reference, which the tests compare the layout path with.
+        """
         model = self.module
         device = self._device
         if payload.draws is None or len(payload.draws) != len(payload.sequences):
@@ -1228,14 +1612,14 @@ class NemotronDiffusionBackend:
             for index, (sequence, draw) in enumerate(
                 zip(payload.sequences, payload.draws, strict=True)
             ):
+                if draw is None:
+                    continue
                 selected = draw.masked.nonzero().flatten()
                 if selected.numel() == 0:
                     continue
                 hidden = self._encode(self._embed_sequence(sequence, draw.masked), causal=False)
                 logits = model.diffusion_head(hidden[selected.to(device)])
                 labels = sequence.token_ids[selected].to(device)
-                # FP32 cross entropy keeps a bf16 backbone's sum and count exact
-                # enough to reduce across ranks; FP32 backbones are unchanged.
                 token_loss = F.cross_entropy(logits.float(), labels, reduction="none") / draw.p.to(
                     device
                 )
@@ -1243,7 +1627,6 @@ class NemotronDiffusionBackend:
                 count += int(selected.numel())
                 rows.append(torch.stack([torch.full_like(selected, index), selected], dim=1))
         if total is None:
-            # Nothing selected: an exact zero that still reaches the projector.
             total = torch.zeros((), device=device, dtype=torch.float32)
             for sequence in payload.sequences:
                 for _, _, continuous in sequence.segments:
@@ -1260,43 +1643,109 @@ class NemotronDiffusionBackend:
         )
 
     def _joint_sft_terms(
-        self, payload: NemotronPayload, example_ids: Sequence[str], rng: torch.Generator
+        self, payload: NemotronPayload, example_ids: Sequence[str]
     ) -> tuple[LossTerm, ...]:
+        """The joint SFT terms over the layout compiler's joint SFT tasks."""
         for example_id, sequence in zip(example_ids, payload.sequences, strict=True):
             if not bool(sequence.answer.any()):
                 raise ValueError(
                     f"example {example_id!r} has no target answer; {JOINT_SFT} needs one"
                 )
-        from .nemotron_joint_sft import JointSftSequence, joint_sft_terms
+        if payload.layout is None or payload.corruption is None or payload.observations is None:
+            raise ValueError("the batch has no joint SFT corruption")
+        from .nemotron_joint_sft import JointSftSequence, _check_model, _rows, _token_ce
 
+        model = self.module
         device = self._device
-        sequences = [
-            JointSftSequence(
-                clean_embeds=self._embed_sequence(sequence),
-                target_ids=sequence.token_ids.to(device),
-                answer=sequence.answer.to(device),
-                positions=torch.arange(sequence.length, device=device),
+        head = model.diffusion_head
+        parts = [(part, self._inputs(part, payload)) for part, _ in payload.layout.split()]
+        checked = []
+        for part, inputs in parts:
+            clean = [row for row in part.rows if row.kind != layouts.NOISY]
+            checked.append(
+                JointSftSequence(
+                    clean_embeds=inputs[: len(clean)],
+                    target_ids=torch.tensor(
+                        [row.token if row.kind == layouts.TEXT else IGNORE_INDEX for row in clean],
+                        dtype=torch.long,
+                        device=inputs.device,
+                    ),
+                    answer=torch.tensor(
+                        [row.kind == layouts.TEXT and row.offset >= 0 for row in clean],
+                        dtype=torch.bool,
+                        device=inputs.device,
+                    ),
+                    positions=torch.tensor(
+                        [row.position for row in clean], dtype=torch.long, device=inputs.device
+                    ),
+                )
             )
-            for sequence in payload.sequences
-        ]
-        return tuple(
-            joint_sft_terms(
-                self.module,
-                sequences,
-                block_length=int(self.module.config.block_size),
-                mask_token_id=MASK_TOKEN_ID,
-                diffusion_coefficient=self.options.diffusion_coefficient,
-                eps=self.options.eps,
-                generator=rng,
+        # The objective's model checks: paradigm, sliding window, attention,
+        # checkpointing, mask ID, input dtype and device, targets, positions.
+        _check_model(model, checked, MASK_TOKEN_ID)
+        causal_sums, causal_rows, diffusion_sums, diffusion_rows = [], [], [], []
+        for part, inputs in parts:
+            ((span,),) = (task.answers for task in part.tasks)
+            record = payload.corruption[(span.sample_id, span.turn_id)]
+            states = layouts.encode_layout(model, part, inputs)
+            causal = [target for target in part.targets if target.term == layouts.CAUSAL_TERM]
+            targets = torch.tensor(
+                [target.token for target in causal], dtype=torch.long, device=device
             )
+            predictors = torch.tensor([target.row for target in causal], dtype=torch.long)
+            causal_logits = head(states[predictors.to(device)])
+            causal_sums.append(_token_ce(causal_logits, targets).sum())
+            answer = torch.arange(span.clean_start, span.clean_start + span.length)
+            causal_rows.append(_rows(span.sample_id, answer))
+            masked = torch.tensor(record.masked, dtype=torch.bool)
+            noisy = torch.tensor(
+                [
+                    target.row
+                    for target in part.targets
+                    if target.term == layouts.DIFFUSION_TERM and record.masked[target.offset]
+                ],
+                dtype=torch.long,
+            )
+            noisy_logits = head(states[noisy.to(device)])
+            losses = _token_ce(noisy_logits, targets[masked.to(device)])
+            probability = torch.tensor(record.p, dtype=torch.float32, device=losses.device)
+            diffusion_sums.append((losses / probability).sum())
+            diffusion_rows.append(_rows(span.sample_id, answer[masked]))
+        causal_rows_all = torch.cat(causal_rows)
+        diffusion_rows_all = torch.cat(diffusion_rows)
+        causal_sum = torch.stack(causal_sums).sum()
+        diffusion_sum = torch.stack(diffusion_sums).sum()
+
+        def weight(rows: Tensor, like: Tensor) -> Tensor:
+            return torch.tensor(float(rows.shape[0]), dtype=like.dtype, device=like.device)
+
+        return (
+            LossTerm(
+                name=layouts.CAUSAL_TERM,
+                loss_sum=causal_sum,
+                effective_weight=weight(causal_rows_all, causal_sum),
+                coefficient=1.0,
+                rows=causal_rows_all,
+            ),
+            LossTerm(
+                name=layouts.DIFFUSION_TERM,
+                loss_sum=diffusion_sum,
+                effective_weight=weight(diffusion_rows_all, diffusion_sum),
+                coefficient=float(self.options.diffusion_coefficient),
+                rows=diffusion_rows_all,
+            ),
         )
 
     # ------------------------------------------------------------ generation
 
     def _prompt_layouts(
-        self, prompts: Sequence[Prompt], options: GenerationOptions, *, decoded: int, note: str
-    ) -> list[CompactSequence]:
-        """Lay out each prompt with the generation header and check the row budget."""
+        self, prompts: Sequence[Prompt], options: GenerationOptions, *, block_length: int, note: str
+    ) -> list[tuple[layouts.NemotronLayout, _Conversation]]:
+        """Compile each prompt with :func:`~src.layout.nemotron.compile_generation`.
+
+        A prompt is an open request: every turn, then the generation header.
+        The row budget covers the prompt rows and the whole answer blocks.
+        """
         if not isinstance(options, GenerationOptions):
             raise TypeError("options must be GenerationOptions")
         if not prompts or not all(isinstance(prompt, Prompt) for prompt in prompts):
@@ -1306,23 +1755,52 @@ class NemotronDiffusionBackend:
             raise ValueError(
                 f"max_new_tokens {options.max_new_tokens} exceeds the backend budget {budget}"
             )
-        layouts = []
+        compiled = []
         for prompt in prompts:
             label = f"prompt {prompt.request_id!r}"
-            sequence = self._layout(
+            rendered = self._render(
                 prompt.turns,
                 prompt.observations,
                 target=False,
                 add_generation_prompt=True,
                 label=label,
             )
-            if sequence.length + decoded > self.options.max_sequence_rows:
+            conversation = self._conversation(rendered, 0)
+            layout = layouts.compile_generation(
+                [conversation.tokens],
+                max_new_tokens=options.max_new_tokens,
+                block_length=block_length,
+            )
+            (task,) = layout.tasks
+            assert layout.extent is not None
+            decoded = layout.extent.rows
+            if task.prompt_rows + decoded > self.options.max_sequence_rows:
                 raise ValueError(
-                    f"{label} needs {sequence.length} + {decoded} rows{note}; "
+                    f"{label} needs {task.prompt_rows} + {decoded} rows{note}; "
                     f"max_sequence_rows is {self.options.max_sequence_rows}"
                 )
-            layouts.append(sequence)
-        return layouts
+            compiled.append((layout, conversation))
+        return compiled
+
+    def _prompt_rows(self, layout: layouts.NemotronLayout, conversation: _Conversation) -> Tensor:
+        """Return the ``[prompt rows, D]`` inputs of a generation layout.
+
+        Only the permitted prompt reaches the sampler, which appends and
+        refines the answer blocks itself; a prompt holds no reference answer.
+        """
+        (task,) = layout.tasks
+        prompt = layout.rows[: task.prompt_rows]
+        if any(row.kind == layouts.BLOCK for row in prompt) or any(
+            row.kind != layouts.BLOCK for row in layout.rows[task.prompt_rows :]
+        ):
+            raise RuntimeError("a generation layout must hold its prompt rows before its blocks")
+        rows = layouts.input_rows(
+            layout,
+            embed=self._embed_ids,
+            observations=conversation.rows,
+            mask_token_id=MASK_TOKEN_ID,
+        )
+        return rows[: task.prompt_rows]
 
     def _completions(
         self, prompts: Sequence[Prompt], traces: Sequence[Any], *, route: str
@@ -1382,14 +1860,13 @@ class NemotronDiffusionBackend:
         sampling = self.options.sampling_with(options.native)
         # The sampler decodes whole blocks and cuts the answer afterwards.
         block = sampling.block_length
-        decoded = -(-options.max_new_tokens // block) * block
-        layouts = self._prompt_layouts(
-            prompts, options, decoded=decoded, note=f" (whole blocks of {block})"
+        compiled = self._prompt_layouts(
+            prompts, options, block_length=block, note=f" (whole blocks of {block})"
         )
         from .nemotron_generation import DiffusionSampling, diffusion_generate
 
         with torch.no_grad():
-            embeds = [self._embed_sequence(sequence) for sequence in layouts]
+            embeds = [self._prompt_rows(layout, conversation) for layout, conversation in compiled]
             traces = diffusion_generate(
                 self.module,
                 embeds,
@@ -1425,11 +1902,12 @@ class NemotronDiffusionBackend:
                 "the causal diagnostic is greedy and takes no native sampler settings; "
                 f"got {sorted(options.native)}"
             )
-        layouts = self._prompt_layouts(prompts, options, decoded=options.max_new_tokens, note="")
+        # Token by token: the extent is max_new_tokens blocks of one row.
+        compiled = self._prompt_layouts(prompts, options, block_length=1, note="")
         from .nemotron_generation import causal_generate_diagnostic
 
         with torch.no_grad():
-            embeds = [self._embed_sequence(sequence) for sequence in layouts]
+            embeds = [self._prompt_rows(layout, conversation) for layout, conversation in compiled]
             traces = causal_generate_diagnostic(
                 self.module,
                 embeds,
@@ -1444,9 +1922,12 @@ class NemotronDiffusionBackend:
         """Return final normalized states of a clean context (no vocabulary projection).
 
         Each sample's valid rows are compacted and split into the causal
-        segments its visibility describes; each segment runs alone through the
-        encoder's causal branch (``use_causal_mask=True``, no cache). The
-        states stay differentiable with respect to ``context.embeds``.
+        segments its visibility describes. Each segment is one structured
+        request (its rows as one slot, no text and no answer) compiled by
+        :func:`~src.layout.nemotron.compile_structured`, and each task runs
+        alone through the encoder's causal branch (``use_causal_mask=True``,
+        no cache) in :func:`~src.layout.nemotron.encode_layout`. The states
+        stay differentiable with respect to ``context.embeds``.
 
         Args:
             context: Allowed context rows. Over each sample's valid rows the
@@ -1468,21 +1949,40 @@ class NemotronDiffusionBackend:
                 f"context width {width} differs from the input width {self.input_width}"
             )
         device, dtype = self._device, self._dtype
-        samples: list[Tensor] = []
+        samples = [torch.zeros((length, width), device=device, dtype=dtype) for _ in range(batch)]
         with attention_mode(self.module, diffusion_lm=False):
+            requests: list[layouts.ConversationTokens] = []
+            rows_of: dict[tuple[int, int], Tensor] = {}
+            owners: list[tuple[int, Tensor]] = []
             for b in range(batch):
                 valid = context.valid[b].nonzero().flatten()
-                states = torch.zeros((length, width), device=device, dtype=dtype)
-                if valid.numel():
-                    segments = _causal_segments(
-                        context.visibility[b][valid][:, valid], context.positions[b, valid], b
+                if not valid.numel():
+                    continue
+                segments = _causal_segments(
+                    context.visibility[b][valid][:, valid], context.positions[b, valid], b
+                )
+                rows = embeds[b, valid].to(device=device, dtype=dtype)
+                for start, stop in segments:
+                    rows_of[(len(requests), 0)] = rows[start:stop]
+                    requests.append(_context_request(len(requests), stop - start))
+                owners.append((b, valid))
+            if requests:
+                self._check_checkpointing()
+                layout = layouts.compile_structured(requests)
+                inputs = layouts.input_rows(
+                    layout,
+                    embed=self._embed_ids,
+                    observations=rows_of,
+                    mask_token_id=MASK_TOKEN_ID,
+                )
+                states = layouts.encode_layout(self.module, layout, inputs)
+                offset = 0
+                for b, valid in owners:
+                    count = int(valid.numel())
+                    samples[b] = samples[b].index_copy(
+                        0, valid.to(device), states[offset : offset + count]
                     )
-                    rows = embeds[b, valid].to(device=device, dtype=dtype)
-                    outputs = [
-                        self._encode(rows[start:stop], causal=True) for start, stop in segments
-                    ]
-                    states = states.index_copy(0, valid.to(device), torch.cat(outputs, dim=0))
-                samples.append(states)
+                    offset += count
         valid_mask = context.valid.to(device)
         # The states stay aligned with the context, so each valid row's
         # merged-context row is its own index.
