@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import sys
 from pathlib import Path
 from unittest.mock import Mock
@@ -69,9 +70,13 @@ def test_config_rejects_unknown_keys_and_bad_values(tmp_path):
         {"sample_every": "never"},
         {"objective": "nemotron_joint_sft"},
         {"dry_run": False},
+        {"max_nonfinite_windows": 0},
+        {"max_nonfinite_windows": True},
     ):
         with pytest.raises(aw.WorkflowError):
             make_config(tmp_path, **bad)
+    # A safety control, not a matched field: it does not change the digest a resume checks.
+    assert make_config(tmp_path, max_nonfinite_windows=3).digest == make_config(tmp_path).digest
 
 
 def test_config_from_catalog_budget_matches_the_benchmark(tmp_path):
@@ -756,3 +761,169 @@ def test_gradients_are_clipped_before_the_step(tmp_path, monkeypatch, manifest, 
     for entry in result.log:
         if not entry["stepped"]:
             assert entry["grad_norm"] is entry["clip_coef"] is entry["clipped"] is None
+
+
+# --------------------------------------------------------------------------------------------
+# The logged rate and non-finite gradients
+# --------------------------------------------------------------------------------------------
+
+
+def test_the_logged_lr_is_the_rate_the_update_used(tmp_path, monkeypatch, manifest, plan):
+    used = []
+    real = red.step_if_active
+
+    def spy(reduction, optimizer, scheduler=None):
+        used.append([group["lr"] for group in optimizer.param_groups])
+        return real(reduction, optimizer, scheduler)
+
+    monkeypatch.setattr(red, "step_if_active", spy)
+    result = aw.train(make_config(tmp_path, warmup_steps=2), manifest=manifest, plan=plan)
+    assert all(entry["stepped"] for entry in result.log)
+    assert [entry["lr"] for entry in result.log] == used
+    # The warm-up starts at zero: the first update runs at rate 0, the second at half the rate.
+    first, second = result.log[0]["lr"], result.log[1]["lr"]
+    assert first == [0.0] * len(first)
+    groups = {group["name"]: group["initial_lr"] for group in _trainer_groups(tmp_path, manifest)}
+    assert second == [rate / 2 for rate in groups.values()]
+    perf = [json.loads(line) for line in (Path(tmp_path / bplan.U2_ARM) / "perf.jsonl").open()]
+    assert [row["lr"] for row in perf] == [entry["lr"][0] for entry in result.log]
+
+
+def _trainer_groups(tmp_path, manifest):
+    config = make_config(tmp_path / "groups", warmup_steps=2)
+    trainer = _trainer(config, manifest, aw.build_plan(config, manifest))
+    return trainer.optimizer.param_groups
+
+
+class Poison:
+    """Replace every trainable gradient by ``value`` (NaN or inf) during the chosen windows.
+
+    The loss stays finite: only the backward pass is affected, as with an overflow there.
+    ``stop`` is the trainer's per-microbatch hook; it records the window being run.
+    """
+
+    def __init__(self, params, windows, value=float("nan")):
+        self.window = -1
+        self.windows = set(windows)
+        self.value = value
+        for parameter in params:
+            parameter.register_hook(self._hook)
+
+    def _hook(self, grad):
+        return torch.full_like(grad, self.value) if self.window in self.windows else grad
+
+    def stop(self, window, microbatch):
+        self.window = window
+        return False
+
+
+def _poisoned(config, manifest, plan, windows, value=float("nan")):
+    trainer = _trainer(config, manifest, plan)
+    return trainer, Poison(trainer.params, windows, value)
+
+
+def test_a_non_finite_window_is_skipped_logged_and_counted(tmp_path, manifest, plan):
+    config = make_config(tmp_path, max_nonfinite_windows=3)
+    trainer, poison = _poisoned(config, manifest, plan, {1, 2})
+    starts = {}
+
+    def stop(window, microbatch):
+        if microbatch == 0:
+            starts[window] = trainer.adapter.trainable_state()
+        return poison.stop(window, microbatch)
+
+    result = trainer.train(stop=stop)
+    log = result.log
+    assert [entry["stepped"] for entry in log] == [True, False, False, True]
+    assert [entry["nonfinite_grad"] for entry in log] == [None, "nan", "nan", None]
+    assert [entry["nonfinite_streak"] for entry in log] == [0, 1, 2, 0]
+    for entry in log[1:3]:
+        assert entry["grad_norm"] is entry["clip_coef"] is entry["grad_norm_post_clip"] is None
+        assert entry["clipped"] is None and math.isfinite(entry["objective"])
+    # Neither skipped window changed a parameter, the optimizer or the schedule.
+    for key, value in starts[1].items():
+        assert torch.equal(starts[2][key], value) and torch.equal(starts[3][key], value), key
+    assert result.stepped_windows == 2 and trainer.scheduler.last_epoch == 2
+    steps = [float(state["step"]) for state in trainer.optimizer.state_dict()["state"].values()]
+    assert steps and max(steps) == 2.0
+    assert log[1]["lr"] == log[2]["lr"] == log[3]["lr"]  # the schedule waits for a real step
+    out = Path(config.output_dir)
+    rows = [json.loads(line) for line in (out / aw.LOG_FILE).read_text().splitlines()]
+    assert [row["nonfinite_grad"] for row in rows] == [None, "nan", "nan", None]
+    perf = [json.loads(line) for line in (out / "perf.jsonl").read_text().splitlines()]
+    assert [row["nonfinite_streak"] for row in perf] == [0, 1, 2, 0]
+    assert [row.get("nonfinite_grad") for row in perf] == [None, "nan", "nan", None]
+    assert "grad_norm" not in perf[1] and "grad_norm" in perf[3]
+
+
+def test_by_default_the_first_non_finite_window_stops_the_run(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    assert config.max_nonfinite_windows == 1
+    trainer, poison = _poisoned(config, manifest, plan, {3}, float("inf"))
+    starts = {}
+
+    def stop(window, microbatch):
+        if microbatch == 0:
+            starts[window] = trainer.adapter.trainable_state()
+        return poison.stop(window, microbatch)
+
+    with pytest.raises(aw.NonFiniteGradientError, match=r"window 3: .* inf; 1 consecutive"):
+        trainer.train(stop=stop)
+    # Window 3 is in the log, its update was not applied and no checkpoint followed it.
+    for key, value in trainer.adapter.trainable_state().items():
+        assert torch.equal(value, starts[3][key]), key
+    out = Path(config.output_dir)
+    rows = [json.loads(line) for line in (out / aw.LOG_FILE).read_text().splitlines()]
+    assert [row["nonfinite_grad"] for row in rows] == [None, None, None, "inf"]
+    assert sorted(path.name for path in (out / "checkpoints").iterdir()) == ["step-000002"]
+
+
+def test_a_resume_across_a_skipped_window_matches_the_uninterrupted_run(tmp_path, manifest, plan):
+    whole_config = make_config(tmp_path / "whole", max_nonfinite_windows=2)
+    whole, poison = _poisoned(whole_config, manifest, plan, {1})
+    full = whole.train(stop=poison.stop)
+    assert [entry["stepped"] for entry in full.log] == [True, False, True, True]
+    half_config = make_config(tmp_path / "half", max_nonfinite_windows=2)
+    half, poison = _poisoned(half_config, manifest, plan, {1})
+    half.train(stop=poison.stop, until_window=2)
+    resumed_config = make_config(tmp_path / "resumed", max_nonfinite_windows=2)
+    resumed, poison = _poisoned(resumed_config, manifest, plan, {1})
+    resumed.resume(Path(half_config.output_dir) / "checkpoints" / "step-000002")
+    rest = resumed.train(stop=poison.stop)
+    assert rest.log == full.log[2:]
+    want = _final_state(Path(whole_config.output_dir))
+    got = _final_state(Path(resumed_config.output_dir))
+    for key in want["trainable"]:
+        assert torch.equal(want["trainable"][key], got["trainable"][key]), key
+    assert want["scheduler"] == got["scheduler"]
+    assert want["stepped_windows"] == got["stepped_windows"] == 3
+    assert want["nonfinite_streak"] == got["nonfinite_streak"] == 0
+
+
+def test_the_streak_is_saved_with_the_checkpoint_and_restored(tmp_path, manifest, plan):
+    first = make_config(tmp_path / "a", max_nonfinite_windows=2)
+    trainer, poison = _poisoned(first, manifest, plan, {1, 2})
+    with pytest.raises(aw.NonFiniteGradientError, match=r"window 2: .* 2 consecutive"):
+        trainer.train(stop=poison.stop)
+    checkpoint = Path(first.output_dir) / "checkpoints" / "step-000002"
+    state = torch.load(checkpoint / aw.STATE_FILE, weights_only=True)
+    assert state["nonfinite_streak"] == 1
+    # The resumed run carries the streak on, so it stops at the same window.
+    again, poison = _poisoned(
+        make_config(tmp_path / "b", max_nonfinite_windows=2), manifest, plan, {2}
+    )
+    assert again.resume(checkpoint) == 2 and again.nonfinite_streak == 1
+    with pytest.raises(aw.NonFiniteGradientError, match=r"window 2: .* 2 consecutive"):
+        again.train(stop=poison.stop)
+    # A checkpoint from before the guard has no streak and resumes with none; a bad one is refused.
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    for path in checkpoint.iterdir():
+        (legacy / path.name).write_bytes(path.read_bytes())
+    del state["nonfinite_streak"]
+    torch.save(state, legacy / aw.STATE_FILE)
+    fresh = _trainer(make_config(tmp_path / "c", max_nonfinite_windows=2), manifest, plan)
+    assert fresh.resume(legacy) == 2 and fresh.nonfinite_streak == 0
+    torch.save({**state, "nonfinite_streak": -1}, legacy / aw.STATE_FILE)
+    with pytest.raises(aw.CheckpointMismatchError, match="nonfinite_streak"):
+        _trainer(make_config(tmp_path / "d"), manifest, plan).resume(legacy)

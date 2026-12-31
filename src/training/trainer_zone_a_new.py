@@ -10,7 +10,8 @@ the same data order with the same optimizer budget:
   objective term and per structured decoder, a counts pass before the first
   forward, per-microbatch backward under the window's scales, clipping after
   normalization, inactive gradients unset, and the optimizer and schedule skipped
-  together on a globally empty window.
+  together on a globally empty window or a window whose gradient norm is not finite
+  (``max_nonfinite_windows`` consecutive such windows stop the run).
 * Each arm records the IDs its collated batch actually carries into a trace
   checkpoint saved next to every model checkpoint. A checkpoint stores
   ``next_window = windows completed``; a resume feeds from that window.
@@ -97,6 +98,10 @@ class NothingToTrainError(WorkflowError):
     """The adapter exposes no trainable parameter, so no optimizer is created."""
 
 
+class NonFiniteGradientError(WorkflowError):
+    """Too many consecutive windows had a non-finite gradient norm; the run stops."""
+
+
 class Interrupted(RuntimeError):
     """Raised by a ``stop`` hook to simulate an interruption (tests, preemption drills)."""
 
@@ -130,6 +135,12 @@ class WorkflowConfig:
     logs and stream traces: ``tools/train_arm.py`` uses it as given (a relative path is relative
     to the working directory), while a ``src/train.py`` run places it under the run's own output
     directory (``src.training.backend_train.workflow_config``).
+
+    ``max_nonfinite_windows`` is how many consecutive windows with a non-finite gradient norm
+    stop the run. Such a window is never applied: it takes no optimizer or schedule step and
+    its gradients are dropped. The default of 1 stops at the first one, as PRISM's Zone A
+    trainer stops at a NaN loss; a larger value skips up to that many minus one in a row. It
+    is a safety control, not a matched field, and is not part of the digest.
     """
 
     arm: str
@@ -158,6 +169,7 @@ class WorkflowConfig:
     options: Mapping[str, Any] = field(default_factory=dict)
     adapter: str | None = None
     provider: str | None = None
+    max_nonfinite_windows: int = 1
 
     def __post_init__(self) -> None:
         if self.arm not in bplan.ARMS:
@@ -175,6 +187,7 @@ class WorkflowConfig:
             "warmup_steps",
             "save_every",
             "eval_every",
+            "max_nonfinite_windows",
         ):
             value = getattr(self, name)
             if type(value) is not int or value < (0 if name in ("seed", "warmup_steps") else 1):
@@ -752,6 +765,8 @@ class ModelTrainer:
         self.recorder = rt.TraceRecorder(plan.digest, config.arm)
         self.next_window = 0
         self.stepped = 0
+        # Consecutive windows whose gradient norm was not finite (an applied step resets it).
+        self.nonfinite_streak = 0
         self.log: list[dict[str, Any]] = []
         self.saved: list[str] = []
         self.out = Path(config.output_dir)
@@ -906,21 +921,33 @@ class ModelTrainer:
                 else self.accelerator.clip_grad_norm_
             )
             grad_norm = float(clip(grads, self.config.grad_clip))
-        stepped = red.step_if_active(scales, self.optimizer, self.scheduler)
-        self.optimizer.zero_grad(set_to_none=True)
+        nonfinite = grad_norm is not None and not math.isfinite(grad_norm)
         examples = sum(len(p.carried_ids) for _, p in entries if p is not None)
         if not self.simulated:
-            # A mean of rank-local loss values is wrong when supervised weights differ.
+            # A mean of rank-local loss values is wrong when supervised weights differ. The
+            # non-finite flag rides along, so every rank skips the same windows.
             vector = torch.tensor(
-                [*(numerators[name] for name in scales.components), examples], dtype=torch.float64
+                [*(numerators[name] for name in scales.components), examples, float(nonfinite)],
+                dtype=torch.float64,
             )
             totals = red.global_sums(vector, self.world, self.all_reduce).tolist()
-            numerators = dict(zip(scales.components, totals[:-1], strict=True))
-            examples = int(totals[-1])
+            numerators = dict(zip(scales.components, totals[:-2], strict=True))
+            examples = int(totals[-2])
+            nonfinite = totals[-1] > 0.0
+        # The rate this window's update uses: the schedule only moves on after the step.
+        lr = [group["lr"] for group in self.optimizer.param_groups]
+        if nonfinite:
+            # Never apply a non-finite gradient: no optimizer and no schedule step, as for an
+            # empty window, and the gradients are dropped below.
+            stepped = False
+        else:
+            stepped = red.step_if_active(scales, self.optimizer, self.scheduler)
+        self.optimizer.zero_grad(set_to_none=True)
         objective = math.fsum(
             self.weights[name] * numerators[name] / scales.global_counts[name]
             for name in scales.active
         )
+        kept_norm = None if nonfinite else grad_norm
         return {
             "window": window,
             "stepped": stepped,
@@ -928,10 +955,12 @@ class ModelTrainer:
             "global_counts": dict(scales.global_counts),
             "numerators": numerators,
             "objective": objective,
-            "grad_norm": grad_norm,
-            **clip_stats(grad_norm, self.config.grad_clip),
+            "grad_norm": kept_norm,
+            **clip_stats(kept_norm, self.config.grad_clip),
+            # The pre-clip norm as text ("nan", "inf") when it is not finite, else None.
+            "nonfinite_grad": str(grad_norm) if nonfinite else None,
             "cleared_grads": cleared,
-            "lr": [group["lr"] for group in self.optimizer.param_groups],
+            "lr": lr,
             "examples": examples,
         }
 
@@ -1013,11 +1042,25 @@ class ModelTrainer:
         self, window: int, pending: list[list[tuple[rt.RankView, Prepared | None]]]
     ) -> None:
         record = self._window(window, pending)
+        if record["nonfinite_grad"] is not None:
+            self.nonfinite_streak += 1
+        elif record["stepped"]:
+            self.nonfinite_streak = 0
+        record["nonfinite_streak"] = self.nonfinite_streak
         self.log.append(record)
         self.next_window = window + 1
         self.stepped += int(record["stepped"])
         if self.writes_state:
             self._log_window(record)
+        limit = self.config.max_nonfinite_windows
+        if record["nonfinite_grad"] is not None and self.nonfinite_streak >= limit:
+            # Every rank reaches this at the same window (the flag is reduced across ranks).
+            raise NonFiniteGradientError(
+                f"window {window}: the gradient norm is {record['nonfinite_grad']}; "
+                f"{self.nonfinite_streak} consecutive non-finite window(s) reach "
+                f"max_nonfinite_windows={limit}. No update of these windows was applied and "
+                "no checkpoint was written after the last saved one"
+            )
         if (
             self.next_window % self.config.save_every == 0
             or self.next_window == self.config.windows
@@ -1033,6 +1076,7 @@ class ModelTrainer:
             "lr": record["lr"][0],
             "global_batch_size": record["examples"],
             "stepped": record["stepped"],
+            "nonfinite_streak": record["nonfinite_streak"],
         }
         if record["grad_norm"] is not None:
             # Pre-clip norm, what the optimizer received, and whether the clip acted.
@@ -1040,6 +1084,9 @@ class ModelTrainer:
                 metrics[key] = record[key]
         for name in record["active"]:
             metrics[f"loss/{name}"] = record["numerators"][name] / record["global_counts"][name]
+        extra: dict[str, Any] = {}
+        if record["nonfinite_grad"] is not None:
+            extra["nonfinite_grad"] = record["nonfinite_grad"]
         log_perf_record(
             self.out,
             {
@@ -1050,6 +1097,7 @@ class ModelTrainer:
                 "step": self.next_window,
                 "world_size": 1 if self.simulated else self.world,
                 **metrics,
+                **extra,
             },
         )
         if self.accelerator is not None:
@@ -1104,6 +1152,7 @@ class ModelTrainer:
             **self.meta(),
             "next_window": step,
             "stepped_windows": self.stepped,
+            "nonfinite_streak": self.nonfinite_streak,
             "trainable": self.adapter.trainable_state(),
             "optimizer": self.optimizer.state_dict(),
             "scheduler": self.scheduler.state_dict(),
@@ -1138,6 +1187,10 @@ class ModelTrainer:
         next_window = state["next_window"]
         if type(next_window) is not int or not 0 <= next_window <= self.config.windows:
             raise CheckpointMismatchError(f"checkpoint next_window {next_window!r} is out of range")
+        # Checkpoints written before the non-finite guard carry no streak.
+        streak = state.get("nonfinite_streak", 0)
+        if type(streak) is not int or streak < 0:
+            raise CheckpointMismatchError(f"checkpoint nonfinite_streak {streak!r} is invalid")
         snapshots = []
         for rank in self.local_ranks if self.simulated else range(self.world):
             path = directory / f"trace_rank{rank}.json"
@@ -1160,6 +1213,7 @@ class ModelTrainer:
         self.recorder = rt.TraceRecorder.resume(trace)
         self.next_window = next_window
         self.stepped = int(state["stepped_windows"])
+        self.nonfinite_streak = streak
         return next_window
 
 

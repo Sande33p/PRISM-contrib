@@ -5,6 +5,7 @@ from __future__ import annotations
 import hashlib
 import importlib.util
 import json
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -415,7 +416,9 @@ def _production_design_ids() -> list[str]:
 
 
 @pytest.mark.parametrize("design", _production_design_ids())
-def test_every_production_design_passes_the_run_config(tmp_path: Path, design: str):
+def test_every_production_design_passes_the_run_config(
+    tmp_path: Path, design: str, monkeypatch: pytest.MonkeyPatch
+):
     env = _asset_env(tmp_path)
     args = _u2_args("--design", design, "--output-dir", str(tmp_path / "out"))
     res = _run("launch_aurora_unified.py", tmp_path, args, env)
@@ -423,3 +426,127 @@ def test_every_production_design_passes_the_run_config(tmp_path: Path, design: s
     train = res.stdout.splitlines()[-1]
     assert "+u2_train.config=configs/u2_" in train
     assert train.count("+u2_train.config=") == 1
+    # The train command builds its run config the way src/train.py does on six ranks.
+    pytest.importorskip("torch")
+    from src.training import arm_workflow as aw
+    from src.training import backend_train as bt
+
+    if design == "PRISM-U2-PRODUCTION-SIX-TASK":
+        with pytest.raises(bt.BackendTrainError, match="training.u2.text_route_only is False"):
+            _run_config(train, tmp_path / "out", monkeypatch)
+        return
+    cfg, config, controls = _run_config(train, tmp_path / "out", monkeypatch)
+    windows, save_every, eval_every, fields = EXPECTED_RUNS[design]
+    assert (config.windows, config.save_every, config.eval_every) == (
+        windows,
+        save_every,
+        eval_every,
+    )
+    assert {name: getattr(config, name) for name in fields} == fields
+    assert config.seed == 42 and config.sample_every == "microbatch" and "resume" not in controls
+    kegg = config.options.get("native_streams", {}).get("kegg_qa")
+    if kegg is not None:
+        assert kegg["answer_style"] == "answer_only"
+        assert cfg.training.max_dna_length == kegg["max_dna_length"]  # the DNA encoder's slot
+    assert config.manifest_digest == "REPLACE_WITH_MANIFEST_SHA256"
+    with pytest.raises(OSError):
+        aw.load_manifest(config)  # the placeholder refuses to start
+
+
+# The matched budget (catalog) and, for the smokes, the values their designs and run configs set.
+_MATCHED = {
+    "accumulation": 4,
+    "per_rank_batch": 1,
+    "ranks": 6,
+    "learning_rate": 5e-5,
+    "lr_connector": 1e-4,
+    "weight_decay": 0.01,
+    "grad_clip": 1.0,
+    "warmup_steps": 10,
+    "scheduler_type": "cosine",
+}
+_SMOKE = {**_MATCHED, "accumulation": 2, "warmup_steps": 2}
+EXPECTED_RUNS = {
+    "PRISM-U2-PRODUCTION": (5000, 500, 250, _MATCHED),
+    "PRISM-U2-PRODUCTION-TEXT-ROUTE": (5000, 500, 250, _MATCHED),
+    "PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2": (5000, 500, 250, _MATCHED),
+    "PRISM-U2-PRODUCTION-SMOKE": (20, 10, 10, _MATCHED),
+    "PRISM-U2-PRODUCTION-KEGG-SMOKE": (10, 5, 10, _SMOKE),
+    "PRISM-U2-PRODUCTION-COMBINED-SMOKE": (10, 5, 10, _SMOKE),
+}
+
+
+def _run_config(train: str, out: Path, monkeypatch: pytest.MonkeyPatch, *more: str):
+    """Compose a dry-run train command's Hydra config and build its U2 run config (6 ranks)."""
+    pytest.importorskip("hydra")
+    from hydra import compose, initialize_config_dir
+    from src.training import backend_train as bt
+
+    overrides = [item for item in shlex.split(train)[2:] if not item.startswith("hydra.")]
+    with initialize_config_dir(config_dir=str(REPO_ROOT / "src" / "conf"), version_base=None):
+        cfg = compose(config_name="config", overrides=[*overrides, *more])
+    monkeypatch.chdir(REPO_ROOT)  # the job runs src/train.py from the repository root
+    config, controls = bt.workflow_config(
+        cfg.get("u2_train"),
+        arm="u2_native",
+        seed=int(cfg.system.seed),
+        world_size=6,
+        output_dir=str(out),
+        cfg=cfg,
+    )
+    return cfg, config, controls
+
+
+def test_the_benchmark_seeds_and_steps_come_from_the_launch(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+):
+    pytest.importorskip("torch")
+    from src.training import backend_train as bt
+
+    out = tmp_path / "out"
+    args = _u2_args("--output-dir", str(out), "--max-steps", "50", "system.seed=44")
+    res = _run("launch_aurora_unified.py", tmp_path, args, _asset_env(tmp_path))
+    assert res.returncode == 0, res.stderr + res.stdout
+    train = res.stdout.splitlines()[-1]
+    assert "system.seed=44" in train and "training.max_steps=50" in train
+    _, config, _ = _run_config(train, out, monkeypatch)
+    assert (config.seed, config.windows) == (44, 50)
+    # A run config that pins another value is refused instead of silently winning.
+    with pytest.raises(bt.BackendTrainError, match="windows is 40 but training.max_steps is 50"):
+        _run_config(train, out, monkeypatch, "+u2_train.windows=40")
+    with pytest.raises(bt.BackendTrainError, match="seed 42 is not system.seed 44"):
+        _run_config(train, out, monkeypatch, "+u2_train.seed=42")
+
+
+def test_the_resume_flag_reaches_the_u2_run(tmp_path: Path, monkeypatch: pytest.MonkeyPatch):
+    pytest.importorskip("torch")
+    from src.training import backend_train as bt
+
+    out = tmp_path / "out"
+    args = _u2_args("--output-dir", str(out), "--resume-from-checkpoint", "/ckpt/step-000500")
+    res = _run("launch_aurora_unified.py", tmp_path, args, _asset_env(tmp_path))
+    assert res.returncode == 0, res.stderr + res.stdout
+    train = res.stdout.splitlines()[-1]
+    _, _, controls = _run_config(train, out, monkeypatch)
+    assert controls["resume"] == "/ckpt/step-000500"
+    args = _u2_args("--output-dir", str(out), "--resume-weights-only", "/ckpt/step-000500")
+    res = _run("launch_aurora_unified.py", tmp_path, args, _asset_env(tmp_path))
+    assert res.returncode == 0, res.stderr + res.stdout
+    with pytest.raises(bt.BackendTrainError, match="resume_weights_only"):
+        _run_config(res.stdout.splitlines()[-1], out, monkeypatch)
+
+
+def test_the_production_run_config_uses_the_combined_smoke_streams():
+    def load(name: str) -> dict:
+        return yaml.safe_load((REPO_ROOT / "configs" / f"{name}.yaml").read_text())
+
+    production, smoke = load("u2_production_train"), load("u2_combined_smoke")
+    assert production["options"] == smoke["options"], (
+        "configs/u2_production_train.yaml uses the stream options the combined smoke exercises; "
+        "change both together"
+    )
+    # The seed and the run length come from system.seed and training.*; nothing else is open.
+    assert not {"seed", "windows", "save_every", "eval_every", "output_dir"} & set(production)
+    assert production["manifest_digest"] == "REPLACE_WITH_MANIFEST_SHA256"
+    text = (REPO_ROOT / "configs" / "u2_production_train.yaml").read_text()
+    assert all(not line.split(":")[-1].strip().startswith("/") for line in text.splitlines())

@@ -4,7 +4,8 @@
 # comes from the u2_native group; this file only adds the modalities and the encoder widths,
 # so the library projectors land in U2's 2048-wide input space. The U2 transformer and LM
 # head stay frozen; the projectors train, and the encoders train only when a run sets
-# model.freeze_encoders=false (at training.lr_vit).
+# model.freeze_encoders=false (the src/train.py U2 path trains them at training.learning_rate;
+# it does not apply training.lr_vit).
 #
 # Encoder choices (the transformers version each needs is in docs/training/u2_production.md):
 #   crystal      cached OrbV3 features, width d_geo

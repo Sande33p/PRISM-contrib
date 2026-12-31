@@ -23,17 +23,22 @@ What is reused, not copied:
   through ``UnifiedTransformer.observation_records``).
 
 Everything is configured by a ``u2_train`` mapping in the Hydra config (see
-``docs/training/training.md``); this module imports no backend adapter at import time.
+``docs/training/training.md``); this module imports no backend adapter at import time. The
+Hydra settings a ``src/train.py`` run already has are not ignored: ``system.seed`` is the run
+seed, the training budget keys (``training.max_steps`` and the rest of ``HYDRA_FIELDS``) fill
+the run-config fields the file leaves out and must agree with the ones it sets, and
+``training.resume_from_checkpoint`` is the checkpoint a run resumes from.
 """
 
 from __future__ import annotations
 
 import hashlib
+import math
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Final
 
 import torch
 import torch.distributed as dist
@@ -72,6 +77,37 @@ ALLOWED_OPTIONS = frozenset(
     }
 )
 _SECTION_KEYS = frozenset({"config", "resume", "until_window", "use_accelerate"})
+# Options of tools/train_arm.py run configs (u2_arm_adapter) that this path takes elsewhere.
+TRAIN_ARM_OPTIONS = frozenset({"device", "backend_options"})
+REPO_ROOT: Final = Path(__file__).resolve().parents[2]
+# Run-config fields that a src/train.py run also sets through Hydra, with that Hydra key. A
+# field the run config leaves out takes the Hydra value; one it sets must agree with it.
+HYDRA_FIELDS: Final = (
+    ("windows", "training.max_steps"),
+    ("accumulation", "training.gradient_accumulation_steps"),
+    ("per_rank_batch", "training.batch_size"),
+    ("learning_rate", "training.learning_rate"),
+    ("lr_connector", "training.lr_connector"),
+    ("weight_decay", "training.weight_decay"),
+    ("scheduler_type", "training.scheduler_type"),
+    ("warmup_steps", "training.warmup_steps"),
+    ("save_every", "training.save_every_n_steps"),
+    ("eval_every", "training.eval_every_n_steps"),
+    ("sample_every", "data.sample_every"),
+    ("grad_clip", "training.u2.grad_clip"),
+    ("dry_run", "training.u2.dry_run"),
+    ("manifest_path", "training.u2.manifest_path"),
+    ("manifest_digest", "training.u2.manifest_digest"),
+    ("plan_digest", "training.u2.plan_digest"),
+    ("options.text_route_only", "training.u2.text_route_only"),
+)
+# training.u2 keys with no run-config counterpart here: a value other than null is refused.
+UNREAD_U2_KEYS: Final = (
+    "plan",
+    "trace_dir",
+    "example_store.rows_dir",
+    "example_store.features_dir",
+)
 
 
 # --------------------------------------------------------------------------------------------
@@ -493,6 +529,156 @@ def run_output_dir(configured: Any, run_dir: str | os.PathLike[str]) -> str:
     return str(path if path.is_absolute() else root / path)
 
 
+def hydra_value(cfg: Any, dotted: str) -> Any:
+    """Return the plain value at ``dotted`` in a Hydra config (or mapping); None when unset."""
+    node = cfg
+    for part in dotted.split("."):
+        if node is None or not hasattr(node, "get"):
+            return None
+        node = node.get(part)
+    return _plain(node)
+
+
+def _agree(ours: Any, theirs: Any) -> bool:
+    """Equal settings: numbers by value (``5.0e-05`` is ``5e-05``), booleans only to booleans."""
+    if isinstance(ours, bool) or isinstance(theirs, bool):
+        return type(ours) is type(theirs) and ours == theirs
+    if isinstance(ours, int | float) and isinstance(theirs, int | float):
+        return float(ours) == float(theirs)
+    return bool(ours == theirs)
+
+
+def apply_hydra_settings(base: dict[str, Any], cfg: Any) -> None:
+    """Fill or check, in place, the run-config fields the Hydra config also sets.
+
+    For each pair of :data:`HYDRA_FIELDS` with a non-null Hydra value, a field the run config
+    (file plus inline keys) leaves out takes that value and a field it sets must agree with it,
+    so neither silently wins; every disagreement is listed in one error. The ``training.u2``
+    keys in :data:`UNREAD_U2_KEYS` must stay null and ``training.u2.resume_verify`` must stay
+    true: this path has nothing that reads them, and its resume is always verified.
+    """
+    if cfg is None:
+        return
+    conflicts = []
+    for field, key in HYDRA_FIELDS:
+        value = hydra_value(cfg, key)
+        if value is None:
+            continue
+        holder, name = base, field
+        if field.startswith("options."):
+            options = base.get("options", {})
+            if not isinstance(options, Mapping):
+                raise BackendTrainError(f"{SECTION} options must be a mapping")
+            holder = base["options"] = dict(options)
+            name = field.split(".", 1)[1]
+        if name not in holder:
+            holder[name] = value
+        elif not _agree(holder[name], value):
+            conflicts.append(f"{field} is {holder[name]!r} but {key} is {value!r}")
+    if conflicts:
+        raise BackendTrainError(
+            f"the {SECTION} run config disagrees with the Hydra config: {'; '.join(conflicts)}. "
+            "Under src/train.py the Hydra value is the setting: leave the field out of the run "
+            "config or make the two equal"
+        )
+    unread = [
+        f"training.u2.{key}"
+        for key in UNREAD_U2_KEYS
+        if hydra_value(cfg, f"training.u2.{key}") is not None
+    ]
+    if unread:
+        raise BackendTrainError(
+            f"{unread} are not read by this training path; leave them null and set the "
+            f"matching option in the {SECTION} run config (a stream's trace_dir, "
+            "options.example_store)"
+        )
+    verify = hydra_value(cfg, "training.u2.resume_verify")
+    if verify is not None and verify is not True:
+        raise BackendTrainError(
+            "training.u2.resume_verify must stay true: this path always verifies a resume"
+        )
+
+
+def resume_checkpoint(inline: Any, cfg: Any) -> str | None:
+    """Return the checkpoint directory a run resumes from, or None.
+
+    It is ``training.resume_from_checkpoint`` (what the launchers' ``--resume-from-checkpoint``
+    sets) or the inline ``u2_train.resume``; when both are set they must point at one directory.
+    ``training.resume_weights_only`` is refused: a resume restores the trainable state, the
+    optimizer, the schedule and the traces together, after ``ModelTrainer.resume`` has checked
+    the checkpoint against the run.
+    """
+    if hydra_value(cfg, "training.resume_weights_only"):
+        raise BackendTrainError(
+            "training.resume_weights_only (--resume-weights-only) is not supported for "
+            "adapter-built backends; use training.resume_from_checkpoint "
+            "(--resume-from-checkpoint), which resumes every state after verifying it"
+        )
+    chosen = []
+    for key, value in (
+        ("training.resume_from_checkpoint", hydra_value(cfg, "training.resume_from_checkpoint")),
+        (f"{SECTION}.resume", inline),
+    ):
+        if value is None or value == "":
+            continue
+        if not isinstance(value, str | os.PathLike):
+            raise BackendTrainError(f"{key} must be a checkpoint directory, got {value!r}")
+        chosen.append((key, os.fspath(value)))
+    if len(chosen) == 2 and os.path.abspath(chosen[0][1]) != os.path.abspath(chosen[1][1]):
+        raise BackendTrainError(
+            f"training.resume_from_checkpoint is {chosen[0][1]!r} but {SECTION}.resume is "
+            f"{chosen[1][1]!r}; give one checkpoint"
+        )
+    return chosen[0][1] if chosen else None
+
+
+def _mixture_file(path: Any) -> Path:
+    candidate = Path(os.fspath(path))
+    if candidate.is_absolute() or candidate.exists():
+        return candidate
+    return REPO_ROOT / candidate
+
+
+def _weights_text(weights: Mapping[str, float]) -> str:
+    return ", ".join(f"{key} {value:.4g}" for key, value in sorted(weights.items()))
+
+
+def check_mixture(config: aw.WorkflowConfig, cfg: Any) -> None:
+    """Refuse a run whose ``data.mixture_preset`` is not the mixture its plan samples.
+
+    The plan samples the run config's ``regime`` of the PR #21 mixture, restricted to the
+    text-route tasks when ``options.text_route_only`` is set. The design states its mixture as
+    ``data.mixture_preset`` (of ``data.mixture_config``); both must give the same task and bucket
+    weights. Without ``data.mixture_preset`` there is nothing to compare.
+    """
+    preset = hydra_value(cfg, "data.mixture_preset")
+    if preset is None:
+        return
+    from src.data.hierarchical_mixture import resolve_hierarchical_preset
+
+    path = hydra_value(cfg, "data.mixture_config")
+    try:
+        named = bplan.load_mixture(_mixture_file(path) if path is not None else None)
+        planned = aw._text_route_mixture(config) or bplan.load_mixture()
+        want = resolve_hierarchical_preset(named, str(preset), expand_buckets=True)
+        got = resolve_hierarchical_preset(planned, config.regime, expand_buckets=True)
+    except (OSError, ValueError) as exc:
+        raise BackendTrainError(
+            f"cannot compare data.mixture_preset {preset!r} with the plan's mixture: {exc}"
+        ) from exc
+    same = set(want) == set(got) and all(
+        math.isclose(want[key], got[key], rel_tol=1e-9, abs_tol=1e-12) for key in want
+    )
+    if not same:
+        restricted = (
+            " restricted to text-route tasks" if dict(config.options).get("text_route_only") else ""
+        )
+        raise BackendTrainError(
+            f"data.mixture_preset {preset!r} ({_weights_text(want)}) is not the mixture the plan "
+            f"samples, regime {config.regime!r}{restricted} ({_weights_text(got)})"
+        )
+
+
 def workflow_config(
     section: Mapping[str, Any] | None,
     *,
@@ -500,15 +686,19 @@ def workflow_config(
     seed: int,
     world_size: int,
     output_dir: str,
+    cfg: Any = None,
 ) -> tuple[aw.WorkflowConfig, dict[str, Any]]:
     """Build the run config from the ``u2_train`` mapping; return it with the run controls.
 
     ``config`` is the path of a JSON or YAML file in the arm-workflow format; inline keys override it.
-    The arm is fixed by the backend. ``seed`` and ``ranks`` fall back to the run's seed and
-    world size when neither the file nor an inline key sets them. ``output_dir`` is the run's
-    own output directory and receives the arm outputs (see :func:`run_output_dir`). ``ranks``
-    is the plan's reference topology: it must equal the world size, or the process must be
-    alone (it then simulates the reference ranks in turn).
+    The arm is fixed by the backend. ``seed`` is the run's seed (``system.seed``): the run config
+    may repeat it but not differ from it. ``ranks`` falls back to the world size when neither the
+    file nor an inline key sets it. ``cfg`` is the composed Hydra config of the run: see
+    :func:`apply_hydra_settings` (the budget keys), :func:`resume_checkpoint` (the ``resume``
+    control) and :func:`check_mixture`. ``output_dir`` is the run's own output directory and
+    receives the arm outputs (see :func:`run_output_dir`). ``ranks`` is the plan's reference
+    topology: it must equal the world size, or the process must be alone (it then simulates the
+    reference ranks in turn).
     """
     data = dict(_plain(section) or {})
     controls = {key: data.pop(key) for key in list(data) if key in _SECTION_KEYS}
@@ -520,12 +710,29 @@ def workflow_config(
     if base.get("arm", arm) != arm:
         raise BackendTrainError(f"this backend trains the arm {arm!r}, not {base['arm']!r}")
     base["arm"] = arm
-    base.setdefault("seed", seed)
+    if "seed" in base and not _agree(base["seed"], seed):
+        raise BackendTrainError(
+            f"the {SECTION} seed {base['seed']!r} is not system.seed {seed!r}; the run seed is "
+            "system.seed, so leave seed out of the run config or set the two equal"
+        )
+    base["seed"] = seed
     base.setdefault("ranks", world_size)
+    apply_hydra_settings(base, cfg)
+    resume = resume_checkpoint(controls.pop("resume", None), cfg)
+    if resume is not None:
+        controls["resume"] = resume
     base["output_dir"] = run_output_dir(base.get("output_dir"), output_dir)
     config = aw.WorkflowConfig.from_mapping(base)
     if config.objective is not None:
         raise BackendTrainError("this arm has no objective override")
+    misplaced = sorted(set(config.options) & TRAIN_ARM_OPTIONS)
+    if misplaced:
+        raise BackendTrainError(
+            f"{SECTION} options {misplaced} are tools/train_arm.py settings: under src/train.py "
+            "the device comes from the launch and the backend options from "
+            "model.backend_options. Use a run config for this path, such as "
+            "configs/u2_production_train.yaml"
+        )
     unknown = sorted(set(config.options) - ALLOWED_OPTIONS)
     if unknown:
         raise BackendTrainError(f"unknown {SECTION} options: {unknown}")
@@ -536,6 +743,7 @@ def workflow_config(
         )
     if world_size == 1 and config.ranks != 1:
         controls["simulated"] = True
+    check_mixture(config, cfg)
     return config, controls
 
 
@@ -617,7 +825,7 @@ def train_adapter_backend(
             rank, world_size = topology
             device = accelerator.device
         config, controls = workflow_config(
-            section, arm=arm, seed=seed, world_size=world_size, output_dir=output_dir
+            section, arm=arm, seed=seed, world_size=world_size, output_dir=output_dir, cfg=cfg
         )
         if world_size > 1 and not (dist.is_available() and dist.is_initialized()):
             raise BackendTrainError(
@@ -651,14 +859,19 @@ def train_adapter_backend(
 
 __all__ = [
     "ADAPTER_TRAINING_BACKENDS",
+    "HYDRA_FIELDS",
     "BackendExampleProvider",
     "BackendTrainError",
     "GradientSync",
     "ModelArmAdapter",
+    "apply_hydra_settings",
     "build_model",
     "build_provider",
+    "check_mixture",
     "check_row",
+    "hydra_value",
     "require_backend",
+    "resume_checkpoint",
     "run_output_dir",
     "train_adapter_backend",
     "u2_counts",

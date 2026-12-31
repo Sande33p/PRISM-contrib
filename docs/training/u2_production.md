@@ -15,19 +15,20 @@ the library encoders) train, under DDP on the trainable modules only.
 |---|---|
 | Model group (u2_native backend plus the four modalities) | `src/conf/model/u2_native_omnimodal.yaml` |
 | Training group (matched budget, `training.u2.*` options) | `src/conf/training/u2_production.yaml` |
+| Run config of the Route A trainer (streams, regime, manifest pin) | `configs/u2_production_train.yaml` |
 | Text-route mixture preset `u2_text_route_tulu3` | `src/conf/data/omnimodal_u2.yaml` |
 | Design `PRISM-U2-PRODUCTION` and its variants | `experiments/prism_designs.yaml` |
 | Launcher | `tools/launch_aurora_unified.py --storage u2` (dispatches to `tools/launch_aurora_web.py`; `tools/launch_aurora_daos.py` takes the same flags) |
 | Data readiness check (login node, read-only) | `tools/u2_data_readiness.py` |
 
-Variants of the design (each 6 XPU ranks per node, walltime 06:00:00):
+Variants of the design (each 6 XPU ranks on one node, walltime 06:00:00):
 
 | Variant | Mixture | Use |
 |---|---|---|
 | `PRISM-U2-PRODUCTION-TEXT-ROUTE` | text_lm, alm_core, scits_qa, kegg_qa | the production run |
 | `PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2` | same, Intern-S2 time-series encoder | needs the intern-s2 venv; pass `model.ts_encoder_id=<id>` on the command line |
 | `PRISM-U2-PRODUCTION-SMOKE` | same | 20 steps, save and eval every 10 |
-| `PRISM-U2-PRODUCTION-SIX-TASK` | all six tasks plus text | refused by the trainer until the structured decoders are trained |
+| `PRISM-U2-PRODUCTION-SIX-TASK` | all six tasks plus text | refused at startup: the run config trains the text-route tasks only |
 
 ## 1. Data prep
 
@@ -209,10 +210,46 @@ needs the approvals listed at the end of this document.
 
 ### Run config for every production design
 
-The Route A trainer needs `+u2_train.config=<yaml>`. The family's `common_overrides` now pass
-`configs/u2_production.yaml` to the text-route, Intern-S2, six-task and smoke designs; the
-KEGG and combined smokes override it with their own file (a test checks that each dry-run
-train command carries the flag exactly once).
+The Route A trainer needs `+u2_train.config=<yaml>`. The family's `common_overrides` pass
+`configs/u2_production_train.yaml` to the text-route, Intern-S2, six-task and smoke designs; the
+KEGG and combined smokes override it with their own file. A test composes each design's dry-run
+train command and builds its run config, so a design that the trainer would refuse fails there.
+`configs/u2_production.yaml` is the `tools/train_arm.py` form of the same budget: `src/train.py`
+refuses its `options.device` and `options.backend_options` (the device comes from the launch, the
+backend options from `model.backend_options`).
+
+`configs/u2_production_train.yaml` holds the matched budget apart from the run length, regime
+`joint_6task_tulu3` with `text_route_only`, the stream options of the combined smoke (the same caps
+and KEGG `answer_only`; a test keeps the two files equal) and the manifest placeholder that refuses
+to start. It sets no seed.
+
+The Hydra settings of the run and the run config meet in one rule
+(`HYDRA_FIELDS` in `src/training/backend_train.py`): a field the run config leaves out takes the
+Hydra value, and a field it sets must agree with it, or the run is refused at startup with every
+disagreement listed. Neither side wins silently.
+
+| Run-config field | Hydra key |
+|---|---|
+| `seed` | `system.seed` (always the run seed; a different value in the run config is refused) |
+| `windows`, `accumulation`, `per_rank_batch` | `training.max_steps`, `training.gradient_accumulation_steps`, `training.batch_size` |
+| `learning_rate`, `lr_connector`, `weight_decay`, `scheduler_type`, `warmup_steps` | the `training.*` key of the same name |
+| `save_every`, `eval_every` | `training.save_every_n_steps`, `training.eval_every_n_steps` |
+| `sample_every` | `data.sample_every` |
+| `grad_clip`, `dry_run`, `manifest_path`, `manifest_digest`, `plan_digest` | the `training.u2.*` key of the same name |
+| `options.text_route_only` | `training.u2.text_route_only` |
+
+So the benchmark seeds are `system.seed=42`, `43` and `44`; `--max-steps N` (the launcher's
+`training.max_steps=N`) sets the window count; the smoke design's 20 steps and save and eval every
+10 take effect; and `training.u2.grad_clip` (1.0) is the clip, which the run config may repeat. The
+smoke run configs set accumulation 2 and warm-up 2, so the KEGG and combined smoke designs set
+`training.gradient_accumulation_steps=2` and `training.warmup_steps=2` too. `training.u2.plan`,
+`trace_dir` and `example_store.*` have no counterpart on this path and must stay null;
+`training.u2.resume_verify` must stay true. The design's `data.mixture_preset` (of
+`data.mixture_config`) must give the same task and bucket weights as the plan's mixture: the
+regime, restricted to the text-route tasks when `text_route_only` is set. The six-task design is
+refused at startup, as its `training.u2.text_route_only=false` disagrees with the run config. Every
+production design sets `+training.max_dna_length=128`, the KEGG stream's span length, so the DNA
+encoder's slot size matches it.
 
 ### Combined smoke run
 
@@ -241,6 +278,18 @@ clipping, of the cross-rank mean gradient of that objective), `clip_coef` (the f
 applied), `grad_norm_post_clip` and `clipped`; its `perf.jsonl` event repeats them, with the
 objective as `loss`. With `grad_clip` 1.0, a `clip_coef` far below 1 on every window means
 each update direction is normalized; AdamW then sets the step size from the learning rate.
+`lr` is the rate of each optimizer group that the window's update used, read before the schedule
+moves on (with warm-up, the first window's rate is 0).
+
+A window whose pre-clip gradient norm is not finite (the loss itself is checked when the terms are
+built) is never applied: it takes no optimizer and no schedule step, and the log shows `stepped`
+false, `grad_norm` null, `nonfinite_grad` (the norm as text, `nan` or `inf`) and
+`nonfinite_streak` (such windows in a row). Every rank skips the same windows. The run-config field
+`max_nonfinite_windows` (default 1, not a matched field and not in the config digest) is the streak
+that stops the run with `NonFiniteGradientError`, after that window is logged and before any
+further checkpoint: by default the first one stops it, as PRISM's Zone A trainer stops on a NaN
+loss. To skip isolated windows, resume from the last checkpoint with
+`+u2_train.max_nonfinite_windows=3` (for example); the streak is saved with each checkpoint.
 
 ## 2. Environment
 
@@ -298,14 +347,16 @@ calls `qsub`.
 export VENV_PATH=<project-storage>/prism-envs/py3.12
 # plus the PRISM_*_ROOT and PRISM_U2_* variables above
 python tools/launch_aurora_unified.py --storage u2 \
-    --nodes 4 --queue <queue> --project <project> --id u2-prod-001 \
+    --nodes 1 --queue <queue> --project <project> --id u2-prod-001 \
     --use-shared-venv --shared-hf-home <shared-hf-home> \
     --cpus-per-task 8 --output-dir <run-dir>/u2-prod-001 \
     --batch --dry-run --print-script
 ```
 
 `--storage u2` picks the design `PRISM-U2-PRODUCTION-TEXT-ROUTE` unless you pass
-`--design`. With 6 ranks per node and 8 CPUs per rank (`--cpus-per-task 8`; the
+`--design`. The run config's reference topology is six ranks (`ranks: 6`, part of the matched
+budget), and the trainer refuses a job with another rank count, so a production run uses one
+node. With 6 ranks per node and 8 CPUs per rank (`--cpus-per-task 8`; the
 default of 16 would not fit 6 ranks on a node) the output has this shape:
 
 1. A `WARNING: U2 asset variables not set: ...` line for each unset `PRISM_U2_*`
@@ -319,7 +370,12 @@ default of 16 would not fit 6 ranks on a node) the output has this shape:
 5. `--- train command (run by every rank) ---`: `python src/train.py
    model=u2_native_omnimodal training=u2_production data.mixture_config=... data.mixture_preset=u2_text_route_tulu3
    data.sample_every=microbatch training.max_steps=5000 training.u2.text_route_only=True system.seed=42
+   +u2_train.config=configs/u2_production_train.yaml +training.max_dna_length=128
    data.<root>=... training.device=xpu exp.id=... hydra.run.dir=<run-dir>/u2-prod-001`.
+
+For seeds 43 and 44 add `system.seed=43` (or `44`) to the launcher command; it replaces the
+design's value. Fill in the manifest pin before a real run, in the run config or with
+`+u2_train.manifest_path=<file> +u2_train.manifest_digest=<sha256>` on the launcher command.
 
 Read the plan, then check it against section 1 before any real submission. Use
 `--tile-stride 2` to give each rank every second tile (default 1: tiles 0 to 5).
@@ -329,19 +385,23 @@ Read the plan, then check it against section 1 before any real submission. Use
 A real run is the same command without `--dry-run`, after approval. The script
 is written to `jobs/` and submitted with `qsub`; logs go under `logs/<design>/`.
 
-To resume from a saved step, add the checkpoint directory (full native resume of
-model, optimizer, scheduler and step counter):
+To resume, add a checkpoint directory of the run:
 
 ```bash
 python tools/launch_aurora_unified.py --storage u2 ...same flags... \
-    --resume-from-checkpoint <checkpoint-dir>
+    --resume-from-checkpoint <run-dir>/u2-prod-001/checkpoints/step-000500
 ```
 
-The launcher passes it on as `training.resume_from_checkpoint=<path>`.
-`--resume-weights-only` loads weights without optimizer state and cannot be
-combined with it. Keep the same node count, seed and data roots. `training.u2.resume_verify`
-(default true) asks the trainer branch to verify the checkpoint's recorded
-digests before continuing; its exact checks are defined there.
+The launcher passes it on as `training.resume_from_checkpoint=<path>`, and the U2 path resumes
+from it (an inline `+u2_train.resume=<path>` works the same way; the two may not point at different
+directories). Before any state changes the trainer checks the arm and backend identity, the config
+digest, the plan and manifest digests, the trainable tensors and every rank's trace snapshot
+against the plan. It then restores the trainable state, the optimizer, the schedule, the
+stepped-window count and the non-finite streak, and continues at the first window not yet run (a
+partly run window is replayed whole). Keep the same `--output-dir`, node count, seed and data
+roots: the streams resume from `stream_trace/` in that directory. `--resume-weights-only`
+(`training.resume_weights_only`) is refused on this path, and `training.u2.resume_verify` must stay
+true.
 
 ## Steps that need approval
 
@@ -355,17 +415,19 @@ in dry-run mode:
 - Changing files in a shared Aurora tree (including restoring or moving test
   directories there).
 - `git push`, opening or merging a pull request.
-- Starting a six-task run (the trainer refuses it until the structured decoders
-  train) or an Intern-S2 run (second venv).
+- Starting a six-task run (the trainer refuses it at startup until the structured
+  decoders train) or an Intern-S2 run (second venv).
 
 ## Open points
 
-- The trainer branch (`u2_native` in `src/train.py`, teaching it the adapter-built
-  backend) lives in a separate worktree; this change is the launcher, config and
-  readiness half and does not edit `src/train.py`.
-- The builder for the rows and features store that `training.u2.example_store.*`
-  points at is not in the repository yet.
+- The production run config uses the combined smoke's stream options, whose caps are small so
+  that a row fits U2's 768 positions. Revisit them (both files together) from the smoke's skip
+  counts.
+- The rows and features store of the `tools/train_arm.py` path (`options.example_store`) has no
+  builder in the repository yet; the `training.u2.example_store.*` keys are not read and must
+  stay null.
+- With `model.freeze_encoders=false` the library encoders train at `learning_rate`, the shared
+  trainer's rate for every group but the connector, not at `training.lr_vit` as the model
+  group's comment says. No production design unfreezes them.
 - `--tile-stride` is untested on Aurora; the default of 1 matches every other
   launcher.
-- The `training.u2.*` keys are read with `cfg.training.get(...)` by the trainer
-  branch; their meaning is fixed by the trainer, not by the config file.

@@ -33,7 +33,15 @@ The regular AR `ZoneATrainer` is unchanged.
   A window that steps also logs its gradient: `grad_norm` (total norm before clipping, of the
   cross-rank mean gradient of that objective), `clip_coef` (the factor clipping applied,
   `min(1, grad_clip / (grad_norm + 1e-6))`), `grad_norm_post_clip` (the norm the optimizer
-  received) and `clipped`. They are None for a window that does not step.
+  received) and `clipped`. They are None for a window that does not step. `lr` is the rate each
+  group's update used (read before the schedule moves on).
+- Non-finite gradients: a window whose pre-clip norm is not finite takes no optimizer and no
+  schedule step (its gradients are dropped) and logs `nonfinite_grad` (`nan`, `inf`) and
+  `nonfinite_streak`; the flag is reduced across ranks, so every rank skips the same windows.
+  `max_nonfinite_windows` consecutive such windows (default 1) stop the run with
+  `NonFiniteGradientError` after the window is logged. The streak is saved with each checkpoint
+  and restored on resume. It is not a matched field and not in the config digest. A non-finite
+  loss is refused earlier, when its component term is built.
 
 ## Commands
 
@@ -126,7 +134,9 @@ run refuse to start until they are filled in. One device simulates the six refer
 turn, so a window is 24 forward/backward passes. `options.text_route_only: true` drops the
 structured-decoder tasks from the mixture and renormalizes it (`text_lm`, `alm_core`,
 `scits_qa`, `kegg_qa` at 0.10, 0.30, 0.30, 0.30); its plan digest differs from the matched
-six-task plan, so it is a U2-only run, not a benchmark cell.
+six-task plan, so it is a U2-only run, not a benchmark cell. Its options (`device`,
+`backend_options`, the example store) belong to this command line; a `src/train.py` run uses
+`configs/u2_production_train.yaml` instead (see `docs/training/u2_production.md`).
 
 Example store (`src/training/u2_example_store.py`, `options.example_loader:
 src.training.u2_example_store:make_loader`, settings under `options.example_store`):

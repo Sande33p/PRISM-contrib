@@ -1328,8 +1328,15 @@ experiments:
       training.u2.text_route_only: true
       system.seed: 42
       # The Route A trainer (src/train.py -> src/training/backend_train.py) needs a run config.
-      # The smoke variants below override it with their own.
-      "+u2_train.config": "configs/u2_production.yaml"
+      # configs/u2_production_train.yaml leaves the seed, windows, save_every and eval_every to
+      # system.seed and the training.* keys above, so seeds 43 and 44 are system.seed=43/44 and
+      # the smoke variant shortens the run with training.max_steps. A run-config field that
+      # disagrees with its Hydra key refuses the run. The KEGG and combined smokes override the
+      # file with their own.
+      "+u2_train.config": "configs/u2_production_train.yaml"
+      # The KEGG stream of the run config pads each DNA span to 128 NT tokens; the DNA encoder
+      # gets the same slot size.
+      "+training.max_dna_length": 128
     variants:
       - id: PRISM-U2-PRODUCTION-TEXT-ROUTE
         resources: *u2_resources
@@ -1349,6 +1356,8 @@ experiments:
       - id: PRISM-U2-PRODUCTION-SIX-TASK
         resources: *u2_resources
         name: "six-task mixture; refused by the trainer until structured decoders are trained"
+        # Refused at startup: the run config trains text-route tasks only
+        # (options.text_route_only true disagrees with training.u2.text_route_only false).
         overrides:
           data.mixture_preset: "joint_6task_tulu3"
           training.u2.text_route_only: false
@@ -1379,6 +1388,9 @@ experiments:
           training.max_steps: 10
           training.save_every_n_steps: 5
           training.eval_every_n_steps: 10
+          # The run config's accumulation and warm-up (the trainer refuses a disagreement).
+          training.gradient_accumulation_steps: 2
+          training.warmup_steps: 2
           "+training.max_dna_length": 128
           "+u2_train.config": "configs/u2_kegg_smoke.yaml"
 
@@ -1398,5 +1410,8 @@ experiments:
           training.max_steps: 10
           training.save_every_n_steps: 5
           training.eval_every_n_steps: 10
+          # The run config's accumulation and warm-up (the trainer refuses a disagreement).
+          training.gradient_accumulation_steps: 2
+          training.warmup_steps: 2
           "+training.max_dna_length": 128
           "+u2_train.config": "configs/u2_combined_smoke.yaml"
