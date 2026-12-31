@@ -4,14 +4,17 @@ from __future__ import annotations
 
 import hashlib
 import io
+import itertools
 import json
 import tarfile
+from collections import Counter
 from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
 import pytest
 import torch
+import yaml
 from src.data import alm_u2_stream as alm
 from src.data import kegg_u2_stream as kegg
 from src.data import modality_u2_streams as ms
@@ -19,6 +22,7 @@ from src.data import scits_u2_stream as scits
 from src.training import backend_train as bt
 
 CHECKPOINT = "a" * 64
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 def _record(window, lane, source, microbatch=0):
@@ -183,6 +187,38 @@ def _scits(samples, **kwargs):
     return scits.ScitsU2Dataset(inner=samples, **kwargs)
 
 
+def _rows(prefix, count, *, steps, channels, caption=None):
+    """``count`` shard rows ``(key, series [steps, channels], caption)``."""
+    return [
+        (
+            f"{prefix}{index:03d}",
+            np.arange(steps * channels, dtype=np.float32).reshape(steps, channels) + index,
+            caption or f"Question: q {prefix}{index}\nAnswer: a {prefix}{index}",
+        )
+        for index in range(count)
+    ]
+
+
+def _scits_dir(path, shards):
+    """Write one SciTS text shard per row list, plus the local manifest; return ``path``."""
+    path.mkdir(parents=True, exist_ok=True)
+    files = []
+    for number, rows in enumerate(shards):
+        entries = []
+        for key, series, caption in rows:
+            entries.append((f"{key}.ts.npy", _npy(series)))
+            entries.append((f"{key}.text", caption.encode()))
+        _tar(path / f"shard-{number}.tar", entries)
+        files.append(f"shard-{number}.tar")
+    (path / "local_manifest.json").write_text(json.dumps({"shards": files}))
+    return path
+
+
+def _input(row):
+    (spec,) = row["observations"]
+    return spec["input"]
+
+
 def test_scits_row_shape():
     rows = list(_scits([_sample(1)]))
     assert len(rows) == 1
@@ -190,7 +226,11 @@ def test_scits_row_shape():
     assert row["user"] == "Question: what is trend 1?" and row["answer"] == "up 1"
     (spec,) = row["observations"]
     assert spec["modality"] == "time_series" and spec["turn"] == 0
-    assert spec["input"].shape == (1, 8, 2) and spec["input"].dtype == torch.float32
+    series = spec["input"]
+    assert series.shape == (1, 8, scits.DEFAULT_TS_VARIATES) and series.dtype == torch.float32
+    # the two stored channels first, then zero channels up to the encoder width
+    assert torch.equal(series[0, :, :2], torch.from_numpy(_sample(1)["time_series"]))
+    assert not series[0, :, 2:].any()
     assert bt.check_row({**row, "example_id": "x", "features": None})["answer"] == "up 1"
 
 
@@ -205,11 +245,120 @@ def test_scits_skips_and_counters():
     ]
     dataset = _scits(samples, max_steps=16, max_chars=50)
     rows = list(dataset)
-    assert [r["answer"] for r in rows] == ["up 0", "up 5"]
-    assert dataset.skipped["too_many_rows"] == 1
-    assert dataset.skipped["no_answer"] == 1
-    assert dataset.skipped["marker"] == 1
-    assert dataset.skipped["too_long_text"] == 1
+    # The long series is cut to its most recent steps (as PR #21 does), not skipped.
+    assert [r["answer"] for r in rows] == ["up 0", "up 1", "up 5"]
+    assert dict(dataset.skipped) == {"no_answer": 1, "marker": 1, "too_long_text": 1}
+    assert dict(dataset.adjusted) == {"truncated": 1}
+
+
+def test_scits_long_series_keep_the_most_recent_steps():
+    long = _sample(7, steps=40)
+    dataset = _scits([long], max_steps=16)
+    assert dataset._ts_history_cap == 16  # the wrapper's own history cap does the cut
+    (row,) = list(dataset)
+    series = _input(row)[0]
+    assert series.shape == (16, scits.DEFAULT_TS_VARIATES)
+    assert torch.equal(series[:, :2], torch.from_numpy(long["time_series"][-16:]))
+    (whole,) = list(_scits([long], max_steps=None))
+    assert _input(whole).shape[1] == 40
+
+
+def test_scits_channels_fit_the_encoder_width():
+    width = scits.DEFAULT_TS_VARIATES
+    flat = {"time_series": np.arange(6, dtype=np.float32), "text": "Question: q\nAnswer: a"}
+    wide = np.arange(5 * 23, dtype=np.float32).reshape(5, 23)
+    samples = [flat, _sample(1), {**_sample(2), "time_series": wide}]
+    dataset = _scits(samples)
+    rows = list(dataset)
+    assert [tuple(_input(r).shape) for r in rows] == [(1, 6, width), (1, 8, width), (1, 5, width)]
+    assert torch.equal(_input(rows[0])[0, :, 0], torch.arange(6.0))
+    assert not _input(rows[0])[0, :, 1:].any()
+    # a wider series keeps its first channels, as PRISM's variate cap does
+    assert torch.equal(_input(rows[2])[0], torch.from_numpy(wide[:, :width]))
+    assert dict(dataset.adjusted) == {"channels_cut": 1} and not dataset.skipped
+    # null keeps the stored channels, for an encoder that takes any count (intern_s2_397b)
+    stored = [tuple(_input(r).shape) for r in _scits(samples, ts_variates=None)]
+    assert stored == [(1, 6, 1), (1, 8, 2), (1, 5, 23)]
+
+
+def test_scits_nonfinite_values_become_zero():
+    series = np.ones((4, 2), np.float32)
+    series[1, 0], series[2, 1] = np.nan, np.inf
+    dataset = _scits([{**_sample(0), "time_series": series}])
+    (row,) = list(dataset)
+    values = _input(row)[0, :, :2]
+    assert torch.isfinite(values).all() and values[1, 0] == 0 and values[2, 1] == 0
+    assert values[0, 0] == 1 and dataset.adjusted["nonfinite"] == 1
+
+
+def test_scits_rows_fit_the_u2_linear_encoder():
+    from src.encoders.time_series import TimeSeriesEncoder
+    from src.frontend.shared import instance_rows_for
+
+    group = yaml.safe_load((REPO_ROOT / "src/conf/model/u2_native_omnimodal.yaml").read_text())
+    assert group["ts_projector"] == "linear"
+    assert group["ts_variates"] == scits.DEFAULT_TS_VARIATES == 10
+    assert group["max_ts_length"] >= scits.DEFAULT_MAX_STEPS
+    encoder = TimeSeriesEncoder(
+        encoder_type="linear",
+        num_vars=group["ts_variates"],
+        d_ts=8,
+        max_ts_length=group["max_ts_length"],
+    )
+    samples = [_sample(1), {**_sample(2), "time_series": np.ones((700, 23), np.float32)}]
+    steps = []
+    for row in _scits(samples):
+        series = _input(row)
+        assert encoder(series).shape == (1, series.shape[1], 8)
+        # one instance of at most max_ts_length rows, as the observation binding needs
+        assert instance_rows_for(series.shape[1], encoder.tokens_per_instance()) == series.shape[1]
+        steps.append(series.shape[1])
+    assert steps == [8, scits.DEFAULT_MAX_STEPS]
+
+
+def test_scits_starvation_raises_instead_of_reading_forever():
+    unusable = _sample(0, caption="Question: no delimiter")
+    # bounded, so a missing guard fails the match below instead of hanging the test
+    endless = itertools.islice(itertools.cycle([unusable]), 10_000)
+    dataset = _scits(endless, max_consecutive_skips=50)
+    with pytest.raises(
+        scits.ScitsStarvationError,
+        match="rank 0 of 1 found no usable row in 50 candidates in a row; "
+        "rows skipped so far: no_answer 50",
+    ):
+        next(iter(dataset))
+    marker = _sample(1, caption="Question: q\nAnswer: <answer>x</answer>")
+    with pytest.raises(
+        scits.ScitsStarvationError, match="a full pass; rows skipped so far: marker 1, no_answer 1"
+    ):
+        list(_scits([unusable, marker]))
+    # a usable row restarts the count
+    mixed = itertools.islice(itertools.cycle([unusable, unusable, _sample(2)]), 30)
+    assert len(list(_scits(mixed, max_consecutive_skips=3))) == 10
+
+
+def test_scits_starved_rank_fails_the_stream_load(tmp_path):
+    unusable = _sample(0, caption="Question: no delimiter")
+    stream = ms.ModalityU2Stream(
+        task="scits_qa",
+        label=scits.LABEL,
+        factories={
+            0: lambda: _scits([_sample(i) for i in range(3)]),
+            1: lambda: _scits(
+                itertools.islice(itertools.cycle([unusable]), 10_000),
+                rank=1,
+                world_size=2,
+                max_consecutive_skips=20,
+            ),
+        },
+        ranks=2,
+        trace_dir=tmp_path / "trace",
+    )
+    assert stream.load(_record(0, 0, "scits_qa"))["answer"] == "up 0"
+    with pytest.raises(
+        scits.ScitsStarvationError, match="scits_qa.*rank 1 of 2.*20 candidates in a row"
+    ):
+        stream.load(_record(0, 1, "scits_qa"))
 
 
 def test_scits_deterministic_and_fingerprints_differ():
@@ -252,6 +401,95 @@ def test_scits_local_shards_partition_by_global_rank(tmp_path, monkeypatch):
     assert seen[0] and seen[1]
     assert not set(seen[0]) & set(seen[1])
     assert len(seen[0]) + len(seen[1]) == 6
+
+
+def test_scits_shards_of_long_multichannel_rows_feed_their_rank(tmp_path):
+    pytest.importorskip("webdataset")
+    # Rank 1's only shard holds long rows with 1 and 12 channels: the old rules (skip a series
+    # over max_steps, crash on more than one channel) left that rank nothing usable.
+    shards = [
+        _rows("a", 4, steps=8, channels=1),
+        _rows("b", 2, steps=300, channels=1) + _rows("c", 2, steps=300, channels=12),
+    ]
+    root = _scits_dir(tmp_path, shards)
+    dataset = scits.ScitsU2Dataset(
+        local_shards_dir=str(root), rank=1, world_size=2, max_steps=16, shuffle_buffer=2
+    )
+    rows = {r["answer"]: _input(r) for r in dataset}
+    assert sorted(rows) == ["a b0", "a b1", "a c0", "a c1"]
+    assert all(series.shape == (1, 16, scits.DEFAULT_TS_VARIATES) for series in rows.values())
+    stored = shards[1][3][1]  # c1: 300 steps, 12 channels
+    assert torch.equal(rows["a c1"][0], torch.from_numpy(stored[-16:, :10]))
+    assert dataset.adjusted == Counter(truncated=4, channels_cut=2)
+    assert not dataset.skipped
+
+
+def test_scits_finite_stream_repeats_and_a_resampled_one_is_guarded(tmp_path):
+    pytest.importorskip("webdataset")
+    root = _scits_dir(tmp_path / "ok", [_rows(f"s{k}", 6, steps=4, channels=1) for k in range(3)])
+
+    def passes(count):
+        dataset = scits.ScitsU2Dataset(local_shards_dir=str(root), shuffle_buffer=4)
+        return [[r["answer"] for r in dataset] for _ in range(count)]
+
+    # The default is finite: each pass reads every row once, in an order fixed by the seed and
+    # the pass number, so a new reader (a resume replay) meets the same rows.
+    first = passes(2)
+    assert len(first[0]) == 18 and sorted(first[0]) == sorted(first[1])
+    assert passes(2) == first
+    bad = _scits_dir(tmp_path / "bad", [_rows("x", 4, steps=4, channels=1, caption="Question: q")])
+    dataset = scits.ScitsU2Dataset(
+        local_shards_dir=str(bad), resampled=True, shuffle_buffer=2, max_consecutive_skips=5
+    )
+    with pytest.raises(scits.ScitsStarvationError, match="5 candidates in a row"):
+        next(iter(dataset))
+
+
+def test_scits_sample_partition_splits_every_shard(tmp_path):
+    pytest.importorskip("webdataset")
+    long_text = "Question: " + "q" * 400 + "\nAnswer: a"
+    shards = [
+        _rows("g", 6, steps=4, channels=3),
+        _rows("bad", 6, steps=4, channels=1, caption=long_text),
+        _rows("h", 6, steps=4, channels=3),
+    ]
+    root = _scits_dir(tmp_path, shards)
+    common = dict(local_shards_dir=str(root), world_size=2, max_chars=200, shuffle_buffer=4)
+    # The shard partition gives rank 1 only the shard of long texts: it fails fast.
+    with pytest.raises(scits.ScitsStarvationError, match="rank 1 of 2 .*too_long_text 6"):
+        list(scits.ScitsU2Dataset(rank=1, **common))
+    by_rank = [
+        [r["answer"] for r in scits.ScitsU2Dataset(rank=k, partition="samples", **common)]
+        for k in range(2)
+    ]
+    assert by_rank[0] and by_rank[1] and not set(by_rank[0]) & set(by_rank[1])
+    expected = [f"a {p}{i}" for p in "gh" for i in range(6)]
+    assert sorted(by_rank[0] + by_rank[1]) == sorted(expected)
+    again = [r["answer"] for r in scits.ScitsU2Dataset(rank=0, partition="samples", **common)]
+    assert again == by_rank[0]
+    with pytest.raises(ValueError, match="resampled: false"):
+        scits.ScitsU2Dataset(rank=0, partition="samples", resampled=True, **common)
+
+
+def test_scits_factories_check_options_and_default_to_a_finite_stream(tmp_path):
+    pytest.importorskip("webdataset")
+    root = tmp_path / "scits"
+    _scits_dir(root / "text" / "shards", [_rows("s", 2, steps=4, channels=2)])
+    dataset = scits.factories_from_options({"root": str(root)}, ranks=1)[0]()
+    assert dataset.multi_ds.resampled is False
+    assert dataset.ts_variates == scits.DEFAULT_TS_VARIATES
+    assert dataset.max_consecutive_skips == scits.DEFAULT_MAX_CONSECUTIVE_SKIPS
+    for bad in (
+        {"ts_variates": 0},
+        {"max_steps": 0},
+        {"partition": "rows"},
+        {"resampled": "yes"},
+        {"partition": "samples", "resampled": True},
+        {"max_consecutive_skips": 0},
+    ):
+        with pytest.raises(ValueError):
+            scits.factories_from_options({"root": str(root), **bad}, ranks=2)
+    assert {"ts_variates", "partition", "max_consecutive_skips"} <= scits.OPTION_KEYS
 
 
 # --- KEGG ------------------------------------------------------------------------------
