@@ -75,6 +75,13 @@ MATCHED_FIELDS: Final = (
 )
 
 
+# The counts pass and the forward pass sum the same loss weights, but on an accelerator the
+# two sums can run in different orders and in float32, so they may differ by a few float32
+# rounding steps (~1e-7 relative). A real miscount is a whole weight, far above this.
+_COUNT_REL_TOL = 2e-6
+_COUNT_ABS_TOL = 1e-6
+
+
 class WorkflowError(ValueError):
     """The config, data, adapter or checkpoint cannot support a faithful run."""
 
@@ -756,7 +763,10 @@ class ArmTrainer:
         planned = dict(prepared.counts)
         for name in set(seen) | set(planned):
             if not math.isclose(
-                seen.get(name, 0.0), planned.get(name, 0.0), rel_tol=1e-9, abs_tol=1e-9
+                seen.get(name, 0.0),
+                planned.get(name, 0.0),
+                rel_tol=_COUNT_REL_TOL,
+                abs_tol=_COUNT_ABS_TOL,
             ):
                 raise WorkflowError(
                     f"window {view.window} microbatch {view.microbatch}: component {name!r} "

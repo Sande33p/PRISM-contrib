@@ -469,6 +469,18 @@ def test_mutant_a_count_that_disagrees_with_the_forward_pass_is_refused(tmp_path
         aw.ArmTrainer._check_counts(_View(), skewed, terms)
 
 
+def test_float32_summation_order_noise_in_a_count_is_accepted(tmp_path):
+    adapter = _adapter(tmp_path, trainable=["diffusion_head.*"])
+    prepared, _ = _prepare(adapter, SPECS)
+    terms = adapter.forward_terms(prepared)
+    noisy = aw.Prepared(
+        prepared.carried_ids,
+        {name: count * (1 + 1.5e-7) for name, count in prepared.counts.items()},
+        prepared.payload,
+    )
+    aw.ArmTrainer._check_counts(_View(), noisy, terms)
+
+
 class _View:
     window = 0
     microbatch = 0
