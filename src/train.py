@@ -16,6 +16,7 @@ from torch.utils.data import DataLoader
 # This file lives at src/train.py, so the repo root is one level up.
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..")))
 
+from src.backends import has_execution_factory, resolve_backend
 from src.config import DYNAMIC_LENGTH_TS_PROJECTORS, ModelConfig, TrainingConfig
 from src.data.calvin_vla import CalvinVLADataset
 from src.data.collate import BucketedCollator, MultimodalCollator
@@ -46,6 +47,37 @@ def _coerce_listconfig(value):
     if isinstance(value, ListConfig):
         return OmegaConf.to_container(value, resolve=True)
     return value
+
+
+def _backend_options(value):
+    """Return ``model.backend_options`` as a plain dict, or None when absent."""
+    if value is None:
+        return None
+    if isinstance(value, DictConfig):
+        value = OmegaConf.to_container(value, resolve=True)
+    if not isinstance(value, dict):
+        raise TypeError("model.backend_options must be a mapping")
+    return value
+
+
+def _require_ar_training_backend(model_config: ModelConfig) -> None:
+    """Refuse adapter-built backends before any model, tokenizer or data setup.
+
+    Everything after model construction here is AR-specific: the backbone
+    helpers, the AR or dummy tokenizer, the collators and the trainers. An
+    adapter-built backend has no workflow in this entry point yet, so it fails
+    precisely instead of falling back to that setup.
+    """
+    name = resolve_backend(
+        backend=model_config.backend,
+        llm_backbone_id=model_config.llm_backbone_id,
+        contract_version=model_config.backend_contract_version,
+    ).name
+    if has_execution_factory(name):
+        raise NotImplementedError(
+            f"src/train.py has no training workflow for adapter-built backend {name!r}; "
+            "it would otherwise build the AR tokenizer, collators and trainers (no fallback)"
+        )
 
 
 def _projector_overrides(value):
@@ -303,8 +335,11 @@ def build_model_config(cfg: DictConfig, rank: int = 0) -> ModelConfig:
     model_config = ModelConfig(
         backend=cfg.model.get("backend", None),
         backend_contract_version=cfg.model.get("backend_contract_version", 1),
+        backend_options=_backend_options(cfg.model.get("backend_options", None)),
+        backend_preset=cfg.model.get("preset", None),
         llm_backbone_id=cfg.model.backbone_id,
         llm_tokenizer_id=cfg.model.get("tokenizer_id", cfg.model.backbone_id),
+        llm_backbone_snapshot=cfg.model.get("backbone_snapshot", None),
         freeze_backbone=cfg.model.freeze_backbone,
         freeze_encoders=cfg.model.freeze_encoders,
         trainable_token_ids=_coerce_listconfig(cfg.model.get("trainable_token_ids", None)),
@@ -675,6 +710,7 @@ def main(cfg: DictConfig):
         hydra_out = os.getcwd()
 
     model_config = build_model_config(cfg, rank=rank)
+    _require_ar_training_backend(model_config)
 
 
     # Allow override of dimensions if specified in cfg (not implemented fully in hydra yaml yet, relying on defaults)

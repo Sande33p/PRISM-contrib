@@ -80,6 +80,9 @@ updates:
       - "deepspeed.txt"
       - "environment.yml"
       - "materials.txt"
+      # transformers-5 overlay of the nemotron_diffusion backend, installed by
+      # hand with --no-deps; its three pins are bumped only together.
+      - "nemotron-tf5.nodeps.txt"
       - "perlmutter.txt"
       - "polaris.txt"
     schedule:

@@ -1,0 +1,41 @@
+# nemotron_diffusion overlay: transformers 5.0 for the Nemotron diffusion backend.
+# OPT IN ONLY, in an environment of its own.
+#
+# The released Nemotron-Labs-Diffusion-14B code runs only under transformers
+# 5.0.x (SUPPORTED_TRANSFORMERS in src/backends/nemotron_code.py). 4.57 fails
+# inside the encoder call, and 5.2 no longer provides
+# transformers.utils.generic.check_model_inputs, which the released code
+# imports. The default AR stack keeps transformers 4.57, so never install this
+# overlay into the default environment.
+#
+# Install it on top of a complete PRISM environment, with --no-deps so that
+# nothing re-resolves torch:
+#
+#   uv pip install --no-deps -r requirements/nemotron-tf5.nodeps.txt
+#
+# On Aurora, build a default venv on its own VENV_PATH with
+# tools/build_aurora_env.sh (frameworks/2025.3.1: torch 2.10 XPU with IPEX,
+# Python 3.12), then install this overlay into it. It replaces the same three
+# packages as requirements/aurora-py3.12.intern-s2.nodeps.txt, which pins
+# transformers 5.2.0, so the two overlays are mutually exclusive.
+#
+# --no-deps installs only these three. Their other requirements must already
+# be present, for example typer-slim and tokenizers>=0.22.0,<=0.23.0 for
+# transformers 5.0.0, and httpx and click>=8.4.2 for huggingface-hub 1.32.0.
+# Then run `python -m pip check` with the environment's Python. In a venv that
+# sees the frameworks module's packages, do not use `uv pip check`: it reads
+# only the venv's own packages. docs/models/nemotron-diffusion.md lists the
+# lines to expect on Aurora.
+#
+# On Aurora's frameworks/2025.3.1, keep the module's click 8.3.1: its spin 0.17
+# needs click<8.4. The check then reports huggingface-hub's click>=8.4.2 as
+# unmet. Only the hub's `hf` command line needs it, and the backend reads local
+# folders without that command line.
+#
+# Exact pins: bump them only together, after re-running the Nemotron tests.
+# tests/test_nemotron_env_lock.py checks the installed versions against them.
+# The backend is tested so far on CPU only (Python 3.10, tiny models, no
+# weights), not on Aurora.
+transformers==5.0.0
+huggingface-hub==1.32.0
+hf_xet==1.6.0

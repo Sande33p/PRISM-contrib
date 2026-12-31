@@ -1,0 +1,65 @@
+# U2 (LLaDA2-MoE) text backbone, built by the u2_native adapter around PR #12's
+# v1 code: the pinned imported source, the strict split checkpoint in BF16,
+# same-position masked CE under the global weighted policy, and greedy block
+# diffusion. Nothing is downloaded: every asset is a local, pinned file.
+#
+# Asset locations and manifest pins come from the environment and stay null
+# when unset; construction then names every missing one:
+#   PRISM_U2_SOURCE_ROOT                      imported U2 source tree
+#   PRISM_U2_SOURCE_MANIFEST                  six-entry preflight source list
+#   PRISM_U2_SOURCE_MANIFEST_SHA256           its bare 64-hex SHA256
+#   PRISM_U2_IMPORTED_SOURCE_MANIFEST         imported-source trust manifest
+#   PRISM_U2_IMPORTED_SOURCE_MANIFEST_SHA256  its bare 64-hex SHA256
+#   PRISM_U2_CHECKPOINT_ROOT                  split checkpoint and tokenizer files
+#   PRISM_U2_ASSET_MANIFEST                   checkpoint asset manifest
+#   PRISM_U2_ASSET_MANIFEST_SHA256            its bare 64-hex SHA256
+#   PRISM_U2_TOKENIZER_DIGEST                 optional sha256:<64 hex> renderer pin
+#
+# The weights load on the device passed as backend_device and stay there; the
+# backend module refuses later moves and casts.
+
+preset: u2_native
+backend: u2_native
+backbone_id: null
+tokenizer_id: null
+freeze_backbone: true
+freeze_encoders: true
+
+# Model-specific settings; parsed strictly by src/backends/u2_options.py.
+# Sampler flags (temperature, top_k, thresholds, ...) are rejected: v1 decodes
+# greedily with low-confidence remasking.
+backend_options:
+  source_root: ${oc.env:PRISM_U2_SOURCE_ROOT,null}
+  source_manifest: ${oc.env:PRISM_U2_SOURCE_MANIFEST,null}
+  source_manifest_sha256: ${oc.env:PRISM_U2_SOURCE_MANIFEST_SHA256,null}
+  imported_source_manifest: ${oc.env:PRISM_U2_IMPORTED_SOURCE_MANIFEST,null}
+  imported_source_manifest_sha256: ${oc.env:PRISM_U2_IMPORTED_SOURCE_MANIFEST_SHA256,null}
+  checkpoint_root: ${oc.env:PRISM_U2_CHECKPOINT_ROOT,null}
+  asset_manifest: ${oc.env:PRISM_U2_ASSET_MANIFEST,null}
+  asset_manifest_sha256: ${oc.env:PRISM_U2_ASSET_MANIFEST_SHA256,null}
+  tokenizer_digest: ${oc.env:PRISM_U2_TOKENIZER_DIGEST,null}
+  # The expected v1 identity; construction compares it with the loaded model.
+  vocab_size: 157184
+  mask_token_id: 156895
+  boa_token_id: 157165
+  eoa_token_id: 157166
+  dtype: bfloat16
+  objective_policy: prism_global_weighted_masked_ce_v1
+  train_block_size: 32
+  max_positions: 768
+  # Generation defaults and budgets; each is an integer in [1, 128].
+  sample_block_size: 32
+  steps_per_block: 32
+  max_new_tokens: 128
+  max_model_calls: 128
+
+d_text: 2048
+
+modalities:
+  - "text"
+
+# IsoFLOP projector capacity knobs (defaults match ModelConfig dataclass)
+# Defaults match ModelConfig dataclass; surfaces them to Hydra struct mode
+# so callers can pass `model.projector_hidden_mult=N` without `+` prefix.
+projector_hidden_mult: 1
+projector_num_layers: 2
