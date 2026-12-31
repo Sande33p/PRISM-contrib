@@ -20,14 +20,16 @@ import logging
 import os
 import random
 from collections.abc import Mapping, Sequence
+from typing import NamedTuple
 
 import torch
 import torch.nn as nn
 
 from .backends import has_execution_factory, resolve_backend
 from .config import ModelConfig
-from .decoders import (
-    DECODERS,
+from .decoders import (  # noqa: F401
+    # The factory builds the output decoders; the classes stay importable
+    # from src.model because existing tests read them here.
     CrystalDecoder,
     GeometryDecoder,
     GraphDecoder,
@@ -37,7 +39,9 @@ from .decoders import (
     TimeSeriesDecoder,
 )
 from .decoders.conditioning import align_text_targets, compile_inputs
+from .decoders.factory import build_decoders, plan_decoders
 from .decoders.types import DecoderCondition, DecoderResult
+from .frontend import widths as frontend_widths
 from .hf_cache import load_cached_tokenizer
 from .modalities import Modality
 from .encoders.orb import CachedOrbV3Encoder, cached_orb_lengths
@@ -54,6 +58,27 @@ _BACKEND_EXAMPLES_KEY = "_examples"
 _BACKEND_PROMPTS_KEY = "_prompts"
 _BACKEND_RNG_KEY = "_rng"
 _BACKEND_LOSS_CAPABILITIES = ("masked_diffusion_loss", "joint_causal_diffusion_loss")
+
+
+class _ModalityEncoding(NamedTuple):
+    """One modality input after the shared encode-and-project step.
+
+    Attributes:
+        projected: Projected rows ``[B, R, D]``; a padded 5-D image batch is
+            scattered back to ``[B, N * P, D]`` with zero rows for padded slots.
+        pad_mask: The encoder's raw ``_last_pad_mask`` (True = padding), read
+            right after the encoder call, or None. The AR path stores it as is.
+        valid: Bool ``[B, R]``, True = usable row: the pad mask's polarity
+            normalized once, padded image slots and any input validity applied.
+        instance_rows: Rows per image of a 5-D image batch, else None.
+        source_width: Width of the encoder output fed to the projector.
+    """
+
+    projected: torch.Tensor
+    pad_mask: torch.Tensor | None
+    valid: torch.Tensor
+    instance_rows: int | None
+    source_width: int
 
 
 def _check_token_bounds(name, ids, upper, ignore_index=None):
@@ -690,6 +715,9 @@ class UnifiedTransformer(nn.Module):
         invalid_overrides = set(projector_overrides) - supported_overrides
         if invalid_overrides:
             raise ValueError(f"Unsupported projector overrides: {sorted(invalid_overrides)}")
+        # Refuse keys ModalityProjector does not take before any encoder loads.
+        # A value that is not a dict keeps PR #21's TypeError in make_projector.
+        frontend_widths.check_projector_override_keys(projector_overrides)
 
         def make_projector(name, input_dim, *, time_series=False):
             kwargs = {"hidden_mult": proj_hidden_mult, "num_layers": proj_num_layers}
@@ -766,7 +794,9 @@ class UnifiedTransformer(nn.Module):
             )
 
             # Use actual encoder output dim if available (Moirai might be 1024, config 512)
-            ts_input_dim = getattr(self.encoders["time_series"], "hidden_dim", config.d_ts)
+            ts_input_dim = frontend_widths.modality_source_width(
+                "time_series", self.encoders["time_series"], config
+            )
 
             self.projectors["time_series"] = make_projector(
                 "time_series", ts_input_dim, time_series=True
@@ -778,7 +808,9 @@ class UnifiedTransformer(nn.Module):
                 d_img=config.d_img,
                 model_name=config.image_encoder_id,
             )
-            self.projectors["image"] = make_projector("image", config.d_img)
+            self.projectors["image"] = make_projector(
+                "image", frontend_widths.modality_source_width("image", self.encoders["image"], config)
+            )
 
         # Geometry
         if Modality.GEOMETRY in config.modalities:
@@ -801,7 +833,11 @@ class UnifiedTransformer(nn.Module):
 
         if Modality.CRYSTAL in config.modalities:
             self.encoders["crystal"] = CachedOrbV3Encoder(config.max_crystal_atoms)
-            self.projectors["crystal"] = make_projector("crystal", 256)
+            # The cached OrbV3 feature width (256), read from the encoder.
+            self.projectors["crystal"] = make_projector(
+                "crystal",
+                frontend_widths.modality_source_width("crystal", self.encoders["crystal"], config),
+            )
             if self.projectors["crystal"].norm_mode in (
                 "l2_sequence", "match_text_stats", "match_text_elemstats"
             ):
@@ -831,117 +867,67 @@ class UnifiedTransformer(nn.Module):
                     f"{self.encoders['dna'].model_hidden_dim} to match {dna_model_name!r}."
                 )
             # Output dimension from the encoder (d_dna after its internal projection)
-            dna_input_dim = getattr(self.encoders["dna"], "hidden_dim", config.d_dna)
+            dna_input_dim = frontend_widths.modality_source_width("dna", self.encoders["dna"], config)
 
             self.projectors["dna"] = make_projector("dna", dna_input_dim)
         unused_overrides = set(projector_overrides) - set(self.projectors)
         if unused_overrides:
             raise ValueError(f"Overrides provided for absent projectors: {sorted(unused_overrides)}")
+        # Every load_state_dict path (checkpoint resume, weights-only loads, the
+        # UI and API loaders) checks projector weights before torch copies them:
+        # a shape mismatch is refused, never truncated, reshaped or padded. An
+        # adapter-built backend has no legacy checkpoints, so its projectors also
+        # refuse a partial or foreign key set; the AR path keeps PR #21's
+        # strict=False reporting of missing keys.
+        self.projectors.register_load_state_dict_pre_hook(
+            frontend_widths.exact_projector_state_pre_hook
+            if self._execution_backend is not None
+            else frontend_widths.projector_state_pre_hook
+        )
         # === Output decoders (Phase 1) ===
         # self.decoders is the config-driven home for output decoders owned by
-        # this module (currently just text; Phase 2+ adds time_series, etc.).
-        # The VLA action decoder is the one legacy exception — it stays as
-        # self.action_head (built in the VLA block below) because the VLA
-        # trainer and existing checkpoints hard-code the `action_head.*`
-        # parameter name.
-        self.decoders = nn.ModuleDict()
-        decoder_cfgs = config.decoder_configs or {}
-        for _dec_name in config.output_decoders:
-            if _dec_name == "text":
-                # Parameter-less on the HF-backbone path (the LM head lives in
-                # the backbone); carries the shifted-CE loss.
-                self.decoders["text"] = LMHeadDecoder()
-            elif _dec_name in ("action", "regression"):
-                # Owned by the VLA block as self.action_head — skip here to
-                # avoid double-registering parameters.
-                continue
-            elif _dec_name == "dna_expression":
-                dna_expr_cfg = dict(decoder_cfgs.get("dna_expression", {}))
-                extra = set(dna_expr_cfg) - {"output_dim", "pool", "target_mean", "target_std"}
-                if extra:
-                    raise ValueError(
-                        f"Unknown dna_expression decoder configuration fields: {sorted(extra)}"
-                    )
-                output_dim = dna_expr_cfg.pop("output_dim", 1)
-                if type(output_dim) is not int or output_dim != 1:
-                    raise ValueError(
-                        f"dna_expression decoder requires output_dim=1, got {output_dim!r}"
-                    )
-                dna_expr_cfg.setdefault("pool", "dna_span")
-                self.decoders["dna_expression"] = RegressionDecoder(
-                    input_dim=target_dim, output_dim=1, **dna_expr_cfg
-                )
-            elif _dec_name == "crystal":
-                crystal_cfg = dict(decoder_cfgs.get("crystal", {}))
-                if "atom_token_ids" not in crystal_cfg and "readout" not in crystal_cfg:
-                    tok = getattr(self, "backbone_tokenizer", None) or getattr(self, "tokenizer", None)
-                    if tok is not None and hasattr(tok, "get_vocab"):
-                        vocab = tok.get_vocab()
-                        atom_names = [f"[atoms_{i}]" for i in range(8)]
-                        if all(name in vocab for name in atom_names):
-                            crystal_cfg["atom_token_ids"] = [int(vocab[name]) for name in atom_names]
-                self.decoders["crystal"] = CrystalDecoder(
-                    d_model=target_dim, **crystal_cfg
-                )
-            elif _dec_name == "time_series":
-                # Direct multi-horizon quantile forecaster. Reads pooled
-                # backbone hidden states; defaults pull from the time-series
-                # model config so a bare ["text","time_series"] works.
-                ts_cfg = dict(decoder_cfgs.get("time_series", {}))
-                if ts_cfg.get("generator") is not None:
-                    # Keep native nesting: injecting flat defaults would mix
-                    # the legacy and explicit constructor contracts.
-                    if isinstance(ts_cfg["generator"], Mapping):
-                        generator_cfg = dict(ts_cfg["generator"])
-                        generator_cfg.setdefault("horizon", config.ts_forecast_horizon)
-                        generator_cfg.setdefault("num_vars", config.ts_variates)
-                        ts_cfg["generator"] = generator_cfg
-                else:
-                    ts_cfg.setdefault("horizon", config.ts_forecast_horizon)
-                    ts_cfg.setdefault("num_vars", config.ts_variates)
-                self.decoders["time_series"] = TimeSeriesDecoder(
-                    d_model=target_dim, **ts_cfg
-                )
-            elif _dec_name == "image":
-                self.decoders["image"] = ImageDecoder(
-                    d_model=target_dim, **dict(decoder_cfgs.get("image", {}))
-                )
-            elif _dec_name == "geometry":
-                # Field-regression head (inverse of GeometryEncoder/Walrus).
-                # num_points/num_channels are field-specific — must be given in
-                # decoder_configs["geometry"].
-                geo_cfg = dict(decoder_cfgs.get("geometry", {}))
-                if "num_points" not in geo_cfg or "num_channels" not in geo_cfg:
-                    raise ValueError(
-                        "geometry decoder requires decoder_configs['geometry'] "
-                        "with 'num_points' and 'num_channels'."
-                    )
-                self.decoders["geometry"] = GeometryDecoder(
-                    d_model=target_dim, **geo_cfg
-                )
-            elif _dec_name == "graph":
-                # Per-node head (inverse of GraphEncoder/GraphMAE2) — node
-                # feature/property prediction only, never structure generation.
-                # out_dim is task-specific — must be given in
-                # decoder_configs["graph"].
-                graph_cfg = dict(decoder_cfgs.get("graph", {}))
-                if "out_dim" not in graph_cfg:
-                    raise ValueError(
-                        "graph decoder requires decoder_configs['graph'] with "
-                        "'out_dim' (and optionally task='regression'|'classification')."
-                    )
-                self.decoders["graph"] = GraphDecoder(d_model=target_dim, **graph_cfg)
-            else:
-                raise ValueError(
-                    f"Unknown output decoder '{_dec_name}'. Known: "
-                    f"{sorted(DECODERS)} (additional decoders land in Phase 2+)."
-                )
+        # this module. S2's factory plans them at D = target_dim, naming any
+        # rejected key before a module is built, and builds them in plan order
+        # with the text decoder last when it is not configured. The VLA action
+        # decoder is the one legacy exception — it stays as self.action_head
+        # (built in the VLA block below) because the VLA trainer and existing
+        # checkpoints hard-code the `action_head.*` parameter name, so the plan
+        # skips "action" and "regression".
+        if self._execution_backend is None:
+            # Legacy path: PR #21's modules and refusals. The tokenizer's
+            # [atoms_i] tokens supply the crystal query IDs when none are set.
+            decoder_plan = plan_decoders(
+                config.output_decoders,
+                config.decoder_configs,
+                width=target_dim,
+                ts_forecast_horizon=config.ts_forecast_horizon,
+                ts_variates=config.ts_variates,
+                loss_weights=config.decoder_loss_weights,
+                tokenizer=getattr(self, "backbone_tokenizer", None)
+                or getattr(self, "tokenizer", None),
+            )
+        else:
+            # Backend path: the identity selects the strict preset rules and
+            # must agree with target_dim. S5's condition builder will supply
+            # the crystal query IDs (W3); until then a crystal output on a
+            # backend needs configured atom_token_ids, or the factory refuses.
+            decoder_plan = plan_decoders(
+                config.output_decoders,
+                config.decoder_configs,
+                width=target_dim,
+                identity=self._execution_backend.identity,
+                ts_forecast_horizon=config.ts_forecast_horizon,
+                ts_variates=config.ts_variates,
+                loss_weights=config.decoder_loss_weights,
+                atom_query_ids=None,
+            )
+        # Plain data, not a submodule or tensor, so state_dict() is unchanged.
+        self.decoder_plan = decoder_plan
+        self.decoders = build_decoders(decoder_plan)
 
         # self.text_decoder is the forward path's handle on the text decoder.
-        # Always present so the non-VLA path works even if a config omits
-        # "text" from output_decoders.
-        if "text" not in self.decoders:
-            self.decoders["text"] = LMHeadDecoder()
+        # Always present (the plan appends it) so the non-VLA path works even
+        # if a config omits "text" from output_decoders.
         self.text_decoder = self.decoders["text"]
 
         if self.is_vla:
@@ -1315,6 +1301,220 @@ class UnifiedTransformer(nn.Module):
             features = features.to(dtype=parameter.dtype)
         return projector(features)
 
+    @staticmethod
+    def _dna_encoder_input(feature):
+        """Return the DNA encoder input for one ``dna_reference``/``dna_variant`` value."""
+        if (
+            isinstance(feature, list | tuple)
+            and len(feature) == 2
+            and all(isinstance(x, torch.Tensor) for x in feature)
+        ):
+            return {
+                "input_ids": feature[0],
+                "attention_mask": feature[1],
+            }
+        if isinstance(feature, list | tuple) and len(feature) == 1:
+            return feature[0]
+        return feature
+
+    def _encode_and_project_modality(
+        self,
+        modality,
+        encoder_input,
+        *,
+        label=None,
+        image_mask=None,
+        read_pad_mask=True,
+        input_valid=None,
+    ):
+        """Encode one modality input and project it: the shared frontend step.
+
+        PR #21's AR merge path and :meth:`observation_records` both call this.
+        A padded 5-D image batch is filtered by ``image_mask`` before the
+        encoder and scattered back after the projector. The encoder's
+        ``_last_pad_mask`` is read right after the encoder call; a frozen
+        encoder's output is detached before projection.
+
+        Args:
+            modality: Encoder and projector key.
+            encoder_input: The encoder input.
+            label: Name used in projection error logs (defaults to ``modality``).
+            image_mask: ``(B, N)`` binary mask of a 5-D image batch.
+            read_pad_mask: Read and check the encoder's ``_last_pad_mask``. The
+                AR DNA sub-input branch never did, so it passes False.
+            input_valid: Optional bool ``[B, R]`` validity known from the
+                input (a DNA attention mask), combined into ``valid``.
+
+        Returns:
+            A :class:`_ModalityEncoding`, or None when a 5-D image batch has no
+            valid image (the AR path then skips the modality).
+
+        Raises:
+            ValueError: for a non-binary or misshapen ``image_mask``, or a pad
+                mask or ``input_valid`` whose shape differs from the projected
+                rows'. Projection errors are logged and re-raised.
+        """
+        label = modality if label is None else label
+        reference_shape = None
+        reference_valid = None
+        if modality == "image" and encoder_input.ndim == 5:
+            reference_shape = encoder_input.shape[:2]
+            reference_valid = image_mask
+            if reference_valid is None:
+                reference_valid = torch.ones(reference_shape, device=encoder_input.device, dtype=torch.bool)
+            if reference_valid.shape != reference_shape or not torch.all((reference_valid == 0) | (reference_valid == 1)):
+                raise ValueError("image_mask must be binary with shape (B, N)")
+            reference_valid = reference_valid.to(device=encoder_input.device, dtype=torch.bool).flatten()
+            if not reference_valid.any():
+                return None
+            # Padding must not affect projector batch statistics or
+            # consume encoder work, even before the sequence is merged.
+            encoder_input = encoder_input.flatten(0, 1)[reference_valid]
+        features = self.encoders[modality](encoder_input)
+        pad_mask = getattr(self.encoders[modality], "_last_pad_mask", None) if read_pad_mask else None
+
+        # Detach if encoder is frozen (avoids backward through encoder)
+        # Use cached frozen state to avoid O(params) check every forward
+        if getattr(self, "_encoder_frozen_cache", {}).get(modality, False):
+            features = features.detach()
+
+        try:
+            projected = self._project_modality_features(modality, features)
+        except Exception as e:
+            logger.error(f"Error projecting {label}: {e}")
+            logger.error(f"Feature Shape: {features.shape}")
+            logger.error(f"Projector: {self.projectors[modality]}")
+            raise e
+        per_reference = None
+        if reference_shape is not None:
+            per_reference, width = projected.shape[1:]
+            scattered = projected.new_zeros((reference_shape[0] * reference_shape[1], per_reference, width))
+            scattered[reference_valid.to(projected.device)] = projected
+            projected = scattered.reshape(reference_shape[0], reference_shape[1] * per_reference, width)
+        if pad_mask is not None and pad_mask.shape != projected.shape[:2]:
+            raise ValueError(
+                f"{modality} pad mask shape {tuple(pad_mask.shape)} does not "
+                f"match projected features {tuple(projected.shape)}"
+            )
+        with torch.no_grad():
+            # The one place the pad-mask polarity flips: True = usable row.
+            if pad_mask is None:
+                valid = torch.ones(projected.shape[:2], dtype=torch.bool, device=projected.device)
+            else:
+                valid = ~pad_mask.detach().to(device=projected.device, dtype=torch.bool)
+            if reference_shape is not None:
+                present = reference_valid.to(projected.device).reshape(reference_shape[0], reference_shape[1])
+                valid = valid & present.repeat_interleave(per_reference, dim=1)
+            if input_valid is not None:
+                if tuple(input_valid.shape) != tuple(projected.shape[:2]):
+                    raise ValueError(
+                        f"{label} input validity shape {tuple(input_valid.shape)} does not "
+                        f"match projected features {tuple(projected.shape)}"
+                    )
+                valid = valid & input_valid.to(device=projected.device, dtype=torch.bool)
+        return _ModalityEncoding(
+            projected=projected,
+            pad_mask=pad_mask,
+            valid=valid,
+            instance_rows=None if per_reference is None else int(per_reference),
+            source_width=int(features.shape[-1]) if features.ndim else 0,
+        )
+
+    def observation_records(self, inputs, bindings):
+        """Return one observation record per binding from the shared frontend step.
+
+        This is the entry point for adapter-built backends: each record is one
+        projected instance at this backend's input width, ready for
+        :func:`src.frontend.observation.to_backend_observation` and
+        :func:`src.layout.plan.bind_records`. The AR path is untouched; it calls
+        the same encode-and-project helper from
+        ``_process_multimodal_embeddings``.
+
+        Args:
+            inputs: Modality inputs as the AR forward takes them: ``image``
+                (4-D, or 5-D with ``image_mask``), ``time_series``, ``crystal``
+                and ``dna`` (a tensor or BatchEncoding, or a dict holding
+                ``dna_reference`` / ``dna_variant`` spans). Text is ignored:
+                each backend tokenizes it.
+            bindings: One :class:`src.frontend.shared.SlotBinding` per
+                instance; every instance with a valid row must be bound.
+
+        Returns:
+            A tuple of :class:`src.frontend.observation.ObservationRecord` in
+            ``bindings`` order. Values are views of the projected rows and keep
+            autograd; nothing is detached except a frozen encoder's output.
+
+        Raises:
+            ValueError: for an input modality the shared frontend does not
+                cover, a mismatched width, or a binding error.
+            AbsentObservationError: if a binding names an instance with no
+                valid row.
+        """
+        from .frontend import shared  # lazy: the AR import graph stays unchanged
+
+        width = frontend_widths.backend_input_width(self)
+        blocks = []
+        empty = []
+        for modality in self.config.modalities:
+            if modality == Modality.TEXT or modality not in inputs:
+                continue
+            key = str(modality)
+            if key not in shared.FRONTEND_MODALITIES:
+                raise ValueError(f"the shared observation frontend does not cover {key!r} input")
+            raw = inputs[modality]
+            if modality == Modality.DNA and isinstance(raw, dict) and any(
+                role in raw for role in shared.DNA_SEQUENCE_ROLES
+            ):
+                for role in shared.DNA_SEQUENCE_ROLES:
+                    if role in raw:
+                        blocks.append(
+                            self._observation_block(shared, key, role, self._dna_encoder_input(raw[role]))
+                        )
+                continue
+            image_mask = inputs.get("image_mask") if key == "image" else None
+            block = self._observation_block(shared, key, key, raw, image_mask=image_mask)
+            if block is None:
+                empty.append(key)
+            else:
+                blocks.append(block)
+        return shared.build_observation_records(blocks, bindings, output_width=width, empty=empty)
+
+    def _observation_block(self, shared, key, modality, encoder_input, *, image_mask=None):
+        """Encode one observation modality of a batch into an ``EncodedModality``."""
+        input_valid = shared.dna_input_validity(encoder_input) if key == "dna" else None
+        encoded = self._encode_and_project_modality(
+            key, encoder_input, label=modality, image_mask=image_mask, input_valid=input_valid
+        )
+        if encoded is None:
+            return None
+        projected = encoded.projected
+        lengths = None
+        instance_rows = encoded.instance_rows
+        if key == "crystal":
+            lengths = cached_orb_lengths(projected, ~encoded.valid)
+        elif key == "image":
+            if instance_rows is None:
+                instance_rows = int(projected.shape[1])
+        else:
+            instance_rows = shared.instance_rows_for(
+                int(projected.shape[1]), self.encoders[key].tokens_per_instance()
+            )
+        provenance = shared.frontend_provenance(
+            self,
+            key,
+            modality,
+            source_width=encoded.source_width,
+            output_width=int(projected.shape[-1]),
+        )
+        return shared.EncodedModality(
+            modality=modality,
+            projected=projected,
+            valid=encoded.valid,
+            instance_rows=instance_rows,
+            lengths=lengths,
+            provenance=provenance,
+        )
+
     def configure_trainable_token_embeddings(
         self, token_ids: list[int | str] | tuple[int | str, ...] | None = None
     ) -> list[nn.Parameter]:
@@ -1447,88 +1647,30 @@ class UnifiedTransformer(nn.Module):
                         for sub_modality in ("dna_reference", "dna_variant"):
                             if sub_modality not in raw_features:
                                 continue
-                            feature = raw_features[sub_modality]
-                            if (
-                                isinstance(feature, list | tuple)
-                                and len(feature) == 2
-                                and all(isinstance(x, torch.Tensor) for x in feature)
-                            ):
-                                encoder_input = {
-                                    "input_ids": feature[0],
-                                    "attention_mask": feature[1],
-                                }
-                            elif isinstance(feature, list | tuple) and len(feature) == 1:
-                                encoder_input = feature[0]
-                            else:
-                                encoder_input = feature
-
-                            sub_encoded = self.encoders[modality](encoder_input)
-                            if getattr(self, "_encoder_frozen_cache", {}).get(modality, False):
-                                sub_encoded = sub_encoded.detach()
-
-                            try:
-                                projected = self._project_modality_features(modality, sub_encoded)
-                            except Exception as e:
-                                logger.error(f"Error projecting {sub_modality}: {e}")
-                                logger.error(f"Feature Shape: {sub_encoded.shape}")
-                                logger.error(f"Projector: {self.projectors[modality]}")
-                                raise e
-
-                            embeddings.append((sub_modality, projected))
+                            encoded = self._encode_and_project_modality(
+                                modality,
+                                self._dna_encoder_input(raw_features[sub_modality]),
+                                label=sub_modality,
+                                read_pad_mask=False,
+                            )
+                            embeddings.append((sub_modality, encoded.projected))
                         continue  # dna_reference/dna_variant handled above; skip the generic path below
 
-                # 1. Encode
+                # Encode and project (see _encode_and_project_modality).
                 # Forward through encoder unconditionally for static_graph compatibility.
                 # Detach output of frozen encoders to prevent autograd graph building through them.
                 # This achieves the same memory/compute savings as torch.no_grad() without
                 # changing the forward graph structure (which breaks DDP static_graph).
-                encoder_input = inputs[modality]
-                reference_shape = None
-                reference_valid = None
-                if modality == "image" and encoder_input.ndim == 5:
-                    reference_shape = encoder_input.shape[:2]
-                    reference_valid = inputs.get("image_mask")
-                    if reference_valid is None:
-                        reference_valid = torch.ones(reference_shape, device=encoder_input.device, dtype=torch.bool)
-                    if reference_valid.shape != reference_shape or not torch.all((reference_valid == 0) | (reference_valid == 1)):
-                        raise ValueError("image_mask must be binary with shape (B, N)")
-                    reference_valid = reference_valid.to(device=encoder_input.device, dtype=torch.bool).flatten()
-                    if not reference_valid.any():
-                        continue
-                    # Padding must not affect projector batch statistics or
-                    # consume encoder work, even before the sequence is merged.
-                    encoder_input = encoder_input.flatten(0, 1)[reference_valid]
-                features = self.encoders[modality](encoder_input)
-                pad_mask = getattr(self.encoders[modality], "_last_pad_mask", None)
-
-
-                # Detach if encoder is frozen (avoids backward through encoder)
-                # Use cached frozen state to avoid O(params) check every forward
-                if getattr(self, "_encoder_frozen_cache", {}).get(modality, False):
-                    features = features.detach()
-
-
-                # 2. Project
-                try:
-                    projected = self._project_modality_features(modality, features)
-                except Exception as e:
-                    logger.error(f"Error projecting {modality}: {e}")
-                    logger.error(f"Feature Shape: {features.shape}")
-                    logger.error(f"Projector: {self.projectors[modality]}")
-                    raise e
-                if reference_shape is not None:
-                    per_reference, width = projected.shape[1:]
-                    scattered = projected.new_zeros((reference_shape[0] * reference_shape[1], per_reference, width))
-                    scattered[reference_valid.to(projected.device)] = projected
-                    projected = scattered.reshape(reference_shape[0], reference_shape[1] * per_reference, width)
-                if pad_mask is not None:
-                    if pad_mask.shape != projected.shape[:2]:
-                        raise ValueError(
-                            f"{modality} pad mask shape {tuple(pad_mask.shape)} does not "
-                            f"match projected features {tuple(projected.shape)}"
-                        )
-                    self._modality_pad_masks[modality] = pad_mask.detach()
-                embeddings.append((modality, projected))
+                encoded = self._encode_and_project_modality(
+                    modality,
+                    inputs[modality],
+                    image_mask=inputs.get("image_mask") if modality == "image" else None,
+                )
+                if encoded is None:
+                    continue
+                if encoded.pad_mask is not None:
+                    self._modality_pad_masks[modality] = encoded.pad_mask.detach()
+                embeddings.append((modality, encoded.projected))
         return embeddings
 
     def _build_prefix_content_mask(

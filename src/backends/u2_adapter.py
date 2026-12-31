@@ -1,29 +1,38 @@
 """Execution adapter of the ``u2_native`` backend: PR #12's v1 text path, wrapped.
 
-Nothing here reimplements the v1 model, objective or sampler. This module only
-connects them to the ``LanguageBackend`` protocol:
+Nothing here reimplements the v1 model, objective or sampler, or M14's
+observation path (``u2_observations``). This module only connects them to the
+``LanguageBackend`` protocol:
 
 * Loading follows the v1 engtest and parity runners: the pinned imported-source
   and checkpoint manifests, the explicit-device runtime check, the tokenizer
   identity, the strict preflight and the strict split loader, then one
   ``U2NativeForward``.
-* ``compile`` renders each example with the bound first-turn renderer, encodes
-  its target answer as plain text and compiles one v1 denoising sample per
-  pack (``compile_text_batch``, then ``prepare_native_batch``), as the v1
-  engtest does.
-* ``training_terms`` runs ``U2NativeForward.forward`` and
+* ``compile`` checks each example's observations
+  (``check_example_observations``), renders it with the bound first-turn
+  renderer, encodes its target answer as plain text and compiles one v1
+  denoising sample per pack with ``compile_text_batch``, as the v1 engtest
+  does. ``prepare_pack`` then gives v1's ``prepare_native_batch`` pack when
+  the example has no observations and a v2 ``ObservationBatch``, with the rows
+  as a prefix before the text, when it has some.
+* ``training_terms`` runs ``pack_logits`` (v1's ``U2NativeForward.forward``
+  for a v1 pack, the differentiable observation forward for a v2 pack) and
   ``masked_categorical_sums`` per pack and keeps the global weighted CE as one
   term, so ``combine_terms`` is the v1 ``native_objective(...).loss``.
+  Observation rows carry no label and no weight; gradients reach their values.
 * ``generate`` runs ``generate_blocks`` through a request-local
   ``U2ReferenceAdapter`` over ``U2NativeForward._step``, as
-  ``U2NativeAdapter`` does for text-only requests.
+  ``U2NativeAdapter`` does for text-only requests; a prompt with observations
+  goes through ``run_prompt``, which passes its rows as the prefix.
 * ``encode_context`` makes one ``_run_backbone`` call and returns its final
   ``_rms_norm(plan.norm, hidden)`` states. No vocabulary projection,
   sampling, corruption or text loss runs.
 
-The three digest-covered v1 files are used unchanged. This version is
-text-only: examples and prompts with observations are rejected (structured
-inputs arrive in M14). Nothing is downloaded.
+The three digest-covered v1 files are used unchanged. Observations are U2 v2's
+simple prefix: ``turn == 0`` rows already projected to the input width (2048),
+placed before the first turn's text and counted against the context capacity.
+Examples and prompts without observations take exactly the v1 text path.
+Nothing is downloaded.
 """
 
 from __future__ import annotations
@@ -50,7 +59,7 @@ from ..data.diffusion_batch import (
 from ..modules.projector import U2_HIDDEN_SIZE, U2ContinuousProjector
 from ..objectives.masked_categorical import masked_categorical_sums
 from ..sampling.block_diffusion import generate_blocks
-from . import u2_native
+from . import u2_native, u2_observations
 from .capabilities import describe_backend
 from .execution import (
     BackendBatch,
@@ -63,6 +72,7 @@ from .execution import (
     Example,
     GenerationOptions,
     LossTerm,
+    Observation,
     Prompt,
     Turn,
 )
@@ -597,7 +607,7 @@ class _U2Module(nn.Module):
 
 @dataclass(frozen=True, eq=False)
 class _U2Payload:
-    """One compiled v1 pack per example, with the compile seed each one drew."""
+    """One compiled pack per example (v1, or v2 with observations) and the seed it drew."""
 
     packs: tuple[Any, ...]
     seeds: tuple[int, ...]
@@ -631,14 +641,6 @@ def _split_turns(turns: tuple[Turn, ...], label: str, *, target: bool) -> tuple[
         f"{label}: u2_native v1 renders one first turn: an optional system turn, one user turn"
         f"{' and the final target answer' if target else ''}; got roles {roles}"
     )
-
-
-def _no_observations(observations: tuple[Any, ...], label: str) -> None:
-    if observations:
-        raise ValueError(
-            f"{label} carries observations; the u2_native v1 adapter is text-only and has no "
-            f"observation path (structured inputs arrive in M14)"
-        )
 
 
 def _unused_head(device: torch.device) -> U2ContinuousProjector:
@@ -777,12 +779,18 @@ class U2Backend:
     def compile(
         self, examples: Sequence[Example], *, mode: CompileMode, rng: torch.Generator
     ) -> BackendBatch:
-        """Compile one v1 text-only denoising pack per example.
+        """Compile one denoising pack per example: v1's, or v2's with observation rows.
 
         Each example is an optional system turn, one user turn and the final
-        target answer. ``rng`` draws one compile seed per example, which fixes
-        that pack's corruption exactly as ``compile_text_batch(seed=...)``.
-        ``target_tokens`` counts the supervised (masked) answer rows.
+        target answer, with optional turn-0 observations of ``[N, 2048]`` rows
+        (``check_example_observations``; every example is checked before any
+        draw). ``rng`` draws one compile seed per example, which fixes that
+        pack's corruption exactly as ``compile_text_batch(seed=...)``. Without
+        observations the pack is v1's ``prepare_native_batch`` pack; with them
+        it is a v2 ``ObservationBatch`` whose rows precede the text, keep their
+        autograd graph and count against the context capacity.
+        ``target_tokens`` counts the supervised (masked) answer rows;
+        observation rows are never supervised.
         """
         if not isinstance(rng, torch.Generator):
             raise TypeError("rng must be a torch.Generator")
@@ -801,7 +809,7 @@ class U2Backend:
         encoded = []
         for example in examples:
             label = f"example {example.example_id!r}"
-            _no_observations(example.observations, label)
+            u2_observations.check_example_observations(example.observations, label, self._forward)
             system, user, answer = _split_turns(example.turns, label, target=True)
             try:
                 encoded.append(
@@ -831,9 +839,12 @@ class U2Backend:
                     block_size=self._options.train_block_size,
                     max_positions=self._config.max_positions,
                 )
-                pack = u2_native.prepare_native_batch(text, {}, self._config)
+                # The sample ID is ``index``: its observations become the v2 prefix.
+                observations = {index: examples[index].observations}
+                pack = u2_observations.prepare_pack(text, observations, self._config)
             except ValueError as exc:
                 raise ValueError(f"{label}: {exc}") from exc
+            # ``length`` counts every pack row, the observation rows included.
             if pack.length > self._forward.capacity:
                 raise ValueError(
                     f"{label}: the compiled pack has {pack.length} positions; the bound "
@@ -855,8 +866,11 @@ class U2Backend:
         ``loss_sum`` is the summed weighted CE of the selected noisy answer rows
         (same position, no shift) and ``effective_weight`` their summed weight,
         so ``combine_terms`` equals ``native_objective(...).loss`` under
-        ``prism_global_weighted_masked_ce_v1``. Under ``torch.no_grad()`` the
-        term is detached; v1's forward itself always runs in grad mode.
+        ``prism_global_weighted_masked_ce_v1``. Each pack runs through
+        ``pack_logits``: a v2 pack's observation rows get no logit, label or
+        weight, and the loss's gradients reach their values. Under
+        ``torch.no_grad()`` the term is detached; both forwards always run in
+        grad mode.
         """
         if not isinstance(rng, torch.Generator):
             raise TypeError("rng must be a torch.Generator")
@@ -878,7 +892,7 @@ class U2Backend:
         with torch.enable_grad():
             head = _unused_head(forward.device)
             for index, pack in enumerate(batch.payload.packs):
-                output = forward.forward(pack, head)
+                output = u2_observations.pack_logits(forward, pack, head)
                 sums = masked_categorical_sums(output.logits, output.labels, output.weights)
                 numerators.append(sums.numerator)
                 weights.append(sums.effective_weight)
@@ -947,9 +961,14 @@ class U2Backend:
         """Decode each prompt with v1's greedy block-diffusion sampler.
 
         Native options are ``block_size``, ``steps_per_block`` and
-        ``max_model_calls``; the preset gives their defaults. Decoding is
-        deterministic, so ``rng`` is not drawn. A runtime failure becomes an
-        ``error`` completion, as in v1, with the failure in its diagnostics.
+        ``max_model_calls``; the preset gives their defaults. A prompt's turn-0
+        observations (``check_prompt_observations``; inference tensors are
+        accepted) are decoded as its prefix rows through ``run_prompt`` and
+        count against the context capacity; a prompt without observations
+        takes v1's text path. Every prompt is checked before any model call.
+        Decoding is deterministic, so ``rng`` is not drawn. A runtime failure
+        becomes an ``error`` completion, as in v1, with the failure in its
+        diagnostics.
         """
         if not isinstance(rng, torch.Generator):
             raise TypeError("rng must be a torch.Generator")
@@ -972,9 +991,12 @@ class U2Backend:
         settings = self._sampler_settings(options.native)
         capacity = self._forward.capacity
         requests = []
+        observed: dict[str, tuple[Observation, ...]] = {}  # internal request ID -> observations
         for index, prompt in enumerate(prompts):
             label = f"prompt {prompt.request_id!r}"
-            _no_observations(prompt.observations, label)
+            rows = u2_observations.check_prompt_observations(
+                prompt.observations, label, self._forward
+            )
             system, user, _ = _split_turns(prompt.turns, label, target=False)
             try:
                 prompt_ids = self._codec.render(system, user)
@@ -984,15 +1006,19 @@ class U2Backend:
             vocab = self._forward.identity.vocab_size
             if any(token >= vocab for token in prompt_ids):
                 raise ValueError(f"{label}: the rendered prompt has IDs outside the vocabulary")
-            total = len(prompt_ids) + 1 + options.max_new_tokens
+            # run_prompt places the observation rows at the first positions.
+            total = rows + len(prompt_ids) + 1 + options.max_new_tokens
             if total > capacity:
                 raise ValueError(
                     f"{label}: requested sequence of {total} positions exceeds the admitted "
                     f"context capacity of {capacity}"
                 )
+            request_id = f"prompt-{index}"
+            if rows:
+                observed[request_id] = prompt.observations
             requests.append(
                 TextRequest(
-                    request_id=f"prompt-{index}",
+                    request_id=request_id,
                     prompt_ids=prompt_ids,
                     tokenizer_digest=self.identity.tokenizer_digest,
                     max_new_tokens=options.max_new_tokens,
@@ -1005,6 +1031,9 @@ class U2Backend:
 
         def run(request: TextRequest, control: Any) -> str:
             try:
+                if request.request_id in observed:
+                    observations = observed[request.request_id]
+                    return u2_observations.run_prompt(forward, request, control, observations)
                 return _run_text(forward, request, control)
             except Exception as exc:
                 failures[request.request_id] = f"{type(exc).__name__}: {exc}"
