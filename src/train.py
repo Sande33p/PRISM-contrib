@@ -31,6 +31,7 @@ from src.data.vla_collate import VLACollator
 from src.hf_cache import load_cached_tokenizer
 from src.modalities import Modality
 from src.model import UnifiedTransformer
+from src.training.backend_train import ADAPTER_TRAINING_BACKENDS
 from src.training.distributed import (
     load_model_weights_only,
     setup_distributed,
@@ -61,19 +62,20 @@ def _backend_options(value):
 
 
 def _require_ar_training_backend(model_config: ModelConfig) -> None:
-    """Refuse adapter-built backends before any model, tokenizer or data setup.
+    """Refuse adapter-built backends that have no workflow, before any setup.
 
     Everything after model construction here is AR-specific: the backbone
     helpers, the AR or dummy tokenizer, the collators and the trainers. An
-    adapter-built backend has no workflow in this entry point yet, so it fails
-    precisely instead of falling back to that setup.
+    adapter-built backend without a workflow in ``src.training.backend_train``
+    fails precisely instead of falling back to that setup; one with a workflow
+    passes and ``main`` hands it to that module before any AR step.
     """
     name = resolve_backend(
         backend=model_config.backend,
         llm_backbone_id=model_config.llm_backbone_id,
         contract_version=model_config.backend_contract_version,
     ).name
-    if has_execution_factory(name):
+    if has_execution_factory(name) and name not in ADAPTER_TRAINING_BACKENDS:
         raise NotImplementedError(
             f"src/train.py has no training workflow for adapter-built backend {name!r}; "
             "it would otherwise build the AR tokenizer, collators and trainers (no fallback)"
@@ -144,9 +146,7 @@ def _resolve_dataset_overrides(cfg) -> dict | None:
         return OmegaConf.to_container(overrides, resolve=True)  # type: ignore[return-value]
     if isinstance(overrides, dict):
         return overrides
-    raise TypeError(
-        f"data.dataset_overrides must be a mapping, got {type(overrides).__name__}"
-    )
+    raise TypeError(f"data.dataset_overrides must be a mapping, got {type(overrides).__name__}")
 
 
 def _coerce_int_list(value: Any) -> list[int]:
@@ -160,9 +160,7 @@ def _coerce_int_list(value: Any) -> list[int]:
         return [int(value)]
 
 
-def _resolve_timeomni_strides(
-    patch_lens: list[int], stride_cfg: Any | None
-) -> list[int]:
+def _resolve_timeomni_strides(patch_lens: list[int], stride_cfg: Any | None) -> list[int]:
     if stride_cfg is None:
         return list(patch_lens)
     strides = _coerce_int_list(stride_cfg)
@@ -176,9 +174,7 @@ def _resolve_timeomni_strides(
     return [int(x) for x in strides]
 
 
-def _local_shards_active(
-    local_shards_dir: str, allowed_modality: str, model_modalities
-) -> bool:
+def _local_shards_active(local_shards_dir: str, allowed_modality: str, model_modalities) -> bool:
     """Gate for the legacy LOCAL_SHARDS_DIR fast path in main().
 
     Returns True iff the staged shard directory exists AND its modality is in
@@ -208,7 +204,6 @@ def _rprint(*args, **kwargs):
     logger.info(msg)
 
 
-
 def analyze_model(model, config):
     if not _is_main_env():
         return
@@ -225,7 +220,6 @@ def analyze_model(model, config):
         total_proj_params += params
     logger.info(f"  TOTAL TRAINABLE: {total_proj_params:,}")
 
-
     # 2. Encoder Embedding Sizes
     logger.info("\n--- Encoder Output Dims (Embedding Sizes) ---")
     logger.info(f"  Image (SigLIP) : {config.d_img}")
@@ -234,7 +228,6 @@ def analyze_model(model, config):
     logger.info(f"  Geometry       : {config.d_geo}")
     logger.info(f"  Graph          : {config.d_graph}")
     logger.info(f"  DNA            : {config.d_dna}")
-
 
     # 3. Joint Input Size
     logger.info("\n--- Joint Input to Transformer ---")
@@ -270,7 +263,6 @@ def analyze_dataset(dataset, train_config):
     logger.info(f"  Tokens per Batch   : {tokens_per_batch:,} (Approx)")
     logger.info(f"  Total Samples      : {total_samples:,}")
     logger.info(f"  Total Seen Tokens  : {est_total_tokens:,}")
-
 
     # 2. Modality Streams Status
     logger.info("\n--- Active Data Streams ---")
@@ -369,9 +361,7 @@ def build_model_config(cfg: DictConfig, rank: int = 0) -> ModelConfig:
         ),
         dna_is_evo2=cfg.model.get("dna_is_evo2", False),
         max_dna_length=cfg.training.get("max_dna_length", 1024),
-        image_encoder_id=cfg.model.get(
-            "image_encoder_id", "google/siglip2-base-patch16-224"
-        ),
+        image_encoder_id=cfg.model.get("image_encoder_id", "google/siglip2-base-patch16-224"),
         image_processor_id=cfg.model.get("image_processor_id", None),
         image_processor_strict=cfg.model.get("image_processor_strict", False),
         image_size=cfg.model.get("image_size", 224),
@@ -379,9 +369,7 @@ def build_model_config(cfg: DictConfig, rank: int = 0) -> ModelConfig:
         image_std=tuple(cfg.model.get("image_std", (0.5, 0.5, 0.5))),
         # === Timeseries ===
         is_timeseries=cfg.model.get("is_timeseries", False),
-        ts_encoder_id=cfg.model.get(
-            "ts_encoder_id", "Salesforce/moirai-2.0-R-small"
-        ),
+        ts_encoder_id=cfg.model.get("ts_encoder_id", "Salesforce/moirai-2.0-R-small"),
         intern_s2_sampling_rate=cfg.model.get("intern_s2_sampling_rate", 1.0),
         # Honor the selected encoder; otherwise an unsupported full preset
         # would silently fall back to ModelConfig's linear input encoder.
@@ -433,9 +421,7 @@ def build_model_config(cfg: DictConfig, rank: int = 0) -> ModelConfig:
         # (ModelConfig.decoder_configs is a dict), so the result is a dict here.
         decoder_configs=cast(
             dict,
-            OmegaConf.to_container(
-                cfg.model.get("decoder_configs", {}), resolve=True
-            ),
+            OmegaConf.to_container(cfg.model.get("decoder_configs", {}), resolve=True),
         )
         if cfg.model.get("decoder_configs", None) is not None
         else {},
@@ -498,9 +484,7 @@ def build_training_config(
         calvin_max_skipped_fraction=cfg.training.get("calvin_max_skipped_fraction", 1.0),
         calvin_loader=cfg.training.get("calvin_loader", "map"),
         calvin_webdataset_root=cfg.training.get("calvin_webdataset_root", None),
-        calvin_webdataset_storage=cfg.training.get(
-            "calvin_webdataset_storage", "lustre"
-        ),
+        calvin_webdataset_storage=cfg.training.get("calvin_webdataset_storage", "lustre"),
         # Coerce to plain str|None — observed in smoke runs that `cfg.exp.get`
         # can return an empty `DictConfig({})` for nullable scalar fields
         # under some Hydra defaults shapes, which then surfaces in perf.jsonl
@@ -635,13 +619,43 @@ def build_streaming_dataset(
         model_config=model_config,
         hf_token=os.environ.get("HF_TOKEN"),
         allow_dummy_data=allow_dummy_data,
-        verbosity=getattr(
-            logging, cfg.training.get("verbosity", "INFO").upper(), logging.INFO
-        ),
+        verbosity=getattr(logging, cfg.training.get("verbosity", "INFO").upper(), logging.INFO),
         dataset_overrides=_resolve_dataset_overrides(cfg),
         max_seq_length=max_seq_length,
         **bio_dataset_kwargs,
     )
+
+
+def _train_adapter_backend(cfg, model_config, rank, world_size, device, output_dir, seed):
+    """Train an adapter-built backend with its own workflow (no AR tokenizer or trainers)."""
+    from src.training.backend_train import train_adapter_backend
+
+    failed = False
+    try:
+        return train_adapter_backend(
+            cfg,
+            model_config,
+            rank=rank,
+            world_size=world_size,
+            device=device,
+            output_dir=output_dir,
+            seed=seed,
+        )
+    except BaseException:
+        # Report the error from this rank before any collective: on XPU a barrier after a
+        # failed or never-started collective can segfault, which hid the real exception.
+        failed = True
+        logging.getLogger(__name__).exception("rank %s: adapter-backend training failed", rank)
+        for stream in (sys.stdout, sys.stderr):
+            stream.flush()
+        raise
+    finally:
+        if dist.is_available() and dist.is_initialized():
+            try:
+                if not failed:
+                    dist.barrier()
+            finally:
+                dist.destroy_process_group()
 
 
 @hydra.main(config_path="conf", config_name="config", version_base="1.2")
@@ -711,10 +725,10 @@ def main(cfg: DictConfig):
 
     model_config = build_model_config(cfg, rank=rank)
     _require_ar_training_backend(model_config)
-
+    if has_execution_factory(model_config.backend or ""):
+        return _train_adapter_backend(cfg, model_config, rank, world_size, device, hydra_out, seed)
 
     # Allow override of dimensions if specified in cfg (not implemented fully in hydra yaml yet, relying on defaults)
-
 
     train_config = build_training_config(cfg, model_config, hydra_out, seed)
     if train_config.wandb_mode:
@@ -731,14 +745,10 @@ def main(cfg: DictConfig):
     _rprint("Initializing Model...", flush=True)
     model = UnifiedTransformer(model_config)
 
-
     if model.backbone:
         _rprint("Enabling Gradient Checkpointing on Backbone...", flush=True)
         model.backbone.gradient_checkpointing_enable()
         model.backbone.enable_input_require_grads()
-
-
-
 
         # CRITICAL: Disable KV caching during training. Without this, HuggingFace
         # creates a DynamicCache on every forward pass, storing KV states for all
@@ -792,9 +802,7 @@ def main(cfg: DictConfig):
                 )
             else:
                 n_layers = len(layers) if layers else "?"
-                mode = (
-                    "E2E" if backbone_will_train else "projector-only (frozen backbone)"
-                )
+                mode = "E2E" if backbone_will_train else "projector-only (frozen backbone)"
                 logger.info(
                     f"Gradient Checkpointing: ALL {n_layers} layers ({mode})",
                 )
@@ -824,9 +832,7 @@ def main(cfg: DictConfig):
                 if hasattr(model, "_encoder_frozen_cache"):
                     model._encoder_frozen_cache[modality] = False
                 total_unfrozen += num_unfrozen
-                logger.info(
-                    f"  Unfroze {num_unfrozen:,} parameters in {modality} encoder"
-                )
+                logger.info(f"  Unfroze {num_unfrozen:,} parameters in {modality} encoder")
             logger.info(f"  Total unfrozen: {total_unfrozen:,}")
             logger.info(f"  Encoder LR will be: {train_config.lr_vit}")
         else:
@@ -879,7 +885,11 @@ def main(cfg: DictConfig):
     # --- Fix for HuggingFace cache race condition on multi-node ---
     # Only local_rank 0 loads first to populate the cache, then others load.
     # CRITICAL: All ranks must participate in each barrier call.
-    tokenizer_id = model_config.llm_tokenizer_id if model_config.llm_tokenizer_id else model_config.llm_backbone_id
+    tokenizer_id = (
+        model_config.llm_tokenizer_id
+        if model_config.llm_tokenizer_id
+        else model_config.llm_backbone_id
+    )
     requires_real_tokenizer = bool(tokenizer_id)
     if tokenizer_id and dist.is_initialized():
         if local_rank == 0:
@@ -986,14 +996,10 @@ def main(cfg: DictConfig):
     # value and the downstream `if use_bucketed_collator:` worker-count
     # check at line ~741 is always defined. VLA uses its own collator and
     # always wants `train_config.data_num_workers`, so we force False there.
-    use_bucketed_collator = (
-        os.environ.get("USE_BUCKETED_COLLATOR", "1") == "1" and not is_vla_task
-    )
+    use_bucketed_collator = os.environ.get("USE_BUCKETED_COLLATOR", "1") == "1" and not is_vla_task
 
     omnimodal_preset = (
-        cfg.data.get("mixture_preset", None)
-        if cfg.get("data", None) is not None
-        else None
+        cfg.data.get("mixture_preset", None) if cfg.get("data", None) is not None else None
     )
     train_loader: Any = None
     dataset: Any = None
@@ -1066,9 +1072,9 @@ def main(cfg: DictConfig):
                 # key for its prefix (kept for compatibility with existing
                 # configs); MultiWebDataset reads `daos.mount_base`, so
                 # forward the lustre prefix through the dataset root argument.
-                dataset_root = ds_config.get("dastr", {}).get(
-                    "mount_base"
-                ) or ds_config.get("daos", {}).get("mount_base")
+                dataset_root = ds_config.get("dastr", {}).get("mount_base") or ds_config.get(
+                    "daos", {}
+                ).get("mount_base")
             override_root = train_config.calvin_webdataset_root
             if override_root:
                 calvin_group = ds_config.get("groups", {}).get("calvin", {})
@@ -1110,9 +1116,7 @@ def main(cfg: DictConfig):
         # from outlier-length sequences at epoch boundaries.
         # For projector training, 512 is sufficient; for E2E, match max_seq_length.
         collator_max_seq = int(os.environ.get("MAX_SEQ_LENGTH", "2048"))
-        collator = build_collator(
-            tokenizer, model_config, use_bucketed_collator, collator_max_seq
-        )
+        collator = build_collator(tokenizer, model_config, use_bucketed_collator, collator_max_seq)
         # Check if we should use direct MultiWebDataset mode
         # This bypasses StreamingMultimodalDataset which has integration issues
         # with multi-dataset loading (Issue 14 in the Feb-2026 bring-up debug
@@ -1125,9 +1129,7 @@ def main(cfg: DictConfig):
             str(m) for m in list(cfg.model.modalities) if str(m) != "text"
         ]
         primary_non_text_modality = (
-            requested_non_text_modalities[0]
-            if len(requested_non_text_modalities) == 1
-            else None
+            requested_non_text_modalities[0] if len(requested_non_text_modalities) == 1 else None
         )
         _enable_all_modalities = os.environ.get("ENABLE_ALL_MODALITIES", "0") == "1"
         if _enable_all_modalities and _is_main_env():
@@ -1173,13 +1175,9 @@ def main(cfg: DictConfig):
             # Check if bucketing is enabled (improves throughput for mixed-length datasets)
             use_bucketing = os.environ.get("USE_BUCKETING", "0") == "1"
             bucket_buffer_size = int(os.environ.get("BUCKET_BUFFER_SIZE", "1000"))
-            webdataset_shuffle_buffer = int(
-                os.environ.get("WEBDATASET_SHUFFLE_BUFFER", "32768")
-            )
+            webdataset_shuffle_buffer = int(os.environ.get("WEBDATASET_SHUFFLE_BUFFER", "32768"))
             webdataset_resampled = os.environ.get("WEBDATASET_RESAMPLED", "1") == "1"
-            webdataset_partition_by = os.environ.get(
-                "WEBDATASET_PARTITION_BY", "global"
-            )
+            webdataset_partition_by = os.environ.get("WEBDATASET_PARTITION_BY", "global")
             logger.info(f"  WebDataset shuffle_buffer={webdataset_shuffle_buffer}")
             if not webdataset_resampled:
                 logger.info("  WebDataset finite mode: resampled=False")
@@ -1189,9 +1187,7 @@ def main(cfg: DictConfig):
             # MultiWebDatasetWrapper defaults to the legacy image tuple spec.
             # For single non-image runs (e.g. text+time_series) use the
             # modality-aware wrapper so tuple decoding matches shard contents.
-            use_modality_aware = (
-                primary_non_text_modality in {"time_series", "graph", "vla"}
-            )
+            use_modality_aware = primary_non_text_modality in {"time_series", "graph", "vla"}
 
             if use_modality_aware and use_bucketing:
                 logger.warning(
@@ -1223,7 +1219,9 @@ def main(cfg: DictConfig):
                 )
 
             elif use_bucketing:
-                logger.info(f"  Using BucketedMultiWebDatasetWrapper (buffer_size={bucket_buffer_size})")
+                logger.info(
+                    f"  Using BucketedMultiWebDatasetWrapper (buffer_size={bucket_buffer_size})"
+                )
                 # Create BucketedMultiWebDatasetWrapper for length-sorted batching
                 dataset = BucketedMultiWebDatasetWrapper(
                     tokenizer=tokenizer,
@@ -1284,9 +1282,7 @@ def main(cfg: DictConfig):
             # in multimodal.py's WEBDATASET_LOCAL_PATH gate; this is the
             # symmetric gate for the local-shards fast path the sweep
             # harness actually hits.
-            allowed_shard_modality = os.environ.get(
-                "WEBDATASET_LOCAL_MODALITY", "image"
-            )
+            allowed_shard_modality = os.environ.get("WEBDATASET_LOCAL_MODALITY", "image")
             local_shards_dir = os.environ.get("LOCAL_SHARDS_DIR", "")
             resolved_modalities = getattr(model_config, "modalities", cfg.model.modalities)
             local_shards_active = _local_shards_active(
@@ -1360,14 +1356,24 @@ def main(cfg: DictConfig):
                         flush=True,
                     )
                     dataset = build_streaming_dataset(
-                        cfg, tokenizer, model_config, train_config, bio_dataset_kwargs,
-                        max_seq_length=collator_max_seq, allow_dummy_data=_enable_all_modalities,
+                        cfg,
+                        tokenizer,
+                        model_config,
+                        train_config,
+                        bio_dataset_kwargs,
+                        max_seq_length=collator_max_seq,
+                        allow_dummy_data=_enable_all_modalities,
                     )
             else:
                 # Pure legacy mode: Use StreamingMultimodalDataset
                 dataset = build_streaming_dataset(
-                    cfg, tokenizer, model_config, train_config, bio_dataset_kwargs,
-                    max_seq_length=collator_max_seq, allow_dummy_data=_enable_all_modalities,
+                    cfg,
+                    tokenizer,
+                    model_config,
+                    train_config,
+                    bio_dataset_kwargs,
+                    max_seq_length=collator_max_seq,
+                    allow_dummy_data=_enable_all_modalities,
                 )
 
     # Compare the modalities the dataloader will actually emit against
@@ -1487,16 +1493,13 @@ def main(cfg: DictConfig):
     if dataset is not None:
         analyze_dataset(dataset, train_config)
 
-
     # --- Resume from checkpoint (model weights only, for stage transitions) ---
     # This loads weights BEFORE DDP wrapping and creates a fresh optimizer.
     # Use for transitioning from projector-only to E2E training.
     if train_config.resume_weights_only:
         logger.info("\n*** LOADING WEIGHTS FROM CHECKPOINT (model-only, fresh optimizer) ***")
         logger.info(f"  Checkpoint: {train_config.resume_weights_only}")
-        prev_step = load_model_weights_only(
-            model, train_config.resume_weights_only, device=device
-        )
+        prev_step = load_model_weights_only(model, train_config.resume_weights_only, device=device)
         logger.info(f"  Previous training ended at step {prev_step}")
         logger.info("  Starting fresh training with new optimizer/scheduler config")
         # Note: We intentionally do NOT resume the step counter.

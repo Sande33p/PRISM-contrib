@@ -1,0 +1,49 @@
+# KEGG-only U2 smoke run for src/train.py (Route A trainer), loaded with
+#   model=u2_native_omnimodal +u2_train.config=configs/u2_kegg_smoke.yaml
+# Mirrors BioReason stage 1 (frozen backbone, frozen NT encoder, only the DNA projector
+# trains). The regime single_kegg_qa makes every planned slot a KEGG row.
+#
+# ${PRISM_KEGG_ROOT} (the Arrow train split, $PRISM_DATA_ROOT/dna_local_shards/kegg) and
+# ${PRISM_KEGG_DNA_TOKENIZER} (a local NT tokenizer directory) are read from the job
+# environment when the stream opens; this file holds no path. The manifest digest is a
+# placeholder that makes the run refuse to start until the frozen split manifest is pinned.
+#
+# max_dna_length 128: each DNA span is padded or truncated to exactly 128 NT tokens, so the two
+# spans take 256 of U2's 768 positions (the stream refuses 2 * max_dna_length >= 768) and leave
+# 512 for the question and answer. Overlong DNA is truncated, not skipped; rows are skipped
+# only for text (max_chars, a reserved marker, malformed). The skip counts are in the stream
+# fingerprint files; read them after the run. The same value must reach the DNA encoder as
+# training.max_dna_length (the design sets it).
+arm: u2_native
+regime: single_kegg_qa
+seed: 42
+windows: 10
+accumulation: 2
+per_rank_batch: 1
+ranks: 6
+sample_every: microbatch
+learning_rate: 5.0e-05
+lr_connector: 1.0e-04
+weight_decay: 0.01
+scheduler_type: cosine
+warmup_steps: 2
+grad_clip: 1.0
+save_every: 5
+eval_every: 10
+dry_run: false
+manifest_path: data/split_manifest.json
+manifest_digest: REPLACE_WITH_MANIFEST_SHA256
+plan_digest: null
+adapter: src.training.u2_arm_adapter:build_adapter
+provider: src.training.u2_arm_adapter:build_provider
+options:
+  text_route_only: true
+  native_streams:
+    kegg_qa:
+      root: ${PRISM_KEGG_ROOT}
+      dna_tokenizer: ${PRISM_KEGG_DNA_TOKENIZER}
+      max_dna_length: 128
+      answer_style: answer_only
+      max_chars: 1200
+      seed: 0
+      shuffle_buffer: 1000

@@ -1,0 +1,13 @@
+# Dry-run config for tools/train_arm.py; a real run adds adapter, provider, manifest_path
+# and manifest_digest, and keeps every other field equal across the three arms.
+arm: u2_native
+seed: 42
+windows: 4
+accumulation: 2
+per_rank_batch: 1
+ranks: 2
+save_every: 2
+eval_every: 2
+warmup_steps: 1
+dry_run: true
+output_dir: /tmp/arm-run
