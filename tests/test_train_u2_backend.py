@@ -414,3 +414,27 @@ def test_cpu_reduction_vector_is_staged_on_the_accelerator_when_the_group_has_no
     vector = torch.tensor([1.0], dtype=torch.float64)
     bt._accelerator_all_reduce(vector)
     assert vector.tolist() == [2.0]
+
+
+def test_a_failed_adapter_run_reports_the_error_and_skips_the_barrier(monkeypatch, caplog):
+    import src.train as train_module
+
+    calls = []
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "barrier", lambda *a, **k: calls.append("barrier"))
+    monkeypatch.setattr(dist, "destroy_process_group", lambda *a, **k: calls.append("destroy"))
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("first window failed")
+
+    monkeypatch.setattr(bt, "train_adapter_backend", boom)
+    with pytest.raises(RuntimeError, match="first window failed"):
+        train_module._train_adapter_backend(None, None, 3, 6, "cpu", "out", 0)
+    assert calls == ["destroy"]
+    assert "rank 3: adapter-backend training failed" in caplog.text
+
+    calls.clear()
+    monkeypatch.setattr(bt, "train_adapter_backend", lambda *a, **k: "ok")
+    assert train_module._train_adapter_backend(None, None, 0, 6, "cpu", "out", 0) == "ok"
+    assert calls == ["barrier", "destroy"]
