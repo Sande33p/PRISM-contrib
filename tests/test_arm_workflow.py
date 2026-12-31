@@ -6,13 +6,14 @@ import dataclasses
 import json
 import sys
 from pathlib import Path
+from unittest.mock import Mock
 
 import pytest
 import torch
 from src.benchmark import plan as bplan
 from src.data import replay_trace as rt
 from src.data import split_manifest as sm
-from src.training import arm_toy
+from src.training import ModelTrainer, arm_toy
 from src.training import arm_workflow as aw
 from src.training import reduction as red
 
@@ -412,6 +413,52 @@ def test_resume_equals_uninterrupted(tmp_path, manifest, plan):
     )
     assert result.trace.next_window == uninterrupted.next_window == WINDOWS
     rt.compare_trace(plan, result.trace).raise_for_mismatch()
+
+
+def test_model_trainer_resumes_legacy_checkpoint_and_shares_metrics(tmp_path, manifest, plan):
+    config = make_config(tmp_path / "native", bplan.NEMOTRON_ARM)
+    native = aw.train(config, manifest=manifest, plan=plan)
+    resumed = dataclasses.replace(config, output_dir=str(tmp_path / "accelerated"))
+    accelerator = Mock(
+        num_processes=1,
+        gradient_accumulation_steps=1,
+        mixed_precision="no",
+        distributed_type="NO",
+        backward=torch.Tensor.backward,
+        clip_grad_norm_=torch.nn.utils.clip_grad_norm_,
+    )
+    trainer = ModelTrainer(
+        resumed,
+        arm_toy.toy_adapter(resumed),
+        arm_toy.toy_provider(resumed),
+        plan,
+        manifest_digest=manifest.digest,
+        accelerator=accelerator,
+    )
+    trainer.resume(native.checkpoints[0])
+    result = trainer.train()
+    assert result.log == native.log[2:]
+    assert aw.trace_fingerprint(result.trace) == aw.trace_fingerprint(native.trace)
+    want = _final_state(Path(config.output_dir))["trainable"]
+    for name, tensor in trainer.adapter.trainable_state().items():
+        torch.testing.assert_close(tensor, want[name], rtol=0, atol=0)
+    metrics = [
+        json.loads(row) for row in (tmp_path / "accelerated/perf.jsonl").read_text().splitlines()
+    ]
+    assert [row["step"] for row in metrics] == [3, 4]
+    for entry, row, call in zip(result.log, metrics, accelerator.log.call_args_list, strict=True):
+        assert call.kwargs["step"] == row["step"]
+        assert call.args[0]["loss"] == row["loss"] == entry["objective"]
+        assert row["global_batch_size"] == config.global_examples_per_update
+        assert row["grad_norm"] == entry["grad_norm"]
+
+
+def test_accelerate_cannot_rescale_an_already_normalized_window(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    with pytest.raises(aw.WorkflowError, match="gradient_accumulation_steps=1"):
+        aw.train(
+            config, manifest=manifest, plan=plan, accelerator=Mock(gradient_accumulation_steps=2)
+        )
 
 
 def test_interrupt_mid_window_replays_the_whole_window(tmp_path, manifest, plan):

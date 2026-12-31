@@ -1327,6 +1327,9 @@ experiments:
       training.max_steps: 5000
       training.u2.text_route_only: true
       system.seed: 42
+      # The Route A trainer (src/train.py -> src/training/backend_train.py) needs a run config.
+      # The smoke variants below override it with their own.
+      "+u2_train.config": "configs/u2_production.yaml"
     variants:
       - id: PRISM-U2-PRODUCTION-TEXT-ROUTE
         resources: *u2_resources
@@ -1357,3 +1360,43 @@ experiments:
           training.max_steps: 20
           training.save_every_n_steps: 10
           training.eval_every_n_steps: 10
+
+      # KEGG-only smoke, mirroring BioReason stage 1 (frozen backbone, frozen NT encoder, only
+      # the DNA projector trains) through the Route A trainer. The run config holds the stream
+      # options; PRISM_KEGG_ROOT and PRISM_KEGG_DNA_TOKENIZER (a local NT tokenizer dir) are
+      # read from the job environment. Needs the frozen split manifest named in the config.
+      #   python tools/launch_aurora_unified.py --storage u2 --design PRISM-U2-PRODUCTION-KEGG-SMOKE \
+      #     --nodes 1 --batch --queue debug --walltime 00:30:00 --use-shared-venv --cpus-per-task 8 \
+      #     --dry-run --print-script
+      - id: PRISM-U2-PRODUCTION-KEGG-SMOKE
+        resources:
+          ngpus: 6
+          topology: "6xpu_aurora"
+          walltime: "00:30:00"
+        name: "KEGG-only U2 smoke: frozen backbone and NT encoder, DNA projector trains (1 node)"
+        overrides:
+          data.mixture_preset: "single_kegg_qa"
+          training.max_steps: 10
+          training.save_every_n_steps: 5
+          training.eval_every_n_steps: 10
+          "+training.max_dna_length": 128
+          "+u2_train.config": "configs/u2_kegg_smoke.yaml"
+
+      # One combined smoke over the four text-route tasks: Tulu text (text_lm), ALM core with
+      # the Orb cache (alm_core), SciTS QA (scits_qa) and KEGG (kegg_qa). The run config holds
+      # the stream options; the data roots and the NT tokenizer directory come from the job
+      # environment (PRISM_TULU3_ROOT, PRISM_ALM_ROOT, PRISM_ALM_ORB_CACHE, PRISM_SCITS_ROOT,
+      # PRISM_KEGG_ROOT, PRISM_KEGG_DNA_TOKENIZER). Needs the frozen split manifest named in it.
+      - id: PRISM-U2-PRODUCTION-COMBINED-SMOKE
+        resources:
+          ngpus: 6
+          topology: "6xpu_aurora"
+          walltime: "00:30:00"
+        name: "Combined U2 smoke: text_lm, alm_core, scits_qa, kegg_qa (1 node, 10 steps)"
+        overrides:
+          data.mixture_preset: "u2_text_route_tulu3"
+          training.max_steps: 10
+          training.save_every_n_steps: 5
+          training.eval_every_n_steps: 10
+          "+training.max_dna_length": 128
+          "+u2_train.config": "configs/u2_combined_smoke.yaml"

@@ -359,6 +359,9 @@ def _launch(out, **extra):
 def test_two_gloo_ranks_train_checkpoint_and_resume(tmp_path):
     whole = tmp_path / "whole"
     assert _launch(whole) == {0: 3, 1: 3}
+    metrics = [json.loads(row) for row in (whole / "perf.jsonl").read_text().splitlines()]
+    assert [row["step"] for row in metrics] == [1, 2, 3]
+    assert all(row["global_batch_size"] == 2 and row["loss"] > 0 for row in metrics)
     step = whole / "checkpoints" / "step-000003"
     assert {p.name for p in step.iterdir()} >= {"state.pt", "trace_rank0.json", "trace_rank1.json"}
 
@@ -371,3 +374,72 @@ def test_two_gloo_ranks_train_checkpoint_and_resume(tmp_path):
         root / "checkpoints" / "step-000003" / "state.pt", map_location="cpu", weights_only=False
     )
     _same(load(whole), load(resumed))
+
+
+def test_cpu_reduction_vector_is_staged_on_the_accelerator_when_the_group_has_no_cpu_backend(
+    monkeypatch,
+):
+    import types
+
+    from src.training import trainer_zone_a_new as tz
+
+    calls = []
+
+    def fake_all_reduce(tensor, *args, **kwargs):
+        calls.append(tensor.device.type)
+        tensor.add_(tensor)
+
+    class FakeXpu:
+        @staticmethod
+        def is_available():
+            return True
+
+        @staticmethod
+        def current_device():
+            return 0
+
+    real_to = torch.Tensor.to
+
+    def fake_to(self, *a, **k):
+        if a and isinstance(a[0], str) and a[0].startswith("xpu"):
+            return self.clone()
+        return real_to(self, *a, **k)
+
+    monkeypatch.setattr(dist, "all_reduce", fake_all_reduce)
+    monkeypatch.setattr(dist, "get_backend", lambda *a, **k: "xccl")
+    monkeypatch.setattr(torch, "xpu", types.SimpleNamespace(**vars(FakeXpu)), raising=False)
+    monkeypatch.setattr(torch.Tensor, "to", fake_to)
+    vector = torch.tensor([1.0, 2.0], dtype=torch.float64)
+    tz._accelerator_all_reduce(vector)
+    assert calls == ["cpu"]  # the fake stage is a CPU clone, so the call ran once
+    assert vector.tolist() == [2.0, 4.0]
+
+    calls.clear()
+    monkeypatch.setattr(dist, "get_backend", lambda *a, **k: "gloo")
+    vector = torch.tensor([1.0], dtype=torch.float64)
+    tz._accelerator_all_reduce(vector)
+    assert vector.tolist() == [2.0]
+
+
+def test_a_failed_adapter_run_reports_the_error_and_skips_the_barrier(monkeypatch, caplog):
+    import src.train as train_module
+
+    calls = []
+    monkeypatch.setattr(dist, "is_available", lambda: True)
+    monkeypatch.setattr(dist, "is_initialized", lambda: True)
+    monkeypatch.setattr(dist, "barrier", lambda *a, **k: calls.append("barrier"))
+    monkeypatch.setattr(dist, "destroy_process_group", lambda *a, **k: calls.append("destroy"))
+
+    def boom(*args, **kwargs):
+        raise RuntimeError("first window failed")
+
+    monkeypatch.setattr(bt, "train_adapter_backend", boom)
+    with pytest.raises(RuntimeError, match="first window failed"):
+        train_module._train_adapter_backend(None, None, 3, 6, "cpu", "out", 0)
+    assert calls == ["destroy"]
+    assert "rank 3: adapter-backend training failed" in caplog.text
+
+    calls.clear()
+    monkeypatch.setattr(bt, "train_adapter_backend", lambda *a, **k: "ok")
+    assert train_module._train_adapter_backend(None, None, 0, 6, "cpu", "out", 0) == "ok"
+    assert calls == ["barrier", "destroy"]

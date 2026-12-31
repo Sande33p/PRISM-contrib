@@ -35,7 +35,12 @@ U2_DATA_ROOTS: dict[str, str] = {
     "PRISM_TULU3_ROOT": "data.tulu3_root",
 }
 # Forwarded to the job but not turned into overrides.
-U2_PLAIN_ENV = ("PRISM_DATA_ROOT", "PRISM_CSP_DIR", "PRISM_INTERN_S2_TS_WEIGHTS")
+U2_PLAIN_ENV = (
+    "PRISM_DATA_ROOT",
+    "PRISM_CSP_DIR",
+    "PRISM_INTERN_S2_TS_WEIGHTS",
+    "PRISM_KEGG_DNA_TOKENIZER",
+)
 # The asset pin that may stay unset.
 U2_OPTIONAL_ASSETS = ("PRISM_U2_TOKENIZER_DIGEST",)
 

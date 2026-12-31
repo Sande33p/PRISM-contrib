@@ -172,6 +172,58 @@ the rows already consumed (the same `trace_dir` file is required). The SciTS his
 scale of the autoregressive transform are not part of a text-route row and are dropped.
 A stream that runs out starts a new epoch.
 
+### KEGG-only smoke run
+
+`PRISM-U2-PRODUCTION-KEGG-SMOKE` trains the library DNA projector on KEGG alone, the way
+BioReason stage 1 does (frozen backbone, frozen NT-2.5B encoder, KEGG only), but through the
+Route A trainer. The stream options live in `configs/u2_kegg_smoke.yaml` (regime
+`single_kegg_qa`, 10 windows, accumulation 2, save every 5, six ranks); the design points to
+it with `+u2_train.config` and sets `+training.max_dna_length=128` so the DNA encoder's slot
+size matches the stream.
+
+Set these in the submitting shell (the launcher forwards them to the job; the config holds
+`${...}` placeholders that the stream expands when it opens):
+
+- `PRISM_KEGG_ROOT`: `$PRISM_DATA_ROOT/dna_local_shards/kegg`
+- `PRISM_KEGG_DNA_TOKENIZER`: a local directory holding the NT tokenizer files
+- the `PRISM_U2_*` asset variables and the pinned split manifest named in the config
+  (`manifest_path`, and `manifest_digest`, a placeholder until filled in)
+
+```bash
+python tools/launch_aurora_unified.py --storage u2 --design PRISM-U2-PRODUCTION-KEGG-SMOKE \
+    --nodes 1 --queue debug --walltime 00:30:00 --project <project> --id u2-kegg-smoke \
+    --use-shared-venv --shared-hf-home <shared-hf-home> --cpus-per-task 8 \
+    --output-dir <run-dir>/u2-kegg-smoke --batch --dry-run --print-script
+```
+
+`max_dna_length` is 128: each span is exactly 128 NT tokens, so the two spans take 256 of the
+768 positions and 512 remain for text. DNA longer than that is truncated, not skipped. Rows
+are skipped only for text reasons (`max_chars` 1200, a reserved marker, malformed). The smoke
+uses `answer_only`: with the reasoning, every KEGG row read on Aurora (1,159 rows) was 2,023 to
+5,249 characters, so `reasoning_answer` skipped them all; question plus answer fits 1,200
+characters for about 86% of rows. Read the `skipped` count in the
+`u2_stream_kegg_qa_rank<r>.jsonl` files after a run (smoke11 skipped about 15 rows against 120
+used). BioReason's 1024 per span cannot be used here (2048 > 768). A real submission still
+needs the approvals listed at the end of this document.
+
+### Run config for every production design
+
+The Route A trainer needs `+u2_train.config=<yaml>`. The family's `common_overrides` now pass
+`configs/u2_production.yaml` to the text-route, Intern-S2, six-task and smoke designs; the
+KEGG and combined smokes override it with their own file (a test checks that each dry-run
+train command carries the flag exactly once).
+
+### Combined smoke run
+
+`PRISM-U2-PRODUCTION-COMBINED-SMOKE` (1 node, six ranks, 30 minutes, 10 steps, save 5, eval
+10) runs the four text-route tasks of the preset `u2_text_route_tulu3` together: `text_lm`
+(Tulu text), `alm_core` (with the Orb cache), `scits_qa` and `kegg_qa`. Its stream options are
+in `configs/u2_combined_smoke.yaml`, with small caps and `max_dna_length` 128. Besides the
+`PRISM_U2_*` variables it reads `PRISM_TULU3_ROOT`, `PRISM_ALM_ROOT`, `PRISM_ALM_ORB_CACHE`,
+`PRISM_SCITS_ROOT`, `PRISM_KEGG_ROOT` and `PRISM_KEGG_DNA_TOKENIZER` from the job environment
+(the ALM and SciTS streams expand `${VAR}` in their paths like the KEGG stream does). The
+manifest digest in the config is a placeholder until the frozen split manifest is pinned.
+
 ## 2. Environment
 
 Build the shared venv once, on Aurora, from the checked-in lockfile:

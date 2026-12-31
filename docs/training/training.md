@@ -74,7 +74,7 @@ See `experiments/prism_designs.yaml` for the full set of named designs.
 `src/train.py` also trains the U2 diffusion backend. With `model=u2_native` the entry point
 skips the AR tokenizer, collators and trainers and hands the run to
 `src/training/backend_train.py`, which builds `UnifiedTransformer` with the backend on this
-rank's device and drives the arm workflow (`src/training/arm_workflow.py`): the S6b schedule
+rank's device and drives the shared [ModelTrainer](../../src/training/trainer_zone_a_new.py): the S6b schedule
 plan from the frozen split manifest, the S7 reduction (counts pass, one backward per
 microbatch, clip, clear inactive gradients) and the replay trace. Any other adapter-built
 backend (for example `nemotron_diffusion`) is still refused with a precise error.
@@ -82,8 +82,8 @@ backend (for example `nemotron_diffusion`) is still refused with a precise error
 What trains: the library projectors, the encoders `freeze_encoders` leaves open, and
 optionally the U2 continuous projector (`options.u2_projector`). The backbone is frozen, is
 never wrapped for data parallelism and has no optimizer. Data parallelism averages the
-gradients of the trainable tensors only (one `torch.distributed.all_reduce` per window,
-equal to DDP over the accumulation steps); rank 0 broadcasts the starting values.
+gradients of the trainable tensors only (one gradient reduction per window, plus reductions
+for supervision counts and logging); rank 0 broadcasts the starting values.
 
 Settings live in a `u2_train` mapping. It is absent from the shipped Hydra files, so pass
 keys with `+`:
@@ -95,6 +95,11 @@ USE_NATIVE_DDP=1 mpiexec -n 12 python src/train.py model=u2_native \
     [+u2_train.resume=/shared/run/checkpoints/step-000500] \
     [+u2_train.until_window=100]
 ```
+
+For Accelerate instead of native process setup, use `+u2_train.use_accelerate=true`
+under `accelerate launch` and leave `USE_NATIVE_DDP` and `USE_NATIVE_FSDP` unset.
+The [shared trainer](../diffusion/arm-training.md#using-the-trainer) retains control of
+data assignment, weighted accumulation, trainable-only synchronization and replay.
 
 `config` is an arm-workflow YAML or JSON file (regime, windows, accumulation, learning
 rates, `manifest_path`, `options.example_loader`, ...); inline `+u2_train.<key>=...` values
