@@ -140,8 +140,8 @@ options:
       root: <dir>                  # .arrow, else .jsonl / .json files
       dna_tokenizer: <local dir>   # loaded with trust_remote_code, local files only
       max_dna_length: 128          # required; 2 * this must stay under 768
-      answer_style: reasoning_answer   # or answer_only
-      max_chars: 2000
+      answer_style: answer_only    # or reasoning_answer (see below: it skips every row)
+      max_chars: 1200
       seed: 0
       shuffle_buffer: 10000
     # every task also accepts trace_dir (default <output_dir>/stream_trace)
@@ -153,8 +153,9 @@ both DNA spans (reference, then variant) first. Skipped rows (over a cap, a rese
 marker, malformed, no answer) are counted per reason; the counts are in each fingerprint entry
 (`skipped`) and in `stream.skip_counts()`. The caps are heuristics standing in for U2's
 768-position limit, which counts the observation rows too; the exact check stays in U2's
-compile step. KEGG reasoning is long, so `reasoning_answer` may skip many rows; check the
-counts and use `answer_only` if they are high.
+compile step. KEGG reasoning is long: with it, every KEGG row read on Aurora (1,159 rows) was
+2,023 to 5,249 characters, so `reasoning_answer` skips them all under the 1,200-character cap
+the smokes use (and under 2,000). Both smokes use `answer_only`; check the skip counts.
 
 KEGG answer text differs from the autoregressive target: that target is `<think>...</think>`
 then `Answer: <answer>X</answer>`, but U2 refuses those tags inside text (its driver
@@ -218,11 +219,28 @@ train command carries the flag exactly once).
 `PRISM-U2-PRODUCTION-COMBINED-SMOKE` (1 node, six ranks, 30 minutes, 10 steps, save 5, eval
 10) runs the four text-route tasks of the preset `u2_text_route_tulu3` together: `text_lm`
 (Tulu text), `alm_core` (with the Orb cache), `scits_qa` and `kegg_qa`. Its stream options are
-in `configs/u2_combined_smoke.yaml`, with small caps and `max_dna_length` 128. Besides the
+in `configs/u2_combined_smoke.yaml`, with small caps, `max_dna_length` 128 and KEGG
+`answer_only` (as in the KEGG-only smoke: with `reasoning_answer` every KEGG row is over
+`max_chars` 1200 and the stream skips them all). Besides the
 `PRISM_U2_*` variables it reads `PRISM_TULU3_ROOT`, `PRISM_ALM_ROOT`, `PRISM_ALM_ORB_CACHE`,
 `PRISM_SCITS_ROOT`, `PRISM_KEGG_ROOT` and `PRISM_KEGG_DNA_TOKENIZER` from the job environment
 (the ALM and SciTS streams expand `${VAR}` in their paths like the KEGG stream does). The
 manifest digest in the config is a placeholder until the frozen split manifest is pinned.
+
+### Where a run writes, and what to watch
+
+`src/train.py` writes the arm outputs under the run's output directory (`hydra.run.dir`, which
+the launcher sets to `--output-dir`), not under the job's working directory:
+`run_manifest.json`, `schedule_plan.json`, `train_log.jsonl`, `perf.jsonl`,
+`checkpoints/step-NNNNNN/` and `stream_trace/`. A relative `output_dir` in the run config is
+placed under that directory; an absolute one is used as is. A stream resume reads
+`stream_trace/` from the same place, so resubmit with the same `--output-dir`.
+
+Each window of `train_log.jsonl` carries `objective`, `grad_norm` (the total norm before
+clipping, of the cross-rank mean gradient of that objective), `clip_coef` (the factor clipping
+applied), `grad_norm_post_clip` and `clipped`; its `perf.jsonl` event repeats them, with the
+objective as `loss`. With `grad_clip` 1.0, a `clip_coef` far below 1 on every window means
+each update direction is normalized; AdamW then sets the step size from the learning rate.
 
 ## 2. Environment
 
@@ -251,6 +269,25 @@ The production variant uses the default venv. Use the overlay venv only for
 transformers, torch and safetensors; the launcher requires `--use-shared-venv`
 for U2 (the packed-tarball path is not supported), with `VENV_PATH` set in `.env`
 or the environment.
+
+### Optional per-rank settings
+
+Two opt-in variables change the environment of every rank of a U2 run; leave them unset
+to keep the defaults. Like every `PRISM_U2_*` variable they are exported into the job
+(from the shell or `.env`, refused if a value holds a shell character), and each rank
+applies them right after the launcher's shared Hugging Face cache exports. The web and
+DAOS launchers both do this; runs of other backends get no such lines.
+
+| Variable | Effect in each rank |
+|---|---|
+| `PRISM_U2_HF_HUB_CACHE` | sets `HF_HUB_CACHE` and `TRANSFORMERS_CACHE` (transformers 4.x reads `TRANSFORMERS_CACHE` first) to that hub cache |
+| `PRISM_U2_PYTHONPATH` | goes in front of `PYTHONPATH`, after the venv activation and module loads, for a package overlay on top of the shared venv |
+
+Without `PRISM_U2_HF_HUB_CACHE`, every rank sets `TRANSFORMERS_CACHE` and `HF_HUB_CACHE`,
+whatever the job exported before: to `--shared-hf-home` (or `SHARED_HF_HOME` from `.env`)
+in the web launcher that `--storage u2` uses, so pointing that flag at the cache works too,
+and to the node-local `/tmp/huggingface/hub` in the DAOS launcher. The offline flags stay
+set, so the cache is only read.
 
 ## 3. Dry-run job
 

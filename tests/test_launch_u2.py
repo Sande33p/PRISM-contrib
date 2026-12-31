@@ -198,6 +198,97 @@ def test_text_route_preset_matches_restriction():
     assert json.dumps(ours, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
+# --------------------------------------------------------------------------- opt-in rank settings
+
+OPT_IN = {"PRISM_U2_HF_HUB_CACHE": "/caches/u2-hub", "PRISM_U2_PYTHONPATH": "/overlay/a:/overlay/b"}
+
+
+def test_u2_rank_env_block_is_empty_unless_opted_in():
+    from tools._launch_u2 import u2_rank_env_block
+
+    assert u2_rank_env_block([]) == ""
+    assert u2_rank_env_block([("PRISM_U2_CHECKPOINT_ROOT", "/ckpt")]) == ""
+    block = u2_rank_env_block(sorted(OPT_IN.items()))
+    assert "'" not in block  # the rank block is one single-quoted string
+    assert block.splitlines()[1:] == [
+        "# --- U2 opt-in settings (PRISM_U2_HF_HUB_CACHE, PRISM_U2_PYTHONPATH) ---",
+        'export HF_HUB_CACHE="$PRISM_U2_HF_HUB_CACHE"',
+        'export TRANSFORMERS_CACHE="$PRISM_U2_HF_HUB_CACHE"',
+        'export PYTHONPATH="$PRISM_U2_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}"',
+    ]
+    only_path = u2_rank_env_block([("PRISM_U2_PYTHONPATH", "/overlay")])
+    assert "PYTHONPATH" in only_path and "CACHE" not in only_path
+
+
+def _rank_block(script: str) -> str:
+    start = script.index("bash -lc '") + len("bash -lc '")
+    return script[start : script.index("\n'\n", start)]
+
+
+def _check_opt_in_order(rank: str) -> None:
+    shared = rank.index('export TRANSFORMERS_CACHE="')
+    mine = rank.index('export TRANSFORMERS_CACHE="$PRISM_U2_HF_HUB_CACHE"')
+    assert shared < mine < rank.index("python src/train.py")
+    assert rank.index("bin/activate") < rank.index('export PYTHONPATH="$PRISM_U2_PYTHONPATH')
+
+
+def test_u2_opt_in_settings_follow_the_shared_hf_exports_in_each_rank(tmp_path: Path):
+    env = {**_asset_env(tmp_path), **OPT_IN}
+    res = _run("launch_aurora_unified.py", tmp_path, _u2_args(), env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    script = next((tmp_path / "jobs").glob("*")).read_text()
+    for key, value in OPT_IN.items():
+        assert f'export {key}="{value}"' in script  # forwarded to the job like any PRISM_U2_*
+    rank = _rank_block(script)
+    _check_opt_in_order(rank)
+    # Run the last cache exports and the opt-in lines the way a rank does: the opt-in values win.
+    # Start at the HF_HOME export right before them; earlier ones sit above the shard wait loops.
+    start = rank.rindex('export HF_HOME="', 0, rank.index("# --- U2 opt-in"))
+    lines = rank[start : rank.index("# CRITICAL: Force offline")]
+    assert "while " not in lines
+    shell = subprocess.run(
+        ["/bin/bash", "-c", lines + '\necho "$TRANSFORMERS_CACHE|$HF_HUB_CACHE|$PYTHONPATH"'],
+        env={"PATH": "/usr/bin:/bin", "PYTHONPATH": "/site", **OPT_IN},
+        capture_output=True,
+        text=True,
+        check=True,
+        timeout=30,
+    )
+    assert shell.stdout.strip() == "/caches/u2-hub|/caches/u2-hub|/overlay/a:/overlay/b:/site"
+
+
+def test_u2_run_without_opt_in_keeps_the_shared_hf_exports(tmp_path: Path):
+    res = _run("launch_aurora_unified.py", tmp_path, _u2_args(), _asset_env(tmp_path))
+    assert res.returncode == 0, res.stderr + res.stdout
+    script = next((tmp_path / "jobs").glob("*")).read_text()
+    assert "U2 opt-in" not in script and "PRISM_U2_HF_HUB_CACHE" not in script
+    assert f'export TRANSFORMERS_CACHE="{tmp_path / "hf"}"' in _rank_block(script)
+
+
+def test_daos_launcher_applies_the_u2_opt_in_settings_too(tmp_path: Path):
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "USER": "tester",
+        "VENV_PATH": "/venvs/pr21",
+        **_asset_env(tmp_path),
+        **OPT_IN,
+    }
+    cmd = [
+        sys.executable,
+        "-I",
+        "-B",
+        str(TOOLS / "launch_aurora_daos.py"),
+        *("--nodes", "1", "--id", "T-u2", "--batch", "--dry-run"),
+        *("--prism-dir", str(REPO_ROOT), "--file", str(DESIGNS)),
+        *("--design", "PRISM-U2-PRODUCTION-KEGG-SMOKE", "--use-shared-venv"),
+        *("--cpus-per-task", "8", "--output-dir", str(tmp_path / "out")),
+    ]
+    res = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr + res.stdout
+    _check_opt_in_order(_rank_block(next((tmp_path / "jobs").glob("*")).read_text()))
+
+
 # --------------------------------------------------------------------------- readiness tool
 
 

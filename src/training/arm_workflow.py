@@ -37,6 +37,7 @@ iter_arm_configs = _trainer.iter_arm_configs
 load_config = _trainer.load_config
 load_manifest = _trainer.load_manifest
 main = _trainer.main
+read_config_file = _trainer.read_config_file
 trace_fingerprint = _trainer.trace_fingerprint
 train = _trainer.train
 verify_trace_dir = _trainer.verify_trace_dir

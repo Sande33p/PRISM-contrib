@@ -8,11 +8,13 @@ gloo backend on CPU. Results are wiring evidence, not checkpoint parity.
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
 import json
 import multiprocessing as mp
 import os
 import socket
+from pathlib import Path
 
 import pytest
 import src.model as model_module
@@ -20,8 +22,10 @@ import torch
 import torch.distributed as dist
 from src.backends import factory
 from src.config import ModelConfig
+from src.data import replay_trace as rt
 from src.training import arm_workflow as aw
 from src.training import backend_train as bt
+from src.training import reduction as red
 from torch import nn
 
 from test_frontend_shared import _Image, _Series, _Text
@@ -250,6 +254,90 @@ def test_config_errors(tmp_path):
     assert controls["simulated"] and config.output_dir == str(tmp_path)
 
 
+# ---- arm outputs go under the run's output directory ----------------------------------------
+
+
+def _config_file(tmp_path, **changes):
+    """Write a run config file like the shipped smoke configs (no output_dir, no seed)."""
+    values = {**section()[bt.SECTION], "arm": "u2_native", **changes}
+    path = tmp_path / "u2_run.json"
+    path.write_text(json.dumps(values), encoding="utf-8")
+    return path
+
+
+def test_a_config_file_without_output_dir_writes_under_the_run_dir(tmp_path, toy, monkeypatch):
+    cwd = tmp_path / "cwd"
+    cwd.mkdir()
+    monkeypatch.chdir(cwd)
+    run_dir = tmp_path / "hydra-run"
+    cfg = {bt.SECTION: {"config": str(_config_file(tmp_path, ranks=2))}}
+    result = run(cfg, run_dir)
+    assert result.next_window == 3
+    assert list(cwd.iterdir()) == []  # nothing relative to the working directory
+    entries = {path.name for path in run_dir.iterdir()}
+    assert {aw.RUN_FILE, aw.PLAN_FILE, aw.LOG_FILE, "perf.jsonl", "checkpoints"} <= entries
+    assert all(path.startswith(str(run_dir)) for path in result.checkpoints)
+    described = json.loads((run_dir / aw.RUN_FILE).read_text())
+    assert described["config"]["output_dir"] == str(run_dir)
+
+
+@pytest.mark.parametrize(
+    ("configured", "inline", "expected"),
+    [
+        (None, None, "run"),
+        ("sub/arm", None, "run/sub/arm"),
+        ("ABSOLUTE", None, "elsewhere"),
+        ("sub/arm", "inline", "run/inline"),
+    ],
+)
+def test_output_dir_is_resolved_against_the_run_dir(tmp_path, configured, inline, expected):
+    changes = {}
+    if configured == "ABSOLUTE":
+        changes["output_dir"] = str(tmp_path / "elsewhere")
+    elif configured is not None:
+        changes["output_dir"] = configured
+    data = {"config": str(_config_file(tmp_path, **changes))}
+    if inline is not None:
+        data["output_dir"] = inline
+    config, _ = bt.workflow_config(
+        data, arm="u2_native", seed=5, world_size=1, output_dir=str(tmp_path / "run")
+    )
+    assert config.output_dir == str(tmp_path / expected)
+
+
+def test_a_relative_run_dir_is_made_absolute_and_bad_values_are_refused(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    assert bt.run_output_dir(None, "out") == str(Path.cwd() / "out")
+    for bad in ("", "  ", 5):
+        with pytest.raises(bt.BackendTrainError, match="output_dir"):
+            bt.run_output_dir(bad, "out")
+
+
+def test_seed_and_ranks_fall_back_to_the_run_when_the_file_omits_them(tmp_path):
+    path = _config_file(tmp_path)
+    data = json.loads(path.read_text())
+    del data["ranks"]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    config, controls = bt.workflow_config(
+        {"config": str(path)}, arm="u2_native", seed=5, world_size=1, output_dir=str(tmp_path)
+    )
+    assert (config.seed, config.ranks) == (5, 1) and "simulated" not in controls
+    pinned = _config_file(tmp_path, seed=42, ranks=2)
+    config, controls = bt.workflow_config(
+        {"config": str(pinned)}, arm="u2_native", seed=5, world_size=1, output_dir=str(tmp_path)
+    )
+    assert (config.seed, config.ranks) == (42, 2) and controls["simulated"]
+
+
+@pytest.mark.parametrize("name", ["u2_kegg_smoke", "u2_combined_smoke"])
+def test_the_shipped_smoke_configs_write_under_the_run_dir(tmp_path, name):
+    path = Path(__file__).resolve().parents[1] / "configs" / f"{name}.yaml"
+    config, _ = bt.workflow_config(
+        {"config": str(path)}, arm="u2_native", seed=42, world_size=6, output_dir=str(tmp_path)
+    )
+    assert config.output_dir == str(tmp_path)
+
+
 def test_a_frozen_frontend_has_nothing_to_train(tmp_path, monkeypatch):
     install(monkeypatch)
     cfg = model_config(modalities=["text"])
@@ -312,7 +400,7 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _worker(rank, world, port, out, extra, queue):
+def _worker(rank, world, port, out, extra, queue, same_start=False):
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
         os.environ[name] = "1"
@@ -321,7 +409,9 @@ def _worker(rank, world, port, out, extra, queue):
     patch = pytest.MonkeyPatch()
     try:
         install(patch)
-        torch.manual_seed(100 + rank)  # different starting points: rank 0's must win
+        # Different starting points by default: rank 0's must win. ``same_start`` also gives the
+        # frozen stand-in encoders one value on every rank, as a shared system.seed does.
+        torch.manual_seed(100 if same_start else 100 + rank)
         result = bt.train_adapter_backend(
             section(**extra),
             model_config(),
@@ -331,29 +421,32 @@ def _worker(rank, world, port, out, extra, queue):
             output_dir=out,
             seed=1,
         )
-        queue.put((rank, result.next_window, None))
+        queue.put((rank, result.next_window, result.log, None))
     except BaseException as error:  # noqa: BLE001
-        queue.put((rank, None, repr(error)))
+        queue.put((rank, None, None, repr(error)))
     finally:
         patch.undo()
         if dist.is_initialized():
             dist.destroy_process_group()
 
 
-def _launch(out, **extra):
+def _launch(out, *, logs=None, same_start=False, **extra):
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     port = _free_port()
     procs = [
-        ctx.Process(target=_worker, args=(r, 2, port, str(out), extra, queue)) for r in range(2)
+        ctx.Process(target=_worker, args=(r, 2, port, str(out), extra, queue, same_start))
+        for r in range(2)
     ]
     for proc in procs:
         proc.start()
     results = [queue.get(timeout=240) for _ in procs]
     for proc in procs:
         proc.join(timeout=60)
-    assert all(error is None for _, _, error in results), results
-    return {rank: window for rank, window, _ in results}
+    assert all(error is None for *_, error in results), results
+    if logs is not None:
+        logs.update({rank: log for rank, _, log, _ in results})
+    return {rank: window for rank, window, _, _ in results}
 
 
 def test_two_gloo_ranks_train_checkpoint_and_resume(tmp_path):
@@ -374,6 +467,125 @@ def test_two_gloo_ranks_train_checkpoint_and_resume(tmp_path):
         root / "checkpoints" / "step-000003" / "state.pt", map_location="cpu", weights_only=False
     )
     _same(load(whole), load(resumed))
+
+
+def test_two_gloo_ranks_clip_the_cross_rank_mean_gradient(tmp_path, toy):
+    """Real GradientSync: the clip sees the synced mean, so every rank logs one pre-clip norm.
+
+    It is the norm of the one-process run that simulates both ranks (whose gradient is the
+    objective's, see the oracle test below); a clip before the sync would log each rank's own.
+    """
+    logs = {}
+    assert _launch(tmp_path / "gloo", logs=logs, same_start=True, accumulation=2) == {0: 3, 1: 3}
+    torch.manual_seed(100)  # the start every gloo rank used
+    simulated = bt.train_adapter_backend(
+        section(accumulation=2),
+        model_config(),
+        rank=0,
+        world_size=1,
+        device="cpu",
+        output_dir=str(tmp_path / "simulated"),
+        seed=1,
+    )
+    want = [entry["grad_norm"] for entry in simulated.log]
+    assert len(want) == 3 and all(norm > 0 for norm in want)
+    for rank in (0, 1):
+        assert [entry["grad_norm"] for entry in logs[rank]] == pytest.approx(want, rel=1e-5)
+        assert [entry["objective"] for entry in logs[rank]] == pytest.approx(
+            [entry["objective"] for entry in simulated.log], rel=1e-9
+        )
+
+
+# ---- the clipped gradient is the gradient of the logged objective ----------------------------
+
+
+def _total_norm(params, grads):
+    """The trainer's logged norm: clip_grad_norm_'s total, here with nothing clipped."""
+    for parameter, grad in zip(params, grads, strict=True):
+        parameter.grad = grad
+    try:
+        used = [p for p in params if p.grad is not None]
+        return float(nn.utils.clip_grad_norm_(used, float("inf")))
+    finally:
+        for parameter in params:
+            parameter.grad = None
+
+
+def test_the_logged_grad_norm_is_the_gradient_norm_of_the_logged_objective(
+    tmp_path, toy, monkeypatch
+):
+    """The clip acts on the gradient of the objective the log reports, nothing else.
+
+    The objective is one weighted mean over every microbatch of the window on every reference
+    rank: the summed per-target losses over the summed target weights. The oracle runs the
+    trainer's own rank views and takes one autograd gradient of that mean. A sum, a mean of
+    per-microbatch means or a missing rank average gives a different norm, so a wrong
+    normalization cannot pass.
+    """
+    torch.manual_seed(7)
+    model = bt.build_model(model_config(), "cpu")
+    adapter = bt.ModelArmAdapter(model, arm="u2_native", count_fn=bt.u2_counts)
+    config, _ = bt.workflow_config(
+        section(windows=1, accumulation=3)[bt.SECTION],
+        arm="u2_native",
+        seed=1,
+        world_size=1,
+        output_dir=str(tmp_path),
+    )
+    assert config.ranks == 2  # two simulated reference ranks, three microbatches each
+    manifest = aw.load_manifest(config)
+    plan = aw.build_plan(config, manifest)
+    provider = bt.build_provider(config)
+    params = [p for group in adapter.trainable_groups().values() for p in group]
+    model.train()
+    feed = rt.PlanFeed(plan, ranks=config.ranks, reshard=rt.contiguous_reshard)
+    units = []  # one (numerator, weight) per microbatch per rank
+    for batch in feed.logical_batches(start_window=0):
+        for view in feed.views(batch):
+            prepared = adapter.prepare(view.records, [provider.load(r) for r in view.records])
+            (term,) = adapter.forward_terms(prepared)
+            units.append((term.numerator, term.count))
+    assert len(units) == 6 and len({float(count) for _, count in units}) > 1
+    numerator = sum(n for n, _ in units)
+    objective = numerator / sum(c for _, c in units)
+
+    def norm(loss):
+        return _total_norm(
+            params, torch.autograd.grad(loss, params, retain_graph=True, allow_unused=True)
+        )
+
+    want = norm(objective)
+    wrong = {
+        "sum": norm(numerator),
+        "mean of means": norm(sum(n / c for n, c in units) / len(units)),
+        "no rank mean": norm(objective * config.ranks),
+    }
+
+    at_step = []
+    real_step = red.step_if_active
+
+    def spy(reduction, optimizer, scheduler=None):
+        grads = [p.grad for g in optimizer.param_groups for p in g["params"] if p.grad is not None]
+        at_step.append(float(torch.linalg.vector_norm(torch.stack([g.norm() for g in grads]))))
+        return real_step(reduction, optimizer, scheduler)
+
+    monkeypatch.setattr(red, "step_if_active", spy)
+    clipped = dataclasses.replace(config, grad_clip=want / 4)
+    trainer = aw.ArmTrainer(clipped, adapter, provider, plan, manifest_digest=manifest.digest)
+    (entry,) = trainer.train().log
+    assert entry["objective"] == pytest.approx(float(objective.detach()), rel=1e-12)
+    assert entry["grad_norm"] == pytest.approx(want, rel=1e-6)
+    for label, value in wrong.items():
+        assert value != pytest.approx(want, rel=1e-3), label
+    # What clipping did is logged, and it is what the optimizer received.
+    assert entry["clipped"] is True
+    assert entry["clip_coef"] == pytest.approx(0.25, rel=1e-5)
+    assert entry["grad_norm_post_clip"] == pytest.approx(clipped.grad_clip, rel=1e-5)
+    assert at_step == [pytest.approx(entry["grad_norm_post_clip"], rel=1e-5)]
+    row = json.loads((tmp_path / aw.LOG_FILE).read_text().splitlines()[0])
+    perf = json.loads((tmp_path / "perf.jsonl").read_text().splitlines()[0])
+    for key in ("grad_norm", "grad_norm_post_clip", "clip_coef", "clipped"):
+        assert row[key] == perf[key] == entry[key], key
 
 
 def test_cpu_reduction_vector_is_staged_on_the_accelerator_when_the_group_has_no_cpu_backend(

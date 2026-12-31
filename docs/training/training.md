@@ -103,12 +103,17 @@ data assignment, weighted accumulation, trainable-only synchronization and repla
 
 `config` is an arm-workflow YAML or JSON file (regime, windows, accumulation, learning
 rates, `manifest_path`, `options.example_loader`, ...); inline `+u2_train.<key>=...` values
-override it. The arm is fixed by the backend. `ranks` is the plan's reference topology and
-must equal the world size (six per Aurora node), or the process must run alone, in which
-case it simulates the reference ranks in turn on its device. Checkpoints go to
-`<output_dir>/checkpoints/step-NNNNNN` on a shared filesystem: rank 0 writes `state.pt` and
-`meta.json`, every rank writes its own `trace_rank<r>.json`, and a resume verifies the
-identity, config, plan and manifest digests and every rank's trace.
+override it. The arm is fixed by the backend. `seed` and `ranks` fall back to `system.seed`
+and the world size only when neither the file nor an inline key sets them. `ranks` is the
+plan's reference topology and must equal the world size (six per Aurora node), or the
+process must run alone, in which case it simulates the reference ranks in turn on its device.
+
+The arm outputs go under the run's own output directory (`hydra.run.dir`, which the Aurora
+launchers set to `--output-dir`), never under the working directory: with no `output_dir`
+they go there directly, a relative `output_dir` is placed under it and an absolute one is
+used as is. Checkpoints go to `<output_dir>/checkpoints/step-NNNNNN` on a shared filesystem:
+rank 0 writes `state.pt` and `meta.json`, every rank writes its own `trace_rank<r>.json`, and
+a resume verifies the identity, config, plan and manifest digests and every rank's trace.
 
 Examples are looked up by the plan's example ID through `options.example_loader` (a
 `module:callable` factory, for example `src.training.u2_example_store:make_loader`). A row

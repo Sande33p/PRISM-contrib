@@ -13,6 +13,9 @@
 #
 # max_dna_length 128: the two DNA spans take 256 of U2's 768 positions (the KEGG stream
 # refuses 2 * max_dna_length >= 768). The caps below are small so that one row fits.
+# KEGG uses answer_only, as in u2_kegg_smoke.yaml: with the reasoning every KEGG row read on
+# Aurora (1,159 rows, 2,023 to 5,249 characters) is over max_chars 1200, so the stream would
+# skip them all.
 arm: u2_native
 regime: joint_6task_tulu3
 seed: 42
@@ -60,7 +63,7 @@ options:
       root: ${PRISM_KEGG_ROOT}
       dna_tokenizer: ${PRISM_KEGG_DNA_TOKENIZER}
       max_dna_length: 128
-      answer_style: reasoning_answer
+      answer_style: answer_only
       max_chars: 1200
       seed: 0
       shuffle_buffer: 1000

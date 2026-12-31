@@ -126,7 +126,10 @@ class WorkflowConfig:
     ``per_rank_batch`` and ``accumulation`` complete the effective global batch. ``options``
     holds arm-specific settings (for example the Nemotron diffusion coefficient) and never
     enters the matched fields. ``adapter`` and ``provider`` are ``module:callable`` references
-    for a real run; a dry run uses the CPU toy arms.
+    for a real run; a dry run uses the CPU toy arms. ``output_dir`` receives the checkpoints,
+    logs and stream traces: ``tools/train_arm.py`` uses it as given (a relative path is relative
+    to the working directory), while a ``src/train.py`` run places it under the run's own output
+    directory (``src.training.backend_train.workflow_config``).
     """
 
     arm: str
@@ -275,8 +278,8 @@ class WorkflowConfig:
         return cls(**values)
 
 
-def load_config(path: str | os.PathLike[str], **overrides: Any) -> WorkflowConfig:
-    """Read a JSON or YAML config file and apply keyword overrides (None values are ignored)."""
+def read_config_file(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Return the keys a JSON or YAML config file sets, with no default filled in."""
     text = Path(path).read_text(encoding="utf-8")
     if str(path).endswith((".yaml", ".yml")):
         import yaml  # type: ignore[import-untyped,unused-ignore]
@@ -286,6 +289,12 @@ def load_config(path: str | os.PathLike[str], **overrides: Any) -> WorkflowConfi
         data = json.loads(text)
     if not isinstance(data, dict):
         raise WorkflowError("the config file must hold a mapping")
+    return data
+
+
+def load_config(path: str | os.PathLike[str], **overrides: Any) -> WorkflowConfig:
+    """Read a JSON or YAML config file and apply keyword overrides (None values are ignored)."""
+    data = read_config_file(path)
     data.update({key: value for key, value in overrides.items() if value is not None})
     return WorkflowConfig.from_mapping(data)
 
@@ -581,6 +590,24 @@ def _identity_all_reduce(_buffer: Tensor) -> None:
     """Sum nothing: the simulated ranks' counts are already in one vector."""
 
 
+# ``torch.nn.utils.clip_grad_norm_`` multiplies the gradients by
+# ``min(1, max_norm / (total_norm + 1e-6))``.
+CLIP_EPS: Final = 1e-6
+
+
+def clip_stats(grad_norm: float | None, max_norm: float) -> dict[str, Any]:
+    """Return what clipping did to one window's gradient, given its pre-clip total norm.
+
+    ``clip_coef`` is the factor the gradients were multiplied by (the clip function's formula),
+    ``grad_norm_post_clip`` the total norm the optimizer received and ``clipped`` whether the
+    factor was below one. All three are None for a window without an optimizer step.
+    """
+    if grad_norm is None:
+        return {"clip_coef": None, "grad_norm_post_clip": None, "clipped": None}
+    coef = min(1.0, max_norm / (grad_norm + CLIP_EPS))
+    return {"clip_coef": coef, "grad_norm_post_clip": grad_norm * coef, "clipped": coef < 1.0}
+
+
 def trace_fingerprint(trace: rt.TraceCheckpoint) -> str:
     """Return a digest of what was consumed where, independent of the arm's name."""
     rows = sorted(event.as_row()[1:] for event in trace.events)
@@ -870,6 +897,8 @@ class ModelTrainer:
         cleared = red.clear_inactive_grads(self.adapter.component_parameters(), scales)
         grad_norm = None
         if scales.should_step:
+            # The gradient is already the cross-rank mean of the window objective's gradient,
+            # so the norm (and the clip) is the same on every rank.
             grads = [p for p in self.params if p.grad is not None]
             clip = (
                 nn.utils.clip_grad_norm_
@@ -900,6 +929,7 @@ class ModelTrainer:
             "numerators": numerators,
             "objective": objective,
             "grad_norm": grad_norm,
+            **clip_stats(grad_norm, self.config.grad_clip),
             "cleared_grads": cleared,
             "lr": [group["lr"] for group in self.optimizer.param_groups],
             "examples": examples,
@@ -1005,7 +1035,9 @@ class ModelTrainer:
             "stepped": record["stepped"],
         }
         if record["grad_norm"] is not None:
-            metrics["grad_norm"] = record["grad_norm"]
+            # Pre-clip norm, what the optimizer received, and whether the clip acted.
+            for key in ("grad_norm", "grad_norm_post_clip", "clip_coef", "clipped"):
+                metrics[key] = record[key]
         for name in record["active"]:
             metrics[f"loss/{name}"] = record["numerators"][name] / record["global_counts"][name]
         log_perf_record(

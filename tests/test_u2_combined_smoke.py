@@ -34,6 +34,23 @@ def test_config_parses_as_a_workflow_config():
     assert aw.WorkflowConfig.from_mapping(config.to_dict()) == config
 
 
+def test_kegg_rows_fit_the_text_cap_with_answer_only():
+    """With the reasoning every KEGG row read on Aurora was over max_chars, so all were skipped.
+
+    The combined smoke uses answer_only for KEGG, like the KEGG-only smoke.
+    """
+    from src.data import kegg_u2_stream as kegg
+
+    def kegg_options(name):
+        data = yaml.safe_load((REPO_ROOT / "configs" / f"{name}.yaml").read_text())
+        return data["options"]["native_streams"]["kegg_qa"]
+
+    combined, kegg_only = kegg_options("u2_combined_smoke"), kegg_options("u2_kegg_smoke")
+    assert "answer_only" in kegg.ANSWER_STYLES
+    assert combined["answer_style"] == kegg_only["answer_style"] == "answer_only"
+    assert combined["max_chars"] == 1200
+
+
 def test_stream_option_keys_are_known():
     from src.data import alm_u2_stream, kegg_u2_stream, scits_u2_stream
 

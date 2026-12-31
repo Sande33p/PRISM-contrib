@@ -43,6 +43,7 @@ from _launch_u2 import (  # noqa: E402
     u2_env_block,
     u2_forwarded_env,
     u2_missing_assets,
+    u2_rank_env_block,
     u2_required_asset_vars,
 )
 
@@ -691,6 +692,8 @@ fi
         proxy_env += u2_env_block(u2_pairs)
         print(f"U2 run: {len(u2_pairs)} variables forwarded, offline flags set, DDP, "
               f"{ngpus} ranks per node")
+    # Opt-in U2 settings each rank applies after the shared HF cache exports ("" if none).
+    u2_rank_env = u2_rank_env_block(u2_pairs)
 
     # Resolve HF paths: --hf-home CLI > HF_HOME from .env > $HOME/.cache/huggingface
     if args.hf_home is not None:
@@ -1257,7 +1260,7 @@ export MASTER_PORT="$MASTER_PORT"
 {'export HF_HOME="' + default_hf_home + '"' + chr(10) + 'export TRANSFORMERS_CACHE="' + default_shared_hf_home + '"' + chr(10) + 'export HF_HUB_CACHE="' + default_shared_hf_home + '"' + chr(10) + 'export HF_DATASETS_CACHE="' + default_hf_home + '/datasets"' if args.use_shared_venv else '''export HF_HOME="/tmp/huggingface"
 export TRANSFORMERS_CACHE="/tmp/huggingface/hub"
 export HF_HUB_CACHE="/tmp/huggingface/hub"
-export HF_DATASETS_CACHE="/tmp/huggingface/datasets"'''}
+export HF_DATASETS_CACHE="/tmp/huggingface/datasets"'''}{u2_rank_env}
 
 # CRITICAL: Force offline mode to prevent HF Hub metadata operations
 # which cause segfaults due to concurrent file access on multi-node.

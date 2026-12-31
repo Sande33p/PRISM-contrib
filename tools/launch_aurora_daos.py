@@ -45,6 +45,7 @@ from _launch_u2 import (  # noqa: E402
     u2_env_block,
     u2_forwarded_env,
     u2_missing_assets,
+    u2_rank_env_block,
     u2_required_asset_vars,
 )
 
@@ -973,6 +974,8 @@ fi
             'export HF_HUB_CACHE="/tmp/huggingface/hub"\n'
             'export HF_DATASETS_CACHE="/tmp/huggingface/datasets"'
         )
+    # Opt-in U2 settings each rank applies after the shared HF cache exports ("" if none).
+    hf_cache_block += u2_rank_env_block(u2_pairs)
 
     # Main Command with DAOS
     cmd = textwrap.dedent(f"""

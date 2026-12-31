@@ -29,8 +29,10 @@ Everything is configured by a ``u2_train`` mapping in the Hydra config (see
 from __future__ import annotations
 
 import hashlib
+import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Any
 
 import torch
@@ -475,6 +477,22 @@ def _plain(value: Any) -> Any:
     return value
 
 
+def run_output_dir(configured: Any, run_dir: str | os.PathLike[str]) -> str:
+    """Return the arm output directory of a ``src/train.py`` run.
+
+    ``run_dir`` is the run's own output directory (Hydra's runtime output directory). With no
+    configured value the outputs go there; a relative configured value is placed under it and
+    an absolute one is used as is, so nothing lands relative to the working directory.
+    """
+    root = Path(run_dir).absolute()
+    if configured is None:
+        return str(root)
+    if not isinstance(configured, str | os.PathLike) or not os.fspath(configured).strip():
+        raise BackendTrainError(f"{SECTION}.output_dir must be a nonempty path, got {configured!r}")
+    path = Path(configured)
+    return str(path if path.is_absolute() else root / path)
+
+
 def workflow_config(
     section: Mapping[str, Any] | None,
     *,
@@ -486,24 +504,25 @@ def workflow_config(
     """Build the run config from the ``u2_train`` mapping; return it with the run controls.
 
     ``config`` is the path of a JSON or YAML file in the arm-workflow format; inline keys override it.
-    The arm is fixed by the backend. ``ranks`` is the plan's reference topology: it must equal
-    the world size, or the process must be alone (it then simulates the reference ranks in turn).
+    The arm is fixed by the backend. ``seed`` and ``ranks`` fall back to the run's seed and
+    world size when neither the file nor an inline key sets them. ``output_dir`` is the run's
+    own output directory and receives the arm outputs (see :func:`run_output_dir`). ``ranks``
+    is the plan's reference topology: it must equal the world size, or the process must be
+    alone (it then simulates the reference ranks in turn).
     """
     data = dict(_plain(section) or {})
     controls = {key: data.pop(key) for key in list(data) if key in _SECTION_KEYS}
     path = controls.get("config")
-    base: dict[str, Any] = {}
-    if path is not None:
-        loaded = aw.load_config(path)
-        base = {field: getattr(loaded, field) for field in aw.WorkflowConfig.__dataclass_fields__}
-        base["arm"] = loaded.arm
+    # Only the keys the file sets: a config built from the file would fill every default
+    # (output_dir "arm_run", seed 42, ranks 6) and hide the run's own values below.
+    base: dict[str, Any] = aw.read_config_file(path) if path is not None else {}
     base.update(data)
     if base.get("arm", arm) != arm:
         raise BackendTrainError(f"this backend trains the arm {arm!r}, not {base['arm']!r}")
     base["arm"] = arm
     base.setdefault("seed", seed)
-    base.setdefault("output_dir", output_dir)
     base.setdefault("ranks", world_size)
+    base["output_dir"] = run_output_dir(base.get("output_dir"), output_dir)
     config = aw.WorkflowConfig.from_mapping(base)
     if config.objective is not None:
         raise BackendTrainError("this arm has no objective override")
@@ -640,6 +659,7 @@ __all__ = [
     "build_provider",
     "check_row",
     "require_backend",
+    "run_output_dir",
     "train_adapter_backend",
     "u2_counts",
     "workflow_config",

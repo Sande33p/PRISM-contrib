@@ -725,7 +725,8 @@ def test_training_package_imports_lazily():
     assert done.returncode == 0, done.stderr
 
 
-def test_gradients_are_clipped_before_the_step(tmp_path, monkeypatch, manifest, plan):
+@pytest.mark.parametrize("grad_clip", [1e-3, 1e6])
+def test_gradients_are_clipped_before_the_step(tmp_path, monkeypatch, manifest, plan, grad_clip):
     norms = []
     real = red.step_if_active
 
@@ -739,6 +740,19 @@ def test_gradients_are_clipped_before_the_step(tmp_path, monkeypatch, manifest, 
         return real(reduction, optimizer, scheduler)
 
     monkeypatch.setattr(red, "step_if_active", spy)
-    config = make_config(tmp_path, grad_clip=1e-3)
-    aw.train(config, manifest=manifest, plan=plan)
-    assert norms and all(norm <= 1e-3 * (1 + 1e-6) for norm in norms)
+    config = make_config(tmp_path, grad_clip=grad_clip)
+    result = aw.train(config, manifest=manifest, plan=plan)
+    assert norms and all(norm <= grad_clip * (1 + 1e-6) for norm in norms)
+    # Each window logs its pre-clip norm, what clipping did and the norm the optimizer received.
+    stepped = [entry for entry in result.log if entry["stepped"]]
+    assert len(stepped) == len(norms)
+    for entry, received in zip(stepped, norms, strict=True):
+        coef = min(1.0, grad_clip / (entry["grad_norm"] + 1e-6))
+        assert entry["clip_coef"] == pytest.approx(coef, rel=1e-12)
+        assert entry["clipped"] is (grad_clip < 1.0)
+        assert entry["grad_norm_post_clip"] == pytest.approx(received, rel=1e-9)
+        if not entry["clipped"]:
+            assert entry["grad_norm_post_clip"] == entry["grad_norm"]
+    for entry in result.log:
+        if not entry["stepped"]:
+            assert entry["grad_norm"] is entry["clip_coef"] is entry["clipped"] is None

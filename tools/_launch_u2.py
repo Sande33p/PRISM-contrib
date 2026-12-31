@@ -43,6 +43,12 @@ U2_PLAIN_ENV = (
 )
 # The asset pin that may stay unset.
 U2_OPTIONAL_ASSETS = ("PRISM_U2_TOKENIZER_DIGEST",)
+# Opt-in job settings of a U2 run. Like every PRISM_U2_* variable they are forwarded to the
+# job; each rank then applies them after the launcher's shared Hugging Face cache exports,
+# which would otherwise win (transformers 4.x reads TRANSFORMERS_CACHE first).
+U2_HUB_CACHE_ENV = "PRISM_U2_HF_HUB_CACHE"  # becomes HF_HUB_CACHE and TRANSFORMERS_CACHE
+U2_PYTHONPATH_ENV = "PRISM_U2_PYTHONPATH"  # goes in front of PYTHONPATH (an overlay)
+U2_OPT_IN_ENV = (U2_HUB_CACHE_ENV, U2_PYTHONPATH_ENV)
 
 _SAFE_ENV_VALUE = re.compile(r"[^\s\"'`$\\;&|<>(){}*?!#]+")
 
@@ -132,6 +138,28 @@ def u2_env_block(pairs: list[tuple[str, str]]) -> str:
         ]
     )
     return "\n".join(lines) + "\n"
+
+
+def u2_rank_env_block(pairs: list[tuple[str, str]]) -> str:
+    """Return the per-rank exports of the opt-in U2 settings in ``pairs`` ("" when none is set).
+
+    The launcher puts this right after the rank's shared Hugging Face cache exports, so a set
+    ``PRISM_U2_HF_HUB_CACHE`` wins for HF_HUB_CACHE and TRANSFORMERS_CACHE, and a set
+    ``PRISM_U2_PYTHONPATH`` goes in front of PYTHONPATH. The lines refer to the variables the
+    job already exports (values checked by :func:`u2_forwarded_env`) and hold no apostrophe,
+    because the rank block is one single-quoted string.
+    """
+    present = {key for key, _ in pairs}
+    lines = []
+    if U2_HUB_CACHE_ENV in present:
+        lines.append(f'export HF_HUB_CACHE="${U2_HUB_CACHE_ENV}"')
+        lines.append(f'export TRANSFORMERS_CACHE="${U2_HUB_CACHE_ENV}"')
+    if U2_PYTHONPATH_ENV in present:
+        lines.append(f'export PYTHONPATH="${U2_PYTHONPATH_ENV}${{PYTHONPATH:+:$PYTHONPATH}}"')
+    if not lines:
+        return ""
+    used = ", ".join(key for key in U2_OPT_IN_ENV if key in present)
+    return "\n" + "\n".join([f"# --- U2 opt-in settings ({used}) ---", *lines])
 
 
 def u2_data_overrides(pairs: list[tuple[str, str]], existing_keys: set[str]) -> list[str]:

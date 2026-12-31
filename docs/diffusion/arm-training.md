@@ -30,6 +30,10 @@ The regular AR `ZoneATrainer` is unchanged.
 - Logging: only the writer emits `train_log.jsonl` and Zone A `perf.jsonl` events
   (`event=train_window`). Each event uses the completed window as its step. The objective
   uses the summed numerators and effective weights across all ranks, not a mean of rank losses.
+  A window that steps also logs its gradient: `grad_norm` (total norm before clipping, of the
+  cross-rank mean gradient of that objective), `clip_coef` (the factor clipping applied,
+  `min(1, grad_clip / (grad_norm + 1e-6))`), `grad_norm_post_clip` (the norm the optimizer
+  received) and `clipped`. They are None for a window that does not step.
 
 ## Commands
 
