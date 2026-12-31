@@ -272,7 +272,8 @@ def _term_vector(
     )
 
 
-def _global_sums(vector: Tensor, world_size: int, all_reduce: AllReduce | None) -> Tensor:
+def global_sums(vector: Tensor, world_size: int, all_reduce: AllReduce | None) -> Tensor:
+    """Sum a nonnegative FP64 vector of counts or detached metrics across ranks."""
     if all_reduce is None:
         if world_size != 1:
             raise ObjectiveReductionError("world_size > 1 requires an explicit all_reduce")
@@ -417,7 +418,7 @@ def reduce_objective(
     )
     target = _common_device(graph, device)
     vector = _term_vector(terms, tuple(table), target)
-    reduced = _global_sums(vector, world, all_reduce)
+    reduced = global_sums(vector, world, all_reduce)
     return _finish(table, terms, checked_anchor, target, reduced, world)
 
 
@@ -449,7 +450,7 @@ def reduce_objective_ranks(
     world = len(windows)
     results = []
     for terms, vector in zip(rank_terms, vectors, strict=True):
-        reduced = _global_sums(vector, world, lambda _buffer: total.clone())
+        reduced = global_sums(vector, world, lambda _buffer: total.clone())
         results.append(_finish(table, terms, checked_anchor, target, reduced, world))
     return tuple(results)
 
@@ -505,7 +506,7 @@ def window_scales(
         else:
             totals[name] = totals[name] + value
     vector = torch.stack([totals[name] for name in components])
-    reduced = _global_sums(vector, world, all_reduce)
+    reduced = global_sums(vector, world, all_reduce)
     global_counts = dict(zip(components, reduced.detach().to("cpu").tolist(), strict=True))
     scales, active = _scales(table, global_counts, world)
     return WindowScales(

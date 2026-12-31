@@ -1,8 +1,11 @@
 # Arm training workflow (slice 16b)
 
-`src/training/arm_workflow.py` trains one of the three benchmark arms
+The shared [Zone A trainer](../../src/training/trainer_zone_a_new.py) trains one of the three benchmark arms
 (`olmo_pr21_ar`, `u2_native`, `nemotron_diffusion_14b`) from one config, with the same data
 order and the same optimizer budget in every arm. `tools/train_arm.py` is its command line.
+`src.training.arm_workflow` still exports `ArmAdapter` and `ArmTrainer` as aliases for
+`ModelAdapter` and `ModelTrainer`; `run()` and existing checkpoints remain supported.
+The regular AR `ZoneATrainer` is unchanged.
 
 ## What it fixes
 
@@ -24,20 +27,46 @@ order and the same optimizer budget in every arm. `tools/train_arm.py` is its co
   window not run; a partly run window is replayed whole.
 - Resume: arm and backend identity, config digest, plan digest, manifest digest, trainable tensor
   keys and shapes, and the trace (`resume_point`) are verified before any state changes.
+- Logging: only the writer emits `train_log.jsonl` and Zone A `perf.jsonl` events
+  (`event=train_window`). Each event uses the completed window as its step. The objective
+  uses the summed numerators and effective weights across all ranks, not a mean of rank losses.
 
 ## Commands
 
     python tools/train_arm.py run --dry-run --arm u2_native --windows 4 --ranks 2 \
         --accumulation 2 --output-dir /tmp/arm-run
+    python tools/train_arm.py run --accelerate --dry-run --arm olmo_pr21_ar \
+        --windows 4 --ranks 1 --output-dir /tmp/ar-run
     python tools/train_arm.py plan --config configs/arm_training_example.yaml
     python tools/train_arm.py verify-trace --plan /tmp/arm-run/schedule_plan.json \
         --checkpoint /tmp/arm-run/checkpoints/step-000004
 
 A dry run uses CPU toy arms (`src/training/arm_toy.py`) and a synthetic manifest; it needs no
 weights. A real run needs `adapter` and `provider` (`module:callable`, each taking the config),
-the manifest path and its digest. The adapter implements `ArmAdapter`: it collates a
+the manifest path and its digest. The adapter implements `ModelAdapter`: it collates a
 homogeneous microbatch, fixes its corruption plan and counts, and returns component terms
 (numerator and count; a batch-mean loss times its count gives the numerator).
+
+## Using the trainer
+
+```python
+from src.training.trainer_zone_a_new import ModelTrainer, build_plan, load_manifest
+
+manifest = load_manifest(config)
+trainer = ModelTrainer(config, adapter, provider, build_plan(config, manifest),
+                       manifest_digest=manifest.digest)
+result = trainer.train()
+```
+
+By default one process simulates all reference ranks. For an initialized PyTorch process
+group, pass `distributed=True`. Alternatively, `--accelerate` initializes Hugging Face
+Accelerate, or callers can supply an initialized `accelerator=` with their own trackers.
+Use unsharded execution, `mixed_precision="no"` and `gradient_accumulation_steps=1`.
+Accelerate handles backward, clipping, barriers and tracker logging. The adapter owns
+precision and placement, the plan owns accumulation and data assignment, and `GradientSync`
+averages only the trainable gradients once per window. Do not also prepare the model or
+loader with Accelerate. Multi-process runs require one process per configured rank and
+a shared output directory.
 
 ## Production U2 arm (slice 16e)
 
@@ -128,5 +157,4 @@ projector no gradient.
 
 - Structured decoders (`alm_edit`, `scits_forecast`, `dream_expr`) in the U2 and Nemotron arms.
 - Evaluation during training (`eval_every` is part of the matched budget only).
-- A multi-process launcher; the engine takes an `all_reduce` for real data parallelism and
-  simulates every rank in one process otherwise.
+- Tensor/pipeline parallelism and sharded model or optimizer state.

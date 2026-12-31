@@ -11,7 +11,7 @@ What is reused, not copied:
   Its frozen backbone is never wrapped, moved or given an optimizer. What trains is the
   library frontend: the encoders and projectors the config leaves trainable
   (``freeze_encoders``), and optionally the admitted ``U2ContinuousProjector``.
-* The loop is ``arm_workflow.ArmTrainer``: the S6b schedule plan from the frozen split
+* The loop is ``trainer_zone_a_new.ModelTrainer``: the schedule plan from the frozen split
   manifest, the S7 reduction (counts pass, per-microbatch backward, clip, clear inactive
   gradients), the replay trace with one snapshot per rank next to each checkpoint, and the
   verified resume. Data parallelism comes from ``torch.distributed``: ``all_reduce`` for the
@@ -42,7 +42,13 @@ from src.benchmark import plan as bplan
 from src.data import replay_trace as rt
 from src.data.diffusion_batch import IGNORE_INDEX
 from src.training import arm_workflow as aw
-from src.training.reduction import AllReduce, ComponentTerm
+from src.training.reduction import ComponentTerm
+from src.training.trainer_zone_a_new import (
+    BackendTrainError,
+    GradientSync,
+    ModelTrainer,
+    accelerator_runtime,
+)
 
 TEXT = "text"
 CONNECTOR = aw.CONNECTOR_GROUP
@@ -63,11 +69,7 @@ ALLOWED_OPTIONS = frozenset(
         "projector_state",
     }
 )
-_SECTION_KEYS = frozenset({"config", "resume", "until_window"})
-
-
-class BackendTrainError(aw.WorkflowError):
-    """The backend, options, examples or topology cannot support a faithful run."""
+_SECTION_KEYS = frozenset({"config", "resume", "until_window", "use_accelerate"})
 
 
 # --------------------------------------------------------------------------------------------
@@ -75,23 +77,6 @@ class BackendTrainError(aw.WorkflowError):
 # --------------------------------------------------------------------------------------------
 
 CountFn = Callable[[BackendBatch], Mapping[str, float]]
-
-
-def _accelerator_all_reduce(tensor: Tensor, *args: Any, **kwargs: Any) -> Any:
-    """Sum ``tensor`` across ranks, staging a CPU tensor on the accelerator the group needs.
-
-    The XPU (xccl/ccl) and NCCL groups have no CPU backend, so a CPU float64 vector (the
-    objective-reduction counts) is moved to the rank's device, summed, and copied back in place.
-    """
-    if tensor.device.type == "cpu" and dist.get_backend() not in ("gloo", "mpi"):
-        for name in ("xpu", "cuda"):
-            module = getattr(torch, name, None)
-            if module is not None and module.is_available():
-                staged = tensor.to(f"{name}:{module.current_device()}")
-                dist.all_reduce(staged, *args, **kwargs)
-                tensor.copy_(staged.cpu())
-                return None
-    return dist.all_reduce(tensor, *args, **kwargs)
 
 
 def u2_counts(batch: BackendBatch) -> dict[str, float]:
@@ -254,7 +239,7 @@ def _to_device(value: Any, device: torch.device) -> Any:
 
 
 class ModelArmAdapter:
-    """``ArmAdapter`` over a ``UnifiedTransformer`` that holds an adapter-built backend.
+    """``ModelAdapter`` over a ``UnifiedTransformer`` that holds an adapter-built backend.
 
     The backend's own module is frozen and stays where the backend put it. Trainable are the
     frontend projectors (group ``connector``, the connector learning rate), the encoders left
@@ -478,69 +463,6 @@ class ModelArmAdapter:
 
 
 # --------------------------------------------------------------------------------------------
-# Data parallelism over the trainable tensors only
-# --------------------------------------------------------------------------------------------
-
-
-class GradientSync:
-    """Mean the gradients of the trainable tensors over the data-parallel ranks.
-
-    This is DDP's gradient mean restricted to ``params`` (the frozen backbone is not wrapped
-    and no hook is placed on it), done once per window after the last backward, which is what
-    DDP with ``no_sync`` over the accumulation steps does. A rank that never reached a tensor
-    contributes zeros; a tensor no rank reached keeps ``grad = None`` so the optimizer skips
-    it as it would single-process. ``broadcast_initial`` copies rank 0's values to the others.
-    """
-
-    def __init__(
-        self,
-        params: Sequence[nn.Parameter],
-        *,
-        world_size: int,
-        all_reduce: Callable[[Tensor], Any] | None = None,
-        broadcast: Callable[[Tensor, int], Any] | None = None,
-    ) -> None:
-        self.params = [p for p in params if p.requires_grad]
-        if not self.params:
-            raise BackendTrainError("no trainable parameter to synchronize")
-        self.world_size = world_size
-        self._all_reduce = all_reduce or dist.all_reduce
-        self._broadcast = broadcast or (lambda tensor, src: dist.broadcast(tensor, src))
-        dtype = torch.float32
-        for parameter in self.params:
-            dtype = torch.promote_types(dtype, parameter.dtype)
-        self.dtype = dtype
-        self.device = self.params[0].device
-        self.sizes = [p.numel() for p in self.params]
-
-    def broadcast_initial(self) -> None:
-        """Make every rank start from rank 0's trainable values."""
-        with torch.no_grad():
-            for parameter in self.params:
-                self._broadcast(parameter.data, 0)
-
-    def __call__(self) -> None:
-        """All-reduce and average the gradients; every rank must call it in each window."""
-        total = sum(self.sizes)
-        buffer = torch.zeros(total + len(self.params), dtype=self.dtype, device=self.device)
-        offset = 0
-        for index, (parameter, size) in enumerate(zip(self.params, self.sizes, strict=True)):
-            if parameter.grad is not None:
-                buffer[offset : offset + size] = parameter.grad.detach().reshape(-1).to(self.dtype)
-                buffer[total + index] = 1.0
-            offset += size
-        self._all_reduce(buffer)
-        offset = 0
-        for index, (parameter, size) in enumerate(zip(self.params, self.sizes, strict=True)):
-            if float(buffer[total + index]) == 0.0:
-                parameter.grad = None
-            else:
-                mean = buffer[offset : offset + size] / float(self.world_size)
-                parameter.grad = mean.reshape(parameter.shape).to(parameter.dtype)
-            offset += size
-
-
-# --------------------------------------------------------------------------------------------
 # Configuration
 # --------------------------------------------------------------------------------------------
 
@@ -639,11 +561,6 @@ def _u2_projector(config: aw.WorkflowConfig, device: torch.device) -> nn.Module 
     return ua._projector(config, options).to(device)
 
 
-def _barrier() -> None:
-    if dist.is_available() and dist.is_initialized():
-        dist.barrier()
-
-
 def train_adapter_backend(
     cfg: Any,
     model_config: Any,
@@ -660,67 +577,56 @@ def train_adapter_backend(
     """Train the configured backend over the schedule plan; return this rank's result.
 
     ``model`` and ``count_fn`` are for tests (a prebuilt model; a counts function for a
-    backend without one). Under ``world_size > 1`` the process group must already exist.
+    backend without one). Multi-process runs use either Accelerate or an existing group.
     """
     name = model_config.backend
     arm = require_backend(name)
     section = cfg.get(SECTION) if hasattr(cfg, "get") else None
-    config, controls = workflow_config(
-        section, arm=arm, seed=seed, world_size=world_size, output_dir=output_dir
-    )
-    if world_size > 1 and not (dist.is_available() and dist.is_initialized()):
-        raise BackendTrainError(
-            "world size > 1 needs an initialized process group (launch with USE_NATIVE_DDP=1)"
-        )
+    use_accelerate = section.get("use_accelerate", False) if section is not None else False
+    if type(use_accelerate) is not bool:
+        raise BackendTrainError("u2_train.use_accelerate must be a boolean")
+    if use_accelerate and dist.is_available() and dist.is_initialized():
+        raise BackendTrainError("use Accelerate or native distributed setup, not both")
     count = count_fn or _COUNTERS.get(name)
     if count is None:
         raise BackendTrainError(f"no counts function for backend {name!r}")
-    torch_device = torch.device(device)
-    manifest = aw.load_manifest(config)
-    plan = aw.build_plan(config, manifest, mixture=aw._text_route_mixture(config))
-    if model is None:
-        model = build_model(model_config, torch_device)
-    adapter = ModelArmAdapter(
-        model, arm=arm, count_fn=count, u2_projector=_u2_projector(config, torch_device)
-    )
-    provider = build_provider(config)
-    simulated = bool(controls.get("simulated")) or world_size == 1
-    kwargs: dict[str, Any] = {}
-    if not simulated:
-        sync = GradientSync(
-            [p for params in adapter.trainable_groups().values() for p in params],
-            world_size=world_size,
+    with accelerator_runtime(enabled=use_accelerate, cpu=str(device) == "cpu") as accelerator:
+        if accelerator is not None:
+            topology = accelerator.process_index, accelerator.num_processes
+            if world_size > 1 and (rank, world_size) != topology:
+                raise BackendTrainError("Accelerate ranks do not match the launch topology")
+            rank, world_size = topology
+            device = accelerator.device
+        config, controls = workflow_config(
+            section, arm=arm, seed=seed, world_size=world_size, output_dir=output_dir
         )
-        sync.broadcast_initial()
-        reduce: AllReduce = _accelerator_all_reduce
-        kwargs.update(
-            local_ranks=[rank],
-            all_reduce=reduce,
-            grad_sync=sync,
-            writes_state=rank == 0,
-            barrier=_barrier,
+        if world_size > 1 and not (dist.is_available() and dist.is_initialized()):
+            raise BackendTrainError(
+                "world size > 1 needs an initialized process group (launch with USE_NATIVE_DDP=1)"
+            )
+        torch_device = torch.device(device)
+        manifest = aw.load_manifest(config)
+        plan = aw.build_plan(config, manifest, mixture=aw._text_route_mixture(config))
+        if model is None:
+            model = build_model(model_config, torch_device)
+        adapter = ModelArmAdapter(
+            model, arm=arm, count_fn=count, u2_projector=_u2_projector(config, torch_device)
         )
-    trainer = aw.ArmTrainer(
-        config, adapter, provider, plan, manifest_digest=manifest.digest, **kwargs
-    )
-    resume = controls.get("resume")
-    if resume:
-        trainer.resume(resume)
-    until = controls.get("until_window")
-    result = trainer.run(stop=stop, until_window=until)
+        trainer = ModelTrainer(
+            config,
+            adapter,
+            build_provider(config),
+            plan,
+            manifest_digest=manifest.digest,
+            distributed=world_size > 1,
+            accelerator=accelerator,
+        )
+        resume = controls.get("resume")
+        if resume:
+            trainer.resume(resume)
+        result = trainer.train(stop=stop, until_window=controls.get("until_window"))
     if rank == 0:
-        print(
-            aw.canonical_json(
-                {
-                    "run_id": result.run_id,
-                    "next_window": result.next_window,
-                    "stepped_windows": result.stepped_windows,
-                    "plan_digest": result.plan_digest,
-                    "checkpoints": result.checkpoints,
-                }
-            ),
-            flush=True,
-        )
+        print(result.summary_json(), flush=True)
     return result
 
 

@@ -30,7 +30,7 @@ def test_config_parses_as_a_workflow_config():
     assert list(streams) == ["kegg_qa"]
     kegg_options = streams["kegg_qa"]
     assert set(kegg_options) <= kegg.OPTION_KEYS | {"root"} | {"trace_dir"}
-    assert kegg_options["answer_style"] == "reasoning_answer"
+    assert kegg_options["answer_style"] == "answer_only"
     assert 2 * kegg_options["max_dna_length"] < kegg.U2_POSITIONS
     assert aw.WorkflowConfig.from_mapping(config.to_dict()) == config
 

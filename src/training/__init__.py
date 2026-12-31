@@ -16,9 +16,13 @@ if TYPE_CHECKING:
     )
     from .trainer_native import train_native_ddp
     from .trainer_zone_a import ZoneATrainer
+    from .trainer_zone_a_new import GradientSync, ModelAdapter, ModelTrainer
 
 __all__ = [
     "ZoneATrainer",
+    "ModelAdapter",
+    "ModelTrainer",
+    "GradientSync",
     "train_native_ddp",
     "setup_distributed",
     "wrap_model_distributed",
@@ -39,6 +43,10 @@ def __getattr__(name):
         from .trainer_zone_a import ZoneATrainer
 
         return ZoneATrainer
+    if name in ("ModelAdapter", "ModelTrainer", "GradientSync"):
+        from . import trainer_zone_a_new
+
+        return getattr(trainer_zone_a_new, name)
     if name == "train_native_ddp":
         from .trainer_native import train_native_ddp
 

@@ -359,6 +359,9 @@ def _launch(out, **extra):
 def test_two_gloo_ranks_train_checkpoint_and_resume(tmp_path):
     whole = tmp_path / "whole"
     assert _launch(whole) == {0: 3, 1: 3}
+    metrics = [json.loads(row) for row in (whole / "perf.jsonl").read_text().splitlines()]
+    assert [row["step"] for row in metrics] == [1, 2, 3]
+    assert all(row["global_batch_size"] == 2 and row["loss"] > 0 for row in metrics)
     step = whole / "checkpoints" / "step-000003"
     assert {p.name for p in step.iterdir()} >= {"state.pt", "trace_rank0.json", "trace_rank1.json"}
 
@@ -377,6 +380,8 @@ def test_cpu_reduction_vector_is_staged_on_the_accelerator_when_the_group_has_no
     monkeypatch,
 ):
     import types
+
+    from src.training import trainer_zone_a_new as tz
 
     calls = []
 
@@ -405,14 +410,14 @@ def test_cpu_reduction_vector_is_staged_on_the_accelerator_when_the_group_has_no
     monkeypatch.setattr(torch, "xpu", types.SimpleNamespace(**vars(FakeXpu)), raising=False)
     monkeypatch.setattr(torch.Tensor, "to", fake_to)
     vector = torch.tensor([1.0, 2.0], dtype=torch.float64)
-    bt._accelerator_all_reduce(vector)
+    tz._accelerator_all_reduce(vector)
     assert calls == ["cpu"]  # the fake stage is a CPU clone, so the call ran once
     assert vector.tolist() == [2.0, 4.0]
 
     calls.clear()
     monkeypatch.setattr(dist, "get_backend", lambda *a, **k: "gloo")
     vector = torch.tensor([1.0], dtype=torch.float64)
-    bt._accelerator_all_reduce(vector)
+    tz._accelerator_all_reduce(vector)
     assert vector.tolist() == [2.0]
 
 

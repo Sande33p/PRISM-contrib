@@ -43,7 +43,7 @@ options:
       root: ${PRISM_KEGG_ROOT}
       dna_tokenizer: ${PRISM_KEGG_DNA_TOKENIZER}
       max_dna_length: 128
-      answer_style: reasoning_answer
+      answer_style: answer_only
       max_chars: 1200
       seed: 0
       shuffle_buffer: 1000

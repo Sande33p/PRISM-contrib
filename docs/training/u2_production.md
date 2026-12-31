@@ -198,10 +198,12 @@ python tools/launch_aurora_unified.py --storage u2 --design PRISM-U2-PRODUCTION-
 
 `max_dna_length` is 128: each span is exactly 128 NT tokens, so the two spans take 256 of the
 768 positions and 512 remain for text. DNA longer than that is truncated, not skipped. Rows
-are skipped only for text reasons (`max_chars` 1200, a reserved marker, malformed); the repo
-cannot say what fraction that is for the real shards, so read the `skipped` count in the
-`u2_stream_kegg_qa_rank<r>.jsonl` files after the run, and switch to `answer_only` if it is
-high. BioReason's 1024 per span cannot be used here (2048 > 768). A real submission still
+are skipped only for text reasons (`max_chars` 1200, a reserved marker, malformed). The smoke
+uses `answer_only`: with the reasoning, every KEGG row read on Aurora (1,159 rows) was 2,023 to
+5,249 characters, so `reasoning_answer` skipped them all; question plus answer fits 1,200
+characters for about 86% of rows. Read the `skipped` count in the
+`u2_stream_kegg_qa_rank<r>.jsonl` files after a run (smoke11 skipped about 15 rows against 120
+used). BioReason's 1024 per span cannot be used here (2048 > 768). A real submission still
 needs the approvals listed at the end of this document.
 
 ### Run config for every production design
