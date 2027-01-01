@@ -509,6 +509,8 @@ def test_scits_factories_check_options_and_default_to_a_finite_stream(tmp_path):
     assert dataset.multi_ds.resampled is False
     assert dataset.ts_variates == scits.DEFAULT_TS_VARIATES
     assert dataset.max_consecutive_skips == scits.DEFAULT_MAX_CONSECUTIVE_SKIPS
+    # no pooling by default: the history cap is max_steps, the most recent steps
+    assert dataset.pooling is None and dataset._ts_history_cap == scits.DEFAULT_MAX_STEPS
     for bad in (
         {"ts_variates": 0},
         {"max_steps": 0},
@@ -520,6 +522,223 @@ def test_scits_factories_check_options_and_default_to_a_finite_stream(tmp_path):
         with pytest.raises(ValueError):
             scits.factories_from_options({"root": str(root), **bad}, ranks=2)
     assert {"ts_variates", "partition", "max_consecutive_skips"} <= scits.OPTION_KEYS
+
+
+# --- SciTS pooling: the whole history in at most max_steps rows ---------------------------
+
+
+def _bins(steps, rows):
+    """Torch's adaptive pooling bins: row ``i`` covers ``[floor(i*T/N), ceil((i+1)*T/N))``."""
+    return [(i * steps // rows, -(-(i + 1) * steps // rows)) for i in range(rows)]
+
+
+def _pooled(values, rows, reduce=np.mean):
+    """Reference pooling in float64 over ``_bins``, returned as float32 ``[rows, C]``."""
+    values = np.asarray(values, dtype=np.float64)
+    bins = _bins(values.shape[0], rows)
+    return torch.from_numpy(np.stack([reduce(values[a:b], axis=0) for a, b in bins])).float()
+
+
+def test_scits_pooling_summarizes_the_whole_history_in_max_steps_rows():
+    steps, rows = 1000, 16
+    long = _sample(3, steps=steps)
+    dataset = _scits([long, _sample(4, steps=rows)], max_steps=rows, pooling="mean")
+    pooled, short = list(dataset)
+    series = _input(pooled)[0]
+    assert series.shape == (rows, scits.DEFAULT_TS_VARIATES) and series.dtype == torch.float32
+    # every step is in a bin: the first row starts at step 0 and the last ends at the last step
+    assert _bins(steps, rows)[0][0] == 0 and _bins(steps, rows)[-1][1] == steps
+    expected = _pooled(long["time_series"], rows)
+    assert torch.allclose(series[:, :2], expected, rtol=1e-6, atol=0)
+    assert series[0, 0] < series[-1, 0]  # the rows keep the time order
+    assert not series[:, 2:].any()  # zero channels pool to zero
+    # A series of at most max_steps steps keeps one row per step, as without pooling.
+    (plain,) = list(_scits([_sample(4, steps=rows)], max_steps=rows))
+    assert torch.equal(_input(short), _input(plain))
+    assert dict(dataset.adjusted) == {"pooled": 1, "pooled_steps": steps}
+    assert not dataset.skipped
+
+
+def test_scits_pooling_keeps_max_history_steps_and_counts_the_rest():
+    long = _sample(5, steps=100)
+    dataset = _scits([long], max_steps=16, pooling="mean", max_history=64)
+    assert dataset._ts_history_cap == 64  # the wrapper's own cap keeps the most recent 64 steps
+    (row,) = list(dataset)
+    expected = _pooled(long["time_series"][-64:], 16)
+    assert torch.allclose(_input(row)[0, :, :2], expected, rtol=1e-6, atol=0)
+    assert dict(dataset.adjusted) == {
+        "truncated": 1,
+        "truncated_steps": 100 - 64,
+        "pooled": 1,
+        "pooled_steps": 64,
+    }
+    # With no history cap the whole stored series is pooled.
+    whole = _scits([long], max_steps=16, pooling="mean", max_history=None)
+    (row,) = list(whole)
+    assert torch.allclose(_input(row)[0, :, :2], _pooled(long["time_series"], 16), rtol=1e-6)
+    assert dict(whole.adjusted) == {"pooled": 1, "pooled_steps": 100}
+
+
+def test_scits_pooling_default_history_is_pr21s_ts_max_history():
+    from src.config import ModelConfig
+    from src.encoders.time_series import TimeSeriesEncoder
+
+    assert scits.DEFAULT_MAX_HISTORY == TimeSeriesEncoder.INTERN_S2_397B_MAX_HISTORY == 300_000
+    assert ModelConfig.__dataclass_fields__["ts_max_history"].default == scits.DEFAULT_MAX_HISTORY
+    dataset = _scits([], pooling="max")
+    assert dataset.max_history == dataset._ts_history_cap == scits.DEFAULT_MAX_HISTORY
+    # without pooling max_history is not read: the cap stays max_steps
+    plain = _scits([], max_steps=32, max_history=1000)
+    assert plain.max_history is None and plain._ts_history_cap == 32
+
+
+def test_scits_max_pooling_keeps_a_short_spike():
+    series = np.zeros((400, 1), np.float32)
+    series[201, 0] = 50.0
+    sample = {**_sample(0), "time_series": series}
+    (mean_row,) = list(_scits([sample], max_steps=8, pooling="mean"))
+    (max_row,) = list(_scits([sample], max_steps=8, pooling="max"))
+    # 400 steps in 8 rows: bins of 50 steps, and step 201 falls in bin 4 (steps 200 to 249)
+    assert _input(max_row)[0, :, 0].tolist() == [0, 0, 0, 0, 50, 0, 0, 0]
+    assert _input(mean_row)[0, :, 0].tolist() == [0, 0, 0, 0, 1, 0, 0, 0]
+    reference = _pooled(series, 8, reduce=np.max)
+    assert torch.equal(_input(max_row)[0, :, :1], reference)
+
+
+def test_scits_pool_series_guards_and_precision():
+    series = torch.arange(12, dtype=torch.float32).reshape(6, 2)
+    assert scits.pool_series(series, 6, "mean") is series  # nothing to pool
+    assert scits.pool_series(series, 3, "mean").tolist() == [[1, 2], [5, 6], [9, 10]]
+    assert scits.pool_series(series, 3, "max").tolist() == [[2, 3], [6, 7], [10, 11]]
+    # bins of 7 steps in 3 rows share a step: [0, 3), [2, 5), [4, 7)
+    seven = torch.arange(7, dtype=torch.float32).reshape(7, 1)
+    assert scits.pool_series(seven, 3, "mean")[:, 0].tolist() == [1, 3, 5]
+    # the mean of a long bin of large float32 values does not overflow
+    big = torch.full((4096, 1), 3.0e38)
+    assert torch.equal(scits.pool_series(big, 2, "mean"), torch.full((2, 1), 3.0e38))
+    for args, match in (
+        ((series, 2, "median"), "pooling must be one of"),
+        ((series, 0, "mean"), "rows must be a positive integer"),
+        ((series[:, 0], 2, "mean"), r"\[T, C\] series"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            scits.pool_series(*args)
+
+
+def test_scits_pooled_rows_fit_the_u2_linear_encoder():
+    from src.encoders.time_series import TimeSeriesEncoder
+    from src.frontend.shared import instance_rows_for
+
+    group = yaml.safe_load((REPO_ROOT / "src/conf/model/u2_native_omnimodal.yaml").read_text())
+    encoder = TimeSeriesEncoder(
+        encoder_type="linear",
+        num_vars=group["ts_variates"],
+        d_ts=8,
+        max_ts_length=group["max_ts_length"],
+    )
+    samples = [_sample(1), {**_sample(2), "time_series": np.ones((5000, 23), np.float32)}]
+    dataset = _scits(samples, pooling="mean")
+    steps = []
+    for row in dataset:
+        series = _input(row)
+        assert encoder(series).shape == (1, series.shape[1], 8)
+        assert instance_rows_for(series.shape[1], encoder.tokens_per_instance()) == series.shape[1]
+        steps.append(series.shape[1])
+    assert steps == [8, scits.DEFAULT_MAX_STEPS]
+    assert dict(dataset.adjusted) == {"pooled": 1, "pooled_steps": 5000, "channels_cut": 1}
+
+
+def test_scits_pooled_stream_replays_and_logs_its_counters(tmp_path):
+    samples = [_sample(0, steps=300), _sample(1, steps=8), _sample(2, steps=200)]
+
+    def stream(name):
+        return ms.ModalityU2Stream(
+            task="scits_qa",
+            label=scits.LABEL,
+            factories={0: lambda: _scits(samples, pooling="mean")},
+            ranks=1,
+            trace_dir=tmp_path / name,
+        )
+
+    first = stream("one")
+    rows = [first.load(_record(window, 0, "scits_qa")) for window in range(3)]
+    assert [_input(r).shape[1] for r in rows] == [128, 8, 128]
+    assert first.adjusted_counts() == {"pooled": 2, "pooled_steps": 300 + 200}
+    path = tmp_path / "one" / "u2_stream_scits_qa_rank0.jsonl"
+    logged = [json.loads(line).get("adjusted") for line in path.read_text().splitlines()]
+    assert logged == [
+        {"pooled": 1, "pooled_steps": 300},
+        {"pooled": 1, "pooled_steps": 300},
+        {"pooled": 2, "pooled_steps": 500},
+    ]
+    # A second reader yields the same rows byte for byte, so replay and fingerprints hold.
+    second = stream("two")
+    again = [second.load(_record(window, 0, "scits_qa")) for window in range(3)]
+    assert [ms.row_fingerprint(r) for r in again] == [ms.row_fingerprint(r) for r in rows]
+    # Pooled rows differ from the most-recent-steps rows only for the long series.
+    plain = [ms.row_fingerprint(r) for r in _scits(samples)]
+    pooled = [ms.row_fingerprint(r) for r in rows]
+    assert [a == b for a, b in zip(plain, pooled, strict=True)] == [False, True, False]
+
+
+def test_scits_pooling_options_are_checked(tmp_path):
+    root = tmp_path / "scits"
+    (root / "text" / "shards").mkdir(parents=True)
+    assert {"pooling", "max_history"} <= scits.OPTION_KEYS
+    factories = scits.factories_from_options(
+        {"root": str(root), "pooling": "mean", "max_history": 1000}, ranks=2
+    )
+    assert sorted(factories) == [0, 1]
+    for bad, match in (
+        ({"pooling": "median"}, "pooling must be null or one of"),
+        ({"pooling": "mean", "max_steps": None}, "pooling needs max_steps"),
+        ({"pooling": "mean", "max_history": 64}, r"max_history \(64\) must be at least"),
+        ({"pooling": "max", "max_history": 0}, "max_history must be a positive integer"),
+        ({"max_history": 1000}, "read only with pooling"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            scits.factories_from_options({"root": str(root), **bad}, ranks=2)
+    # The options parser of the streams accepts the two keys (and still refuses unknown ones).
+    ms._check_keys("scits_qa", {"pooling": "mean", "max_history": 1000}, scits.OPTION_KEYS)
+    with pytest.raises(ValueError, match="unknown native_streams.scits_qa options"):
+        ms._check_keys("scits_qa", {"pool": "mean"}, scits.OPTION_KEYS)
+
+
+def test_scits_pooling_is_a_one_line_opt_in_for_the_run_configs(tmp_path, monkeypatch):
+    """``pooling: mean`` added to the SciTS options of either run config is accepted."""
+    root = tmp_path / "scits"
+    (root / "text" / "shards").mkdir(parents=True)
+    monkeypatch.setenv("PRISM_SCITS_ROOT", str(root))
+    for name in ("u2_combined_smoke", "u2_production_train"):
+        data = yaml.safe_load((REPO_ROOT / "configs" / f"{name}.yaml").read_text())
+        options = {**data["options"]["native_streams"]["scits_qa"], "pooling": "mean"}
+        assert set(options) <= scits.OPTION_KEYS
+        factories = scits.factories_from_options(options, ranks=6)
+        assert sorted(factories) == list(range(6))
+
+
+def test_scits_local_shards_pool_long_multichannel_rows(tmp_path):
+    pytest.importorskip("webdataset")
+    shards = [
+        _rows("a", 4, steps=8, channels=1),
+        _rows("b", 2, steps=300, channels=1) + _rows("c", 2, steps=300, channels=12),
+    ]
+    root = _scits_dir(tmp_path, shards)
+    dataset = scits.ScitsU2Dataset(
+        local_shards_dir=str(root),
+        rank=1,
+        world_size=2,
+        max_steps=16,
+        pooling="mean",
+        shuffle_buffer=2,
+    )
+    rows = {r["answer"]: _input(r) for r in dataset}
+    assert sorted(rows) == ["a b0", "a b1", "a c0", "a c1"]
+    assert all(series.shape == (1, 16, scits.DEFAULT_TS_VARIATES) for series in rows.values())
+    stored = shards[1][3][1]  # c1: 300 steps, 12 channels, pooled over all 300 steps
+    assert torch.allclose(rows["a c1"][0], _pooled(stored[:, :10], 16), rtol=1e-6, atol=0)
+    assert dataset.adjusted == Counter(pooled=4, pooled_steps=4 * 300, channels_cut=2)
+    assert not dataset.skipped
 
 
 # --- KEGG ------------------------------------------------------------------------------

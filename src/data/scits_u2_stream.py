@@ -10,15 +10,26 @@ as a raw modality input, float32 ``[1, T, C]`` (a one-element batch) that
 the autoregressive transform emits are not part of a text-route row and are dropped.
 
 A series is never skipped for its shape; it is fitted to the linear time-series encoder of
-``u2_native_omnimodal``, which emits one observation row per step:
+``u2_native_omnimodal``, which emits one observation row per row of the series:
 
-* steps: the wrapper's history cap keeps only the most recent ``max_steps`` steps. Each kept
-  step takes one of U2's 768 positions, which the observation rows and the text tokens share,
-  so the cap is small (default 128, leaving 640 positions for the text) and must not exceed
-  the model's ``max_ts_length``. This is not what PR #21 does: its Intern-S2-397B encoder reads
-  up to ``ts_max_history`` (300,000) steps and pools them into patches, so it sees a long
-  series whole, while this cap drops all but the last ``max_steps`` steps of it. The dropped
-  steps are counted (``truncated_steps``) so a run can be checked for how much it lost;
+* steps: each row takes one of U2's 768 positions, which the observation rows and the text
+  tokens share, so a series gets at most ``max_steps`` rows (default 128, leaving 640
+  positions for the text; it must not exceed the model's ``max_ts_length``). ``pooling`` sets
+  how a longer series fits:
+
+  - ``pooling: null`` (the default): the wrapper's history cap keeps only the most recent
+    ``max_steps`` steps, one row each. This is not what PR #21 does: its Intern-S2-397B
+    encoder reads up to ``ts_max_history`` (300,000) steps and pools them into patches, so it
+    sees a long series whole, while this cap drops all but the last ``max_steps`` steps;
+  - ``pooling: mean`` (or ``max``): the history cap keeps the most recent ``max_history``
+    steps (default 300,000, PR #21's ``ts_max_history``), and a series with more steps than
+    ``max_steps`` is pooled over time into exactly ``max_steps`` rows (``pool_series``: the
+    adaptive pooling bins PR #21 uses to pool its encoder's tokens). Each row then averages
+    (or takes the largest value of) one stretch of the whole kept history, in time order. A
+    shorter series keeps one row per step, as with ``pooling: null``.
+
+  The steps the history cap drops are counted (``truncated_steps``) so a run can be checked
+  for how much it lost;
 * channels: that linear encoder reads exactly ``ts_variates`` channels (10, PR #21's value). A
   narrower series gets zero channels, as PR #21's encoder pads a batch to its widest series; a
   wider one keeps its first ``ts_variates`` channels, as PRISM's variate cap does
@@ -27,8 +38,10 @@ A series is never skipped for its shape; it is fitted to the linear time-series 
 * NaN and infinite values become zero, as PR #21's encoder makes them.
 
 ``adjusted`` counts the yielded rows whose series changed (``truncated``, ``channels_cut``,
-``nonfinite``) and the total of steps the history cap dropped (``truncated_steps``); the U2
-stream logs these counters in each fingerprint entry. A row is skipped, and counted in
+``nonfinite``, ``pooled``), the total of steps the history cap dropped (``truncated_steps``)
+and the total of kept steps that pooled series summarize (``pooled_steps``; divided by
+``pooled`` times ``max_steps`` it is the mean number of steps per row); the U2 stream logs
+these counters in each fingerprint entry. A row is skipped, and counted in
 ``skipped``, when the caption has no ``Answer:`` delimiter or no answer text (``no_answer``),
 when the text is longer than ``max_chars`` characters (``too_long_text``), when the text holds
 a reserved U2 marker (``marker``), or when the wrapper cannot decode the sample (``invalid``).
@@ -77,9 +90,11 @@ OPTION_KEYS = frozenset(
         "shuffle_buffer",
         "partition",
         "max_consecutive_skips",
+        "pooling",
+        "max_history",
     }
 )
-# One U2 position per kept step: 128 leaves 640 of the 768 positions for the text tokens.
+# One U2 position per row: 128 leaves 640 of the 768 positions for the text tokens.
 DEFAULT_MAX_STEPS = 128
 DEFAULT_MAX_CHARS = 1200
 # model.ts_variates of u2_native_omnimodal (PR #21's 10): the linear encoder's input channels.
@@ -87,6 +102,10 @@ DEFAULT_TS_VARIATES = 10
 DEFAULT_SHUFFLE_BUFFER = 32768
 DEFAULT_MAX_CONSECUTIVE_SKIPS = 10_000
 PARTITIONS = ("shards", "samples")
+POOLING_MODES = ("mean", "max")
+# The most recent steps a pooled series keeps: PR #21's ts_max_history (src/config.py), the
+# value of TimeSeriesEncoder.INTERN_S2_397B_MAX_HISTORY (a test keeps them equal).
+DEFAULT_MAX_HISTORY = 300_000
 ANSWER_DELIMITER = ModalityAwareWebDatasetWrapper._QA_ANSWER_DELIM
 
 
@@ -157,6 +176,33 @@ def fit_series(series: torch.Tensor, channels: int | None) -> tuple[torch.Tensor
     return series.clone(memory_format=torch.contiguous_format), changes
 
 
+def pool_series(series: torch.Tensor, rows: int, mode: str) -> torch.Tensor:
+    """Pool a float32 ``[T, C]`` series over time into ``rows`` rows, in time order.
+
+    The bins are those of torch's adaptive pooling, which PR #21 uses to pool its encoder's
+    tokens (``TimeSeriesEncoder._pad_intern_s2_tokens``): row ``i`` covers steps
+    ``floor(i * T / rows)`` up to ``ceil((i + 1) * T / rows)`` (exclusive), so every step is in
+    a bin and two neighbours share at most one step. ``mean`` averages each bin in float64 (a
+    long bin of large values cannot overflow) and returns float32; ``max`` keeps each bin's
+    largest value. A series of at most ``rows`` steps is returned unchanged. Each channel is
+    pooled on its own, so zero channels stay zero.
+    """
+    check_positive("rows", rows)
+    if mode not in POOLING_MODES:
+        raise ValueError(f"pooling must be one of {POOLING_MODES}, got {mode!r}")
+    if series.dim() != 2:
+        raise ValueError(f"pool_series expects a [T, C] series, got shape {tuple(series.shape)}")
+    if int(series.shape[0]) <= rows:
+        return series
+    # [T, C] -> [1, C, T], contiguous so the pooling kernel sums every bin in time order.
+    values = series.t().contiguous().unsqueeze(0)
+    if mode == "mean":
+        pooled = torch.nn.functional.adaptive_avg_pool1d(values.double(), rows).float()
+    else:
+        pooled = torch.nn.AdaptiveMaxPool1d(rows)(values)
+    return pooled.squeeze(0).t().contiguous()
+
+
 def check_options(
     *,
     max_steps: Any,
@@ -166,6 +212,8 @@ def check_options(
     shuffle_buffer: Any,
     partition: Any,
     max_consecutive_skips: Any,
+    pooling: Any,
+    max_history: Any,
 ) -> None:
     """Raise ``ValueError`` on a stream option the reader cannot use."""
     check_positive("max_steps", max_steps, allow_none=True)
@@ -173,6 +221,7 @@ def check_options(
     check_positive("ts_variates", ts_variates, allow_none=True)
     check_positive("shuffle_buffer", shuffle_buffer)
     check_positive("max_consecutive_skips", max_consecutive_skips)
+    check_positive("max_history", max_history, allow_none=True)
     if type(resampled) is not bool:
         raise ValueError("resampled must be a bool")
     if partition not in PARTITIONS:
@@ -181,6 +230,16 @@ def check_options(
         raise ValueError(
             "partition samples needs resampled: false; resampled shard draws differ per "
             "rank, so a sample stride would not split them"
+        )
+    if pooling is None:
+        return
+    if pooling not in POOLING_MODES:
+        raise ValueError(f"pooling must be null or one of {POOLING_MODES}, got {pooling!r}")
+    if max_steps is None:
+        raise ValueError("pooling needs max_steps, the number of rows a pooled series gets")
+    if max_history is not None and max_history < max_steps:
+        raise ValueError(
+            f"max_history ({max_history}) must be at least max_steps ({max_steps}) with pooling"
         )
 
 
@@ -200,9 +259,14 @@ class ScitsU2Dataset(ModalityAwareWebDatasetWrapper):
         shuffle_buffer: int = DEFAULT_SHUFFLE_BUFFER,
         partition: str = "shards",
         max_consecutive_skips: int = DEFAULT_MAX_CONSECUTIVE_SKIPS,
+        pooling: str | None = None,
+        max_history: int | None = DEFAULT_MAX_HISTORY,
         inner: Iterable[Mapping[str, Any]] | None = None,
     ) -> None:
-        """Build the reader; ``inner`` replaces the shard pipeline with a sample iterable."""
+        """Build the reader; ``inner`` replaces the shard pipeline with a sample iterable.
+
+        ``max_history`` is read only with ``pooling`` (``mean`` or ``max``).
+        """
         check_options(
             max_steps=max_steps,
             max_chars=max_chars,
@@ -211,6 +275,8 @@ class ScitsU2Dataset(ModalityAwareWebDatasetWrapper):
             shuffle_buffer=shuffle_buffer,
             partition=partition,
             max_consecutive_skips=max_consecutive_skips,
+            pooling=pooling,
+            max_history=max_history,
         )
         check_positive("world_size", world_size)
         if type(rank) is not int or not 0 <= rank < world_size:
@@ -221,6 +287,8 @@ class ScitsU2Dataset(ModalityAwareWebDatasetWrapper):
         self.max_chars = max_chars
         self.ts_variates = ts_variates
         self.max_consecutive_skips = max_consecutive_skips
+        self.pooling = pooling
+        self.max_history = max_history if pooling is not None else None
         self.skipped: Counter[str] = Counter()
         self.adjusted: Counter[str] = Counter()
         self._inner = inner
@@ -247,11 +315,12 @@ class ScitsU2Dataset(ModalityAwareWebDatasetWrapper):
                     resampled=resampled,
                     shuffle_buffer=shuffle_buffer,
                 )
-        # The wrapper's history cap: transform_sample keeps the most recent max_steps steps.
-        # PR #21 sets this cap to ts_max_history (300,000) for an encoder that pools a long
-        # history into patches; here every kept step is a U2 position, so the cap is far lower
-        # and drops most of a long series (counted as truncated_steps).
-        self._ts_history_cap = max_steps
+        # The wrapper's history cap: transform_sample keeps the most recent steps. Without
+        # pooling every kept step is a U2 position, so the cap is max_steps and drops most of a
+        # long series (counted as truncated_steps). With pooling the cap is max_history (PR #21's
+        # ts_max_history for an encoder that pools a long history into patches), and _row pools
+        # the kept steps into at most max_steps rows.
+        self._ts_history_cap = self.max_history if pooling is not None else max_steps
 
     def transform_sample(self, sample: dict[str, Any]) -> dict[str, Any] | None:
         out = super().transform_sample(sample)
@@ -291,9 +360,14 @@ class ScitsU2Dataset(ModalityAwareWebDatasetWrapper):
             self.skipped["too_long_text"] += 1
             return None
         series, changes = fit_series(series, self.ts_variates)
-        if stored_steps is not None and stored_steps > series.shape[0]:
+        kept = int(series.shape[0])
+        if stored_steps is not None and stored_steps > kept:
             changes.append("truncated")
-            self.adjusted["truncated_steps"] += stored_steps - int(series.shape[0])
+            self.adjusted["truncated_steps"] += stored_steps - kept
+        if self.pooling is not None and self.max_steps is not None and kept > self.max_steps:
+            series = pool_series(series, self.max_steps, self.pooling)
+            changes.append("pooled")
+            self.adjusted["pooled_steps"] += kept
         self.adjusted.update(changes)
         return {
             "system": None,
@@ -347,9 +421,16 @@ def factories_from_options(
         "max_consecutive_skips": options.get(
             "max_consecutive_skips", DEFAULT_MAX_CONSECUTIVE_SKIPS
         ),
+        "pooling": options.get("pooling"),
+        "max_history": options.get("max_history", DEFAULT_MAX_HISTORY),
     }
     # Checked here so a bad option fails when the provider is built, not at the first row.
     check_options(**kwargs)
+    if "max_history" in options and kwargs["pooling"] is None:
+        raise ValueError(
+            "native_streams.scits_qa.max_history is read only with pooling (mean or max); "
+            "without pooling max_steps is the history cap"
+        )
     # ``${VAR}`` in a path is read from the job environment, so a run config holds no path.
     root = os.path.expandvars(options["root"]) if options.get("root") else None
     if not root:

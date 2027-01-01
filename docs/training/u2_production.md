@@ -213,6 +213,131 @@ IDs, and resume replays the stream and skips the rows already consumed (the same
 transform are not part of a text-route row and are dropped.
 A stream that runs out starts a new epoch.
 
+### SciTS series: pooled rows or Intern-S2 features
+
+By default the SciTS stream keeps only the most recent `max_steps` (128) steps of a series, one
+U2 position each. Most SciTS series are far longer: 28.9% of the 28,515 train series read on
+Aurora have at most 128 steps, but common lengths are 1,000, 5,000, 6,000 and 220,500 steps (the
+longest has 11.1 million), and the combined smoke dropped about 98,000 steps per SciTS row. So
+U2 sees well under 1% of a typical series. PR #21's OLMo arm instead runs the frozen
+Intern-S2-397B time-series encoder over the most recent 300,000 steps (`ts_max_history`) and
+gets 249 rows per series: `tokens_per_instance` is measured at `max_ts_length` 512 with 10
+variates, and `_pad_intern_s2_tokens` pools a longer output to 249 rows with
+`adaptive_avg_pool1d` and pads a shorter one. Three ways to close the gap:
+
+| Option | What U2 gets | Needs | Same features as PR #21 |
+|---|---|---|---|
+| (c) pooled rows, `pooling: mean` | the whole kept history (up to 300,000 steps) pooled into at most `max_steps` rows, through the linear encoder | nothing more: in the tree, opt-in | no: a linear encoder over pooled values |
+| (a) Intern-S2 inside the U2 venv | Intern-S2 features computed in the run | a compatibility layer for transformers 4.57.6 (below) and a parity check against the 5.2 venv on Aurora | only if that check passes |
+| (b) precomputed Intern-S2 features | PR #21's frozen encoder output, read per row like the ALM Orb cache | one feature job in the 5.2 venv, about 50 to 65 GB of project storage, a cached-feature encoder and stream option (not written yet) | yes, apart from PR #21's training-time dropout (below) |
+
+For a fair U2-versus-OLMo comparison (b) is the one to use: both arms then read the same frozen
+encoder output and differ only in the backbone and the trained projector. (c) is the interim
+that needs no job. It lets U2 see the whole history, but through a weaker encoder than OLMo's,
+so a SciTS gap between the arms would mix encoder and backbone effects. (a) is not recommended
+(see below).
+
+#### Pooled rows (in the tree, off by default)
+
+```yaml
+    scits_qa:
+      max_steps: 128          # rows per series, one U2 position each
+      pooling: mean           # null (default): the most recent max_steps steps; mean or max: pool
+      max_history: 300000     # read only with pooling: the most recent steps kept (PR #21's value)
+```
+
+With `pooling: mean` (or `max`) the history cap keeps the most recent `max_history` steps
+(default 300,000, PR #21's `ts_max_history`), and a series with more steps than `max_steps` is
+pooled into exactly `max_steps` rows with the adaptive pooling bins PR #21 uses for its rows
+(`pool_series` in `src/data/scits_u2_stream.py`; `mean` averages in float64). Row `i` covers
+steps `floor(i * T / max_steps)` up to `ceil((i + 1) * T / max_steps)`, so the rows span the whole
+kept history in time order. A series of at most `max_steps` steps keeps one row per step, as
+without pooling. Channels, non-finite values, skips and the position budget are unchanged (still
+at most `max_steps` rows). `mean` is the PR #21 analogue; `max` keeps short spikes that `mean`
+dilutes. The `adjusted` counters gain `pooled` (series pooled) and `pooled_steps` (the kept steps
+those series summarize; `pooled_steps / (pooled * max_steps)` is the mean number of steps per
+row), and `truncated_steps` then counts only the steps beyond `max_history`. Pooling is
+deterministic, so replay and fingerprints hold. `max_history` without `pooling` is refused.
+
+To switch a run to it, add `pooling: mean` to `native_streams.scits_qa` in both
+`configs/u2_combined_smoke.yaml` and `configs/u2_production_train.yaml` (a test keeps their
+stream options equal). `max_steps` can stay 128; 249 would match PR #21's row count and leave
+519 positions for the text. The combined smoke that passed on Aurora ran without pooling, so run
+the smoke again after the switch and read the `adjusted` and `rejected` counts.
+
+#### Intern-S2 inside the U2 venv: what fails
+
+The vendored `src/encoders/intern_s2_preview_397b` files are transformers 5.2 code. Under the U2
+venv's 4.57.6 (checked locally with 4.57.3; the local 5.0.0 fails too):
+
+- import: the configuration module needs `configuration_utils.PreTrainedConfig` and
+  `modeling_rope_utils.RopeParameters`; the modeling module needs `transformers.initialization`,
+  `conversion_mapping.register_checkpoint_conversion_mapping`,
+  `core_model_loading.{Concatenate,MergeModulelist,WeightConverter}`,
+  `integrations.{use_experts_implementation,use_kernelized_func}`,
+  `masking_utils.create_bidirectional_mask`, `utils.torch_compilable_check`,
+  `utils.generic.{is_flash_attention_requested,maybe_autocast,merge_with_config_defaults}` and
+  `utils.output_capturing.{OutputRecorder,capture_outputs}`. Past those, 4.57's `auto_docstring`
+  fails on the PEP 604 annotations of the (unused) language-model classes;
+- run: the time-series path (the encoder's attention and the Q-former's BERT layers) calls
+  `ALL_ATTENTION_FUNCTIONS.get_interface` and passes `inputs_embeds=` to the two mask builders,
+  which 4.57 (and 5.0) do not have.
+
+The 397B language model is never built: `_load_intern_s2_model` builds only the time-series model
+(about 148 million parameters) from its own config and checkpoint. A throwaway stand-in layer for
+all of the above, kept out of the tree, made that model build and run under 4.57.3 on CPU with
+random weights, so a shim is possible. It is not small or clean: it puts stand-ins into
+transformers' own modules (13 entries, plus `auto_docstring` during the import) and re-implements
+5.2's attention dispatch and mask builders, whose exact behaviour decides whether the features
+equal PR #21's. Only a run against the 5.2 venv on Aurora can check that, and once such a run is
+needed, (b) gives PR #21's features exactly.
+
+#### Precomputed Intern-S2 features: plan (nothing written or run yet)
+
+1. Feature tool, run in the 5.2 venv (the `--intern-s2` overlay): for each SciTS QA shard
+   (`text/shards/` and `text/val_shards/`), decode every sample with PR #21's transform
+   (`ModalityAwareWebDatasetWrapper.sample_transform` with the `prism_olmo_1b_omnimodal` model
+   config: the most recent 300,000 steps, the stored channels), run
+   `TimeSeriesEncoder(encoder_type="intern_s2_397b", num_vars=10, max_ts_length=512,
+   load_pretrained=True)` on PR #21's staged checkpoint (`model.ts_encoder_id`) in eval mode, in
+   bf16 under bf16 autocast as PR #21's trainer runs it, and write the unpadded rows of its output
+   (at most 249 by 4096, bf16) per sample to one safetensors file per shard, keyed by the sha256
+   of the decoded float32 series (shape and bytes). Each shard also gets a small JSON index (key,
+   steps, channels, rows); a top-level `manifest.json` holds the checkpoint sha256, the
+   transformers and torch versions, the PRISM commit, the dtype, `max_history`,
+   `tokens_per_instance` (249) and every shard file's digest. Ranks take shards `[rank::ranks]`
+   and never overwrite a finished shard.
+2. U2 side: a `native_streams.scits_qa.feature_cache` option (with the expected checkpoint
+   sha256) that yields the cached rows instead of the series and refuses a row with no entry, and
+   a cached time-series encoder type that returns them as they are (width 4096, Intern-S2's
+   `out_hidden_size`), so PRISM's projector maps 4096 to 2048 as it does for OLMo. Tests with a
+   small synthetic cache.
+3. Job size: 31,749 series (28,515 train, 3,234 validation). On a laptop CPU in float32 the
+   time-series model took 0.09 to 0.68 s per single-channel series (1,000 to 300,000 steps) and
+   5 s for 300,000 steps by 10 channels, so one debug node with six XPU ranks should need well
+   under an hour: first a 15-minute run on one shard to time it, then one node for up to 60
+   minutes. Storage: at most 249 x 4096 x 2 bytes (about 2 MB) per series, about 65 GB for all
+   at the maximum and nearer 50 GB with the short series; storing the 1024-wide output before
+   Intern-S2's own small projector instead would take a quarter of that, with that projector and
+   the pooling applied in the U2 run. The command each rank would run (tool and flags to be
+   written):
+
+   ```bash
+   # 5.2 venv, one debug node, six ranks (one XPU tile each); --max-shards 1 for the timing run
+   python tools/precompute_scits_ts_features.py --scits-root "$PRISM_SCITS_ROOT/text" \
+       --splits shards val_shards --checkpoint <ts_encoder_id> --out <feature-dir> \
+       --rank "$RANK" --ranks 6 --device xpu --dtype bf16
+   ```
+4. Fairness notes: PR #21's trainer puts the whole model in train mode, so the frozen encoder's
+   dropout (0.1 in the Q-former and in its channel mixer) perturbs its training features; the
+   cache holds the eval-mode features PR #21 evaluates with (caching several dropout draws
+   would cost that much more storage). Up to 249 rows per series leave 519 of U2's 768
+   positions for the text; SciTS questions and answers are short, and a row that still does not
+   fit is replaced and counted (`over_positions`).
+
+Steps that need approval: the two jobs and their node-hours, running in the 5.2 venv, writing
+the feature files to project storage, and staging the new tool on Aurora.
+
 ### KEGG-only smoke run
 
 `PRISM-U2-PRODUCTION-KEGG-SMOKE` trains the library DNA projector on KEGG alone, the way
