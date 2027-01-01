@@ -313,23 +313,185 @@ def test_a_relative_run_dir_is_made_absolute_and_bad_values_are_refused(tmp_path
             bt.run_output_dir(bad, "out")
 
 
-def test_seed_and_ranks_fall_back_to_the_run_when_the_file_omits_them(tmp_path):
+def test_the_run_seed_is_system_seed_and_ranks_fall_back_to_the_world_size(tmp_path):
     path = _config_file(tmp_path)
     data = json.loads(path.read_text())
     del data["ranks"]
     path.write_text(json.dumps(data), encoding="utf-8")
-    config, controls = bt.workflow_config(
-        {"config": str(path)}, arm="u2_native", seed=5, world_size=1, output_dir=str(tmp_path)
-    )
+    base = dict(arm="u2_native", world_size=1, output_dir=str(tmp_path))
+    config, controls = bt.workflow_config({"config": str(path)}, seed=5, **base)
     assert (config.seed, config.ranks) == (5, 1) and "simulated" not in controls
+    # A seed in the run config may repeat system.seed but never replace it.
     pinned = _config_file(tmp_path, seed=42, ranks=2)
-    config, controls = bt.workflow_config(
-        {"config": str(pinned)}, arm="u2_native", seed=5, world_size=1, output_dir=str(tmp_path)
-    )
+    with pytest.raises(bt.BackendTrainError, match="seed 42 is not system.seed 5"):
+        bt.workflow_config({"config": str(pinned)}, seed=5, **base)
+    config, controls = bt.workflow_config({"config": str(pinned)}, seed=42, **base)
     assert (config.seed, config.ranks) == (42, 2) and controls["simulated"]
+    with pytest.raises(bt.BackendTrainError, match="seed 43 is not system.seed 42"):
+        bt.workflow_config({"config": str(pinned), "seed": 43}, seed=42, **base)
 
 
-@pytest.mark.parametrize("name", ["u2_kegg_smoke", "u2_combined_smoke"])
+# ---- Hydra settings of a src/train.py run --------------------------------------------------
+
+
+def test_hydra_settings_fill_what_the_run_config_leaves_out(tmp_path):
+    path = _config_file(tmp_path)
+    data = json.loads(path.read_text())
+    for key in ("windows", "save_every", "eval_every"):
+        del data[key]
+    path.write_text(json.dumps(data), encoding="utf-8")
+    cfg = {
+        "training": {
+            "max_steps": 7,
+            "save_every_n_steps": 3,
+            "eval_every_n_steps": 2,
+            "gradient_accumulation_steps": 1,
+            "u2": {"grad_clip": 0.5, "text_route_only": True},
+        },
+        "data": {"sample_every": "microbatch"},
+    }
+    config, _ = bt.workflow_config(
+        {"config": str(path)},
+        arm="u2_native",
+        seed=1,
+        world_size=1,
+        output_dir=str(tmp_path),
+        cfg=cfg,
+    )
+    assert (config.windows, config.save_every, config.eval_every) == (7, 3, 2)
+    assert config.grad_clip == 0.5 and config.options["text_route_only"] is True
+    assert config.options["example_loader"] == LOADER
+
+
+def test_a_run_config_that_disagrees_with_hydra_is_refused(tmp_path):
+    path = _config_file(tmp_path, grad_clip=1.0)
+    base = dict(arm="u2_native", seed=1, world_size=1, output_dir=str(tmp_path))
+    section_data = {
+        "config": str(path),
+        "options": {"example_loader": LOADER, "text_route_only": True},
+    }
+    cfg = {"training": {"max_steps": 5, "u2": {"grad_clip": 0.5, "text_route_only": False}}}
+    with pytest.raises(bt.BackendTrainError) as error:
+        bt.workflow_config(section_data, **base, cfg=cfg)
+    message = str(error.value)
+    for part in (
+        "windows is 3 but training.max_steps is 5",
+        "grad_clip is 1.0 but training.u2.grad_clip is 0.5",
+        "options.text_route_only is True but training.u2.text_route_only is False",
+    ):
+        assert part in message
+    # Agreeing values pass; numbers agree by value, booleans only with booleans.
+    cfg = {"training": {"max_steps": 3, "learning_rate": 0.00005, "u2": {"grad_clip": 1}}}
+    config, _ = bt.workflow_config({"config": str(path)}, **base, cfg=cfg)
+    assert (config.windows, config.grad_clip, config.learning_rate) == (3, 1.0, 5e-5)
+    with pytest.raises(bt.BackendTrainError, match="dry_run is True but training.u2.dry_run is 1"):
+        bt.workflow_config({"config": str(path)}, **base, cfg={"training": {"u2": {"dry_run": 1}}})
+
+
+@pytest.mark.parametrize(
+    ("u2", "match"),
+    [
+        ({"trace_dir": "traces"}, r"training\.u2\.trace_dir"),
+        ({"example_store": {"rows_dir": "rows"}}, r"training\.u2\.example_store\.rows_dir"),
+        ({"plan": "plan.json"}, r"\['training\.u2\.plan'\]"),
+        ({"resume_verify": False}, "resume_verify must stay true"),
+    ],
+)
+def test_training_u2_keys_this_path_cannot_honor_are_refused(tmp_path, u2, match):
+    with pytest.raises(bt.BackendTrainError, match=match):
+        bt.workflow_config(
+            {"config": str(_config_file(tmp_path))},
+            arm="u2_native",
+            seed=1,
+            world_size=1,
+            output_dir=str(tmp_path),
+            cfg={"training": {"u2": u2}},
+        )
+
+
+def test_training_max_steps_sets_the_windows_of_a_run(tmp_path, toy):
+    values = section()[bt.SECTION]
+    del values["windows"]
+
+    def stop(window, microbatch):
+        # Ignoring training.max_steps would fall back to 5000 windows; stop such a run at once.
+        return window >= 2
+
+    result = run({bt.SECTION: values, "training": {"max_steps": 2}}, tmp_path / "run", stop=stop)
+    assert result.next_window == 2 and len(result.log) == 2
+    described = json.loads((tmp_path / "run" / aw.RUN_FILE).read_text())
+    assert described["config"]["windows"] == 2
+
+
+def test_a_mixture_preset_other_than_the_planned_mixture_is_refused(tmp_path):
+    path = _config_file(tmp_path)  # regime single_alm_core
+    base = dict(arm="u2_native", seed=1, world_size=1, output_dir=str(tmp_path))
+    mixture = "src/conf/data/omnimodal_u2.yaml"
+    same = {"data": {"mixture_config": mixture, "mixture_preset": "single_alm_core"}}
+    bt.workflow_config({"config": str(path)}, **base, cfg=same)
+    other = {"data": {"mixture_config": mixture, "mixture_preset": "single_kegg_qa"}}
+    with pytest.raises(bt.BackendTrainError, match="'single_kegg_qa' .* is not the mixture"):
+        bt.workflow_config({"config": str(path)}, **base, cfg=other)
+    # The text-route preset is joint_6task_tulu3 restricted to the text-route tasks.
+    joint = _config_file(tmp_path, regime="joint_6task_tulu3")
+    route = {"data": {"mixture_config": mixture, "mixture_preset": "u2_text_route_tulu3"}}
+    with pytest.raises(bt.BackendTrainError, match="regime 'joint_6task_tulu3' \\("):
+        bt.workflow_config({"config": str(joint)}, **base, cfg=route)
+    restricted = {**route, "training": {"u2": {"text_route_only": True}}}
+    config, _ = bt.workflow_config({"config": str(joint)}, **base, cfg=restricted)
+    assert config.options["text_route_only"] is True
+
+
+# ---- resume through PRISM's resume setting ---------------------------------------------------
+
+
+def test_training_resume_from_checkpoint_resumes_the_run(tmp_path, toy):
+    run(section(), tmp_path / "whole")
+    run(section(until_window=2), tmp_path / "split")
+    checkpoint = tmp_path / "split" / "checkpoints" / "step-000002"
+    cfg = {**section(), "training": {"resume_from_checkpoint": str(checkpoint)}}
+    done = run(cfg, tmp_path / "split2")
+    assert done.next_window == 3 and len(done.checkpoints) == 1
+    load = lambda root: torch.load(  # noqa: E731
+        root / "checkpoints" / "step-000003" / "state.pt", map_location="cpu", weights_only=False
+    )
+    _same(load(tmp_path / "whole"), load(tmp_path / "split2"))
+    # Still the verified resume: a checkpoint of another config is refused before any change.
+    other = {**section(grad_clip=0.5), "training": {"resume_from_checkpoint": str(checkpoint)}}
+    with pytest.raises(aw.CheckpointMismatchError, match="config_digest"):
+        run(other, tmp_path / "other")
+
+
+def test_resume_settings_that_cannot_be_honored_are_refused(tmp_path):
+    base = dict(arm="u2_native", seed=1, world_size=1, output_dir=str(tmp_path))
+    data = {"config": str(_config_file(tmp_path)), "resume": "a/step-000002"}
+    elsewhere = {"training": {"resume_from_checkpoint": "b/step-000002"}}
+    with pytest.raises(bt.BackendTrainError, match="give one checkpoint"):
+        bt.workflow_config(data, **base, cfg=elsewhere)
+    same = {"training": {"resume_from_checkpoint": os.path.abspath("a/step-000002")}}
+    _, controls = bt.workflow_config(data, **base, cfg=same)
+    assert controls["resume"] == os.path.abspath("a/step-000002")
+    weights = {"training": {"resume_weights_only": "w/step-000002"}}
+    with pytest.raises(bt.BackendTrainError, match="resume_weights_only"):
+        bt.workflow_config({"config": data["config"]}, **base, cfg=weights)
+    _, controls = bt.workflow_config({"config": data["config"]}, **base, cfg={"training": {}})
+    assert "resume" not in controls
+
+
+# ---- run configs ------------------------------------------------------------------------------
+
+
+def test_the_train_arm_production_config_is_refused_with_the_reason(tmp_path):
+    path = Path(__file__).resolve().parents[1] / "configs" / "u2_production.yaml"
+    with pytest.raises(
+        bt.BackendTrainError, match=r"\['backend_options', 'device'\] are tools/train_arm.py"
+    ):
+        bt.workflow_config(
+            {"config": str(path)}, arm="u2_native", seed=42, world_size=6, output_dir=str(tmp_path)
+        )
+
+
+@pytest.mark.parametrize("name", ["u2_kegg_smoke", "u2_combined_smoke", "u2_production_train"])
 def test_the_shipped_smoke_configs_write_under_the_run_dir(tmp_path, name):
     path = Path(__file__).resolve().parents[1] / "configs" / f"{name}.yaml"
     config, _ = bt.workflow_config(
@@ -400,7 +562,7 @@ def _free_port() -> int:
         return sock.getsockname()[1]
 
 
-def _worker(rank, world, port, out, extra, queue, same_start=False):
+def _worker(rank, world, port, out, extra, queue, same_start=False, poison=None):
     out = out[rank] if isinstance(out, list) else out
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
@@ -413,6 +575,10 @@ def _worker(rank, world, port, out, extra, queue, same_start=False):
         # Different starting points by default: rank 0's must win. ``same_start`` also gives the
         # frozen stand-in encoders one value on every rank, as a shared system.seed does.
         torch.manual_seed(100 if same_start else 100 + rank)
+        model = bt.build_model(model_config(), "cpu")
+        stop = None
+        if poison is not None and rank in poison["ranks"]:
+            stop = Poison(_trainable(model), poison["windows"]).stop
         result = bt.train_adapter_backend(
             section(**extra),
             model_config(),
@@ -421,23 +587,28 @@ def _worker(rank, world, port, out, extra, queue, same_start=False):
             device="cpu",
             output_dir=out,
             seed=1,
+            model=model,
+            stop=stop,
         )
-        queue.put((rank, result.next_window, result.log, None))
+        digest = hashlib.sha256(
+            b"".join(p.detach().numpy().tobytes() for p in _trainable(model))
+        ).hexdigest()
+        queue.put((rank, result.next_window, result.log, digest, None))
     except BaseException as error:  # noqa: BLE001
-        queue.put((rank, None, None, repr(error)))
+        queue.put((rank, None, None, None, repr(error)))
     finally:
         patch.undo()
         if dist.is_initialized():
             dist.destroy_process_group()
 
 
-def _launch(out, *, logs=None, same_start=False, **extra):
+def _launch(out, *, logs=None, digests=None, same_start=False, poison=None, **extra):
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     port = _free_port()
     out = [str(item) for item in out] if isinstance(out, list) else str(out)
     procs = [
-        ctx.Process(target=_worker, args=(r, 2, port, out, extra, queue, same_start))
+        ctx.Process(target=_worker, args=(r, 2, port, out, extra, queue, same_start, poison))
         for r in range(2)
     ]
     for proc in procs:
@@ -447,8 +618,10 @@ def _launch(out, *, logs=None, same_start=False, **extra):
         proc.join(timeout=60)
     assert all(error is None for *_, error in results), results
     if logs is not None:
-        logs.update({rank: log for rank, _, log, _ in results})
-    return {rank: window for rank, window, _, _ in results}
+        logs.update({rank: log for rank, _, log, _, _ in results})
+    if digests is not None:
+        digests.update({rank: digest for rank, _, _, digest, _ in results})
+    return {rank: window for rank, window, *_ in results}
 
 
 def test_two_gloo_ranks_train_checkpoint_and_resume(tmp_path):
@@ -496,6 +669,70 @@ def test_two_gloo_ranks_clip_the_cross_rank_mean_gradient(tmp_path, toy):
         assert [entry["objective"] for entry in logs[rank]] == pytest.approx(
             [entry["objective"] for entry in simulated.log], rel=1e-9
         )
+
+
+# ---- a non-finite gradient never reaches the weights -----------------------------------------
+
+
+def _trainable(model):
+    return [p for name, p in model.named_parameters() if p.requires_grad]
+
+
+class Poison:
+    """Replace the trainable gradients by NaN during chosen windows (the loss stays finite)."""
+
+    def __init__(self, params, windows):
+        self.window = -1
+        self.windows = set(windows)
+        for parameter in params:
+            parameter.register_hook(self._hook)
+
+    def _hook(self, grad):
+        return torch.full_like(grad, float("nan")) if self.window in self.windows else grad
+
+    def stop(self, window, microbatch):
+        self.window = window
+        return False
+
+
+def test_a_non_finite_gradient_skips_the_window_on_the_u2_path(tmp_path, toy):
+    torch.manual_seed(7)
+    model = bt.build_model(model_config(), "cpu")
+    poison = Poison(_trainable(model), {1})
+    starts = {}
+
+    def stop(window, microbatch):
+        if microbatch == 0:
+            starts[window] = [p.detach().clone() for p in _trainable(model)]
+        return poison.stop(window, microbatch)
+
+    result = run(section(max_nonfinite_windows=2), tmp_path / "run", model=model, stop=stop)
+    assert result.next_window == 3 and result.stepped_windows == 2
+    assert [entry["nonfinite_grad"] for entry in result.log] == [None, "nan", None]
+    assert all(torch.equal(a, b) for a, b in zip(starts[1], starts[2], strict=True))
+    rows = [json.loads(line) for line in (tmp_path / "run" / aw.LOG_FILE).read_text().splitlines()]
+    assert [row["stepped"] for row in rows] == [True, False, True]
+    # The default limit of 1 stops the run at the first such window.
+    fresh = bt.build_model(model_config(), "cpu")
+    with pytest.raises(aw.NonFiniteGradientError, match="window 1"):
+        run(section(), tmp_path / "default", model=fresh, stop=Poison(_trainable(fresh), {1}).stop)
+
+
+def test_a_non_finite_gradient_on_one_gloo_rank_is_skipped_by_every_rank(tmp_path):
+    """Rank 0 alone produces the NaN gradient; both ranks skip that window and stay equal."""
+    logs, digests = {}, {}
+    poison = {"ranks": [0], "windows": [1]}
+    windows = _launch(
+        tmp_path / "gloo", logs=logs, digests=digests, poison=poison, max_nonfinite_windows=2
+    )
+    assert windows == {0: 3, 1: 3}
+    for rank in (0, 1):
+        assert [entry["stepped"] for entry in logs[rank]] == [True, False, True]
+        assert logs[rank][1]["nonfinite_grad"] is not None
+        assert [entry["nonfinite_streak"] for entry in logs[rank]] == [0, 1, 0]
+    assert digests[0] == digests[1]
+    perf = [json.loads(row) for row in (tmp_path / "gloo" / "perf.jsonl").read_text().splitlines()]
+    assert [row["step"] for row in perf] == [1, 2, 3] and perf[1]["nonfinite_grad"] == "nan"
 
 
 # ---- the clipped gradient is the gradient of the logged objective ----------------------------

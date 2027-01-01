@@ -12,6 +12,7 @@ WorkflowError = _trainer.WorkflowError
 CheckpointMismatchError = _trainer.CheckpointMismatchError
 ExampleRejected = _trainer.ExampleRejected
 Interrupted = _trainer.Interrupted
+NonFiniteGradientError = _trainer.NonFiniteGradientError
 NothingToTrainError = _trainer.NothingToTrainError
 
 CHECKPOINT_SCHEMA = _trainer.CHECKPOINT_SCHEMA

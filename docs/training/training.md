@@ -86,13 +86,14 @@ gradients of the trainable tensors only (one gradient reduction per window, plus
 for supervision counts and logging); rank 0 broadcasts the starting values.
 
 Settings live in a `u2_train` mapping. It is absent from the shipped Hydra files, so pass
-keys with `+`:
+keys with `+`. Use the U2 training group, whose budget keys the run config must agree with
+(the default `zone_a` group's would be refused):
 
 ```bash
-USE_NATIVE_DDP=1 mpiexec -n 12 python src/train.py model=u2_native \
+USE_NATIVE_DDP=1 mpiexec -n 6 python src/train.py model=u2_native training=u2_production \
     +u2_train.config=path/to/arm_run.yaml \
     +u2_train.output_dir=/shared/run \
-    [+u2_train.resume=/shared/run/checkpoints/step-000500] \
+    [training.resume_from_checkpoint=/shared/run/checkpoints/step-000500] \
     [+u2_train.until_window=100]
 ```
 
@@ -103,10 +104,23 @@ data assignment, weighted accumulation, trainable-only synchronization and repla
 
 `config` is an arm-workflow YAML or JSON file (regime, windows, accumulation, learning
 rates, `manifest_path`, `options.example_loader`, ...); inline `+u2_train.<key>=...` values
-override it. The arm is fixed by the backend. `seed` and `ranks` fall back to `system.seed`
-and the world size only when neither the file nor an inline key sets them. `ranks` is the
+override it. The arm is fixed by the backend. The run seed is `system.seed`: the file or an inline
+key may repeat it but a different value is refused. `ranks` falls back to the world size when
+neither the file nor an inline key sets it. `ranks` is the
 plan's reference topology and must equal the world size (six per Aurora node), or the
 process must run alone, in which case it simulates the reference ranks in turn on its device.
+
+The Hydra settings the run already has are not ignored. Each run-config field with a Hydra
+counterpart (`windows` and `training.max_steps`, `accumulation` and
+`training.gradient_accumulation_steps`, the rates, weight decay, schedule, warm-up, save and eval
+intervals, `data.sample_every`, and `grad_clip`, `dry_run`, the manifest and plan pins and
+`options.text_route_only` against `training.u2.*`; the full list is `HYDRA_FIELDS` in
+`src/training/backend_train.py`) takes the Hydra value when the run config leaves it out, and must
+agree with it when the run config sets it; a disagreement refuses the run at startup.
+`data.mixture_preset` must give the same weights as the plan's mixture. A resume comes from
+`training.resume_from_checkpoint` (the launchers' `--resume-from-checkpoint`) or
+`+u2_train.resume`; `training.resume_weights_only` is refused. See
+[u2_production.md](u2_production.md#run-config-for-every-production-design).
 
 The arm outputs go under the run's own output directory (`hydra.run.dir`, which the Aurora
 launchers set to `--output-dir`), never under the working directory: with no `output_dir`
