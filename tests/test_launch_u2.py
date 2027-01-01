@@ -199,6 +199,26 @@ def test_text_route_preset_matches_restriction():
     assert json.dumps(ours, sort_keys=True) == json.dumps(expected, sort_keys=True)
 
 
+def test_the_designs_preset_is_the_text_route_mixture_without_tulu():
+    """u2_text_route_no_tulu3 is the restriction with text_lm excluded: a third per modality."""
+    pytest.importorskip("torch")
+    import math
+
+    from src.data.hierarchical_mixture import resolve_hierarchical_preset
+    from src.training.u2_example_store import text_route_mixture
+
+    mixture = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_u2.yaml").read_text())
+    derived = text_route_mixture(mixture, "joint_6task_tulu3", exclude=["text_lm"])
+    want = resolve_hierarchical_preset(derived, "joint_6task_tulu3", expand_buckets=True)
+    got = resolve_hierarchical_preset(mixture, "u2_text_route_no_tulu3", expand_buckets=True)
+    assert set(got) == set(want) == {"alm_core", "scits_qa", "kegg_qa"}
+    # The tolerance backend_train.check_mixture compares a design's preset with.
+    assert all(math.isclose(got[key], want[key], rel_tol=1e-9, abs_tol=1e-12) for key in want)
+    assert all(math.isclose(value, 1 / 3, rel_tol=1e-9) for value in got.values())
+    ours = mixture["presets"]["u2_text_route_no_tulu3"]
+    assert ours["within_modality"] == derived["presets"]["joint_6task_tulu3"]["within_modality"]
+
+
 # --------------------------------------------------------------------------- opt-in rank settings
 
 OPT_IN = {"PRISM_U2_HF_HUB_CACHE": "/caches/u2-hub", "PRISM_U2_PYTHONPATH": "/overlay/a:/overlay/b"}
@@ -527,7 +547,10 @@ def test_u2_mixture_file_keeps_the_part1_sources():
     part1 = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_part1.yaml").read_text())
     u2 = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_u2.yaml").read_text())
     assert u2["sources"] == part1["sources"]
-    assert set(u2["presets"]) == set(part1["presets"]) | {"u2_text_route_tulu3"}
+    assert set(u2["presets"]) == set(part1["presets"]) | {
+        "u2_text_route_tulu3",
+        "u2_text_route_no_tulu3",
+    }
     for name, preset in part1["presets"].items():
         assert u2["presets"][name] == preset
 
@@ -577,10 +600,16 @@ def test_every_production_design_passes_the_run_config(
         # The linear encoder reads model.ts_variates channels; Intern-S2 takes the stored ones.
         intern = cfg.model.ts_projector == "intern_s2_397b"
         assert scits["ts_variates"] == (None if intern else cfg.model.ts_variates)
+    # Every design but the KEGG smoke plans the three modality tasks and no Tulu 3 row, and
+    # opens no Tulu 3 stream.
+    assert bt.plan_tasks(config) == PLANNED_TASKS.get(design, ("alm_core", "scits_qa", "kegg_qa"))
+    assert "text_stream" not in config.options
     assert config.manifest_digest == "REPLACE_WITH_MANIFEST_SHA256"
     with pytest.raises(OSError):
         aw.load_manifest(config)  # the placeholder refuses to start
 
+
+PLANNED_TASKS = {"PRISM-U2-PRODUCTION-KEGG-SMOKE": ("kegg_qa",)}
 
 # The run config each design passes when it is not configs/u2_production_train.yaml.
 RUN_CONFIGS = {
@@ -681,12 +710,17 @@ def test_the_production_run_config_uses_the_combined_smoke_streams():
         "configs/u2_production_train.yaml uses the stream options the combined smoke exercises; "
         "change both together"
     )
+    # Both files leave Tulu 3 out (no text_lm in the plan, no stream for it).
+    assert production["options"]["exclude_tasks"] == ["text_lm"]
+    assert "text_stream" not in production["options"]
     # Both files state the SciTS settings the smoke relies on instead of leaving them to the
-    # stream's defaults: replayable shards, the model group's channel count, a history that fits.
+    # stream's defaults: replayable shards, the model group's channel count, rows that fit, and
+    # pooled rows over PR #21's history cap.
     scits = production["options"]["native_streams"]["scits_qa"]
     group = yaml.safe_load((REPO_ROOT / "src/conf/model/u2_native_omnimodal.yaml").read_text())
     assert scits["resampled"] is False and scits["ts_variates"] == group["ts_variates"]
     assert scits["max_steps"] <= group["max_ts_length"]
+    assert scits["pooling"] == "mean" and scits["max_history"] == 300_000
     # The seed and the run length come from system.seed and training.*; nothing else is open.
     assert not {"seed", "windows", "save_every", "eval_every", "output_dir"} & set(production)
     assert production["manifest_digest"] == "REPLACE_WITH_MANIFEST_SHA256"
@@ -704,14 +738,20 @@ def test_the_intern_s2_run_config_changes_only_the_scits_input():
 
     production, intern = load("u2_production_train"), load("u2_production_train_intern_s2")
     scits = intern["options"]["native_streams"]["scits_qa"]
-    # As PR #21 feeds that encoder: the stored channels and its whole history cap.
+    # As PR #21 feeds that encoder: the stored channels and its whole history cap, not pooled
+    # by the stream (the encoder pools). The production file's stream pools that same history.
     assert scits["ts_variates"] is None
     assert scits["max_steps"] == TimeSeriesEncoder.INTERN_S2_397B_MAX_HISTORY
-    assert production["options"]["native_streams"]["scits_qa"]["max_steps"] < scits["max_steps"]
-    # Everything else is the production file's: the matched budget, the other streams, the pin.
+    assert "pooling" not in scits and "max_history" not in scits
+    pooled = production["options"]["native_streams"]["scits_qa"]
+    assert pooled["max_steps"] < scits["max_steps"] == pooled["max_history"]
+    assert pooled["pooling"] == "mean"
+    # Everything else is the production file's: the matched budget, the mixture (no Tulu 3),
+    # the other streams, the pin.
     for config in (production, intern):
-        for key in ("ts_variates", "max_steps"):
-            del config["options"]["native_streams"]["scits_qa"][key]
+        for key in ("ts_variates", "max_steps", "pooling", "max_history"):
+            config["options"]["native_streams"]["scits_qa"].pop(key, None)
     assert intern == production
+    assert intern["options"]["exclude_tasks"] == ["text_lm"]
     text = (REPO_ROOT / "configs" / "u2_production_train_intern_s2.yaml").read_text()
     assert all(not line.split(":")[-1].strip().startswith("/") for line in text.splitlines())

@@ -1,11 +1,13 @@
-"""Tulu 3 (``text_lm``) on the U2 path: a training task whose rows are language only.
+"""Tulu 3 (``text_lm``) on the U2 path: language-only rows, left out of U2's runs by decision.
 
-Decided for the U2 runs: Tulu 3 is trained on (the text share 0.10 of the mixture) and is the
-language-only part of it. These tests pin what that means while the U2 backbone is frozen and
-only the projectors train: a Tulu row reaches the backend with no observation and no features,
-no trainable tensor is on its path, and in a window it only adds its supervised weight to the
-one ``text`` count that every text-route task shares. The toy U2 of the backend tests stands in
-for the real weights; nothing is downloaded.
+Decided for the U2 runs: Tulu 3 is not trained on. Every U2 run config excludes ``text_lm``
+(``options.exclude_tasks``), so its plan draws the three modality tasks, a third each, and no
+Tulu 3 stream is opened. These tests pin that decision and its reason: while the U2 backbone is
+frozen and only the projectors train, a Tulu row reaches the backend with no observation and no
+features, no trainable tensor is on its path, and in a window it only adds its supervised weight
+to the one ``text`` count that every text-route task shares, which scales the modality gradient
+down. The Tulu 3 stream keeps its guards for a run that trains a text path. The toy U2 of the
+backend tests stands in for the real weights; nothing is downloaded.
 """
 
 from __future__ import annotations
@@ -35,7 +37,7 @@ from test_train_u2_backend import install, make_row, model_config, run, section
 pytestmark = pytest.mark.unit
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
-RUN_CONFIGS = ("u2_combined_smoke", "u2_production_train")
+RUN_CONFIGS = ("u2_combined_smoke", "u2_production_train", "u2_production_train_intern_s2")
 MODALITY_TASKS = ("alm_core", "scits_qa", "kegg_qa")
 
 
@@ -97,32 +99,50 @@ def _load_config(name: str) -> aw.WorkflowConfig:
     return config
 
 
-# ---- the run configs train on Tulu 3 --------------------------------------------------------
+# ---- the run configs leave Tulu 3 out -------------------------------------------------------
 
 
 @pytest.mark.parametrize("name", RUN_CONFIGS)
-def test_text_lm_is_a_training_task_of_both_run_configs(name, tmp_path, monkeypatch):
+def test_text_lm_is_left_out_of_every_run_config(name):
     config = _load_config(name)
     assert config.regime == bplan.MAIN_REGIME and config.options["text_route_only"] is True
+    assert config.options["exclude_tasks"] == ["text_lm"] and "text_stream" not in config.options
     weights = resolve_hierarchical_preset(
         aw._text_route_mixture(config), config.regime, expand_buckets=True
     )
-    assert set(weights) == {"text_lm", *MODALITY_TASKS}
-    assert weights["text_lm"] == pytest.approx(bplan.MAIN_REPLAY_WEIGHT)  # 0.10, as in PR #21
-    # The design's preset is the same mixture.
+    # The Tulu share of PR #21's main regime goes to the three modality tasks, a third each.
+    assert set(weights) == set(MODALITY_TASKS)
+    assert all(value == pytest.approx(1 / 3) for value in weights.values())
+    assert bt.plan_tasks(config) == MODALITY_TASKS
+    # The designs' preset is the same mixture.
     mixture_file = REPO_ROOT / "src" / "conf" / "data" / "omnimodal_u2.yaml"
-    named = resolve_hierarchical_preset(
-        yaml.safe_load(mixture_file.read_text()), "u2_text_route_tulu3", expand_buckets=True
+    design = resolve_hierarchical_preset(
+        yaml.safe_load(mixture_file.read_text()), "u2_text_route_no_tulu3", expand_buckets=True
     )
-    assert named == pytest.approx(weights)
-    # The split manifest holds text_lm as training only, and the stream the run builds serves
-    # that task's training rows: the train side of the manifest's eval hash.
+    assert design == pytest.approx(weights)
+    # The OLMo arm's plan keeps Tulu 3 at 0.10, so the two schedules differ.
+    olmo = resolve_hierarchical_preset(bplan.load_mixture(), config.regime, expand_buckets=True)
+    assert olmo["text_lm"] == pytest.approx(bplan.MAIN_REPLAY_WEIGHT)
+
+
+def test_a_tulu_stream_in_a_run_that_excludes_text_lm_is_refused_at_startup():
+    """The block would open the Tulu 3 files for rows no record asks for; it is not ignored."""
+    path = REPO_ROOT / "configs" / "u2_combined_smoke.yaml"
+    options = dict(_load_config("u2_combined_smoke").options)
+    data = {"config": str(path), "options": {**options, "text_stream": {"tasks": ["text_lm"]}}}
+    with pytest.raises(bt.BackendTrainError, match=r"options.text_stream \(text_lm\)"):
+        bt.workflow_config(data, arm="u2_native", seed=42, world_size=6, output_dir="out")
+    # Keeping Tulu 3 in the plan with no stream for it is refused at startup too.
+    data["options"] = {key: value for key, value in options.items() if key != "exclude_tasks"}
+    with pytest.raises(bt.BackendTrainError, match=r"draws \['text_lm'\].*no stream serves"):
+        bt.workflow_config(data, arm="u2_native", seed=42, world_size=6, output_dir="out")
+
+
+def test_the_tulu_stream_still_serves_only_the_manifests_training_rows(tmp_path, monkeypatch):
+    """For a run that trains a text path: the train side of the manifest's eval hash."""
     assert "text_lm" in sm.TRAINING_ONLY_SOURCES
-    options = config.options["text_stream"]
-    assert options["tasks"] == ["text_lm"] and options.get("split", "train") == "train"
-    assert options["eval_fraction"] == TULU3_EVAL_FRACTION
     monkeypatch.setenv("PRISM_TULU3_ROOT", str(_tulu_root(tmp_path / "tulu3")))
-    stream = ts.stream_from_options(options, SimpleNamespace(ranks=6, output_dir=tmp_path))
+    stream = ts.stream_from_options({}, SimpleNamespace(ranks=6, output_dir=tmp_path))
     assert stream.tasks == ("text_lm",)
     assert {(d.split, d.eval_fraction) for d in stream._datasets.values()} == {
         ("train", TULU3_EVAL_FRACTION)
@@ -141,7 +161,11 @@ def test_text_lm_is_a_training_task_of_both_run_configs(name, tmp_path, monkeypa
     ],
 )
 def test_the_stream_refuses_options_that_leave_tulus_training_rows(tmp_path, change, match):
-    """Held-out Tulu rows, or Tulu rows in a modality task's slots, are refused at startup."""
+    """Held-out Tulu rows, or Tulu rows in a modality task's slots, are refused.
+
+    The stream checks these options when it is built, with the run's provider (after the
+    manifest, the plan and the model load), not at startup.
+    """
     root = _tulu_root(tmp_path / "tulu3")
     config = SimpleNamespace(ranks=2, output_dir=str(tmp_path / "out"))
     with pytest.raises(ValueError, match=match):

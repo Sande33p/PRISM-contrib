@@ -26,7 +26,8 @@ A series is never skipped for its shape; it is fitted to the linear time-series 
     ``max_steps`` is pooled over time into exactly ``max_steps`` rows (``pool_series``: the
     adaptive pooling bins PR #21 uses to pool its encoder's tokens). Each row then averages
     (or takes the largest value of) one stretch of the whole kept history, in time order. A
-    shorter series keeps one row per step, as with ``pooling: null``.
+    shorter series keeps one row per step, as with ``pooling: null``. The U2 smoke and
+    production run configs use ``mean``.
 
   The steps the history cap drops are counted (``truncated_steps``) so a run can be checked
   for how much it lost;

@@ -1422,16 +1422,58 @@ def _budget_fields() -> dict[str, Any]:
     )
 
 
+def excluded_tasks(config: WorkflowConfig) -> tuple[str, ...]:
+    """Return ``options.exclude_tasks``: the tasks a text-route plan leaves out.
+
+    Only tasks outside the scored set may be listed, today ``text_lm`` (Tulu 3, the
+    language-only task): the scored tasks are what the arms are compared on. A missing or empty
+    value excludes nothing.
+    """
+    value = dict(config.options).get("exclude_tasks")
+    if value is None:
+        return ()
+    if (
+        isinstance(value, str)
+        or not isinstance(value, Sequence)
+        or not all(isinstance(task, str) for task in value)
+    ):
+        raise WorkflowError(
+            f"options.exclude_tasks must be a list of task IDs, such as [text_lm], got {value!r}"
+        )
+    tasks = tuple(value)
+    if len(set(tasks)) != len(tasks):
+        raise WorkflowError(f"options.exclude_tasks lists a task twice: {list(tasks)}")
+    scored = sorted(set(tasks) - set(bplan.UNSCORED_ROUTES))
+    if scored:
+        raise WorkflowError(
+            f"options.exclude_tasks may list only {list(bplan.UNSCORED_ROUTES)}, not {scored}: "
+            "the scored tasks are what the arms are compared on"
+        )
+    return tasks
+
+
 def _text_route_mixture(config: WorkflowConfig) -> dict[str, Any] | None:
-    """Return the text-route-only mixture when ``options.text_route_only`` is true."""
+    """Return the text-route-only mixture when ``options.text_route_only`` is true.
+
+    ``options.exclude_tasks`` (:func:`excluded_tasks`) also leaves its tasks out of that
+    mixture, and the remaining weights are renormalized the same way. It needs
+    ``text_route_only``: the full mixture of a regime is never changed. The option is part of
+    the config digest and of ``run_manifest.json``, so a run records what it left out.
+    """
     flag = dict(config.options).get("text_route_only", False)
     if type(flag) is not bool:
         raise WorkflowError("options.text_route_only must be true or false")
+    excluded = excluded_tasks(config)
     if not flag:
+        if excluded:
+            raise WorkflowError(
+                f"options.exclude_tasks {list(excluded)} needs options.text_route_only true: "
+                "tasks are excluded from the text-route mixture only"
+            )
         return None
     from src.training.u2_example_store import text_route_mixture
 
-    return text_route_mixture(bplan.load_mixture(), config.regime)
+    return text_route_mixture(bplan.load_mixture(), config.regime, exclude=excluded)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

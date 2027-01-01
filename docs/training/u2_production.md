@@ -7,7 +7,10 @@ copies data or changes shared storage needs an explicit go-ahead (see
 [Steps that need approval](#steps-that-need-approval)).
 
 The U2 transformer stays frozen. Only the modality projectors (and optionally
-the library encoders) train, under DDP on the trainable modules only.
+the library encoders) train, under DDP on the trainable modules only. The runs
+train the three modality tasks ALM core, SciTS QA and KEGG QA, a third of the
+planned microbatches each; Tulu 3 (`text_lm`) is left out by decision (see
+[Tulu 3](#tulu-3-text_lm-left-out-of-the-u2-runs)).
 
 ## What is configured where
 
@@ -15,8 +18,8 @@ the library encoders) train, under DDP on the trainable modules only.
 |---|---|
 | Model group (u2_native backend plus the four modalities) | `src/conf/model/u2_native_omnimodal.yaml` |
 | Training group (matched budget, `training.u2.*` options) | `src/conf/training/u2_production.yaml` |
-| Run config of the Route A trainer (streams, regime, manifest pin) | `configs/u2_production_train.yaml` |
-| Text-route mixture preset `u2_text_route_tulu3` | `src/conf/data/omnimodal_u2.yaml` |
+| Run config of the Route A trainer (streams, regime, excluded tasks, manifest pin) | `configs/u2_production_train.yaml` |
+| Mixture preset of the designs, `u2_text_route_no_tulu3` (`u2_text_route_tulu3` is the earlier one, with Tulu 3) | `src/conf/data/omnimodal_u2.yaml` |
 | Design `PRISM-U2-PRODUCTION` and its variants | `experiments/prism_designs.yaml` |
 | Launcher | `tools/launch_aurora_unified.py --storage u2` (dispatches to `tools/launch_aurora_web.py`; `tools/launch_aurora_daos.py` takes the same flags) |
 | Data readiness check (login node, read-only) | `tools/u2_data_readiness.py` |
@@ -25,7 +28,7 @@ Variants of the design (each 6 XPU ranks on one node, walltime 06:00:00):
 
 | Variant | Mixture | Use |
 |---|---|---|
-| `PRISM-U2-PRODUCTION-TEXT-ROUTE` | text_lm, alm_core, scits_qa, kegg_qa | the production run |
+| `PRISM-U2-PRODUCTION-TEXT-ROUTE` | alm_core, scits_qa, kegg_qa, a third each (no Tulu 3) | the production run |
 | `PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2` | same, Intern-S2 time-series encoder | needs the intern-s2 venv; pass `model.ts_encoder_id=<id>` on the command line |
 | `PRISM-U2-PRODUCTION-SMOKE` | same | 20 steps, save and eval every 10 |
 | `PRISM-U2-PRODUCTION-SIX-TASK` | all six tasks plus text | refused at startup: the run config trains the text-route tasks only |
@@ -69,53 +72,71 @@ carry the pinned checkpoint digest, that the `PRISM_U2_*` locations exist and
 their pinned digests match the files, and that the locked split manifest loads
 with the expected digest and covers the scope's tasks with a ready train
 partition. Build that manifest once with `tools/build_split_manifest.py` (see
-`docs/diffusion/split-manifest.md`); that is the full content check.
+`docs/diffusion/split-manifest.md`); that is the full content check. The
+`text-route` scope still lists `text_lm`, so it also checks `PRISM_TULU3_ROOT`,
+which the U2 runs no longer read; the manifest built for `text_lm`, `alm_core`,
+`scits_qa` and `kegg_qa` serves them as it is (the plan reads only the tasks it
+draws).
 
-### Tulu 3 text rows for the arm trainer
+### Tulu 3 (`text_lm`): left out of the U2 runs
 
-**Role (decided).** On the U2 runs Tulu 3 (`text_lm`) is a training task, and it is the
-language-only part of the mixture: its rows are text with no observation and no features. Both
-run configs train on it: regime `joint_6task_tulu3` with `text_route_only` plans the preset
-`u2_text_route_tulu3`, text 0.10 (`text_lm`) and 0.30 each for `alm_core`, `scits_qa` and
-`kegg_qa`, which is the Tulu share of PR #21's main regime. The split manifest holds `text_lm` as
-a training-only task, and the U2 path runs no validation pass (`eval_every` is a matched budget
-field that the shared trainer does not act on), so nothing on it reads the Tulu rows the eval
-hash keeps out of training (1%).
+**Decided: the U2 runs do not train on Tulu 3.** Every U2 run config (the combined smoke,
+`configs/u2_production_train.yaml` and its Intern-S2 variant) sets `options.exclude_tasks:
+[text_lm]` next to `text_route_only` and configures no Tulu 3 stream. Regime `joint_6task_tulu3`,
+restricted to the text-route tasks and without `text_lm`, then plans `alm_core`, `scits_qa` and
+`kegg_qa`, a third each: the preset `u2_text_route_no_tulu3`, which the designs set as
+`data.mixture_preset` and the trainer compares with the plan at startup. The option is part of the
+config digest and of `run_manifest.json`, so a run records what it left out, and a checkpoint of a
+run that kept Tulu 3 cannot be resumed by one that excludes it. `exclude_tasks` may list only
+`text_lm` (the scored tasks are what the arms are compared on), needs `text_route_only`, and must
+list a task the regime draws, so a misspelt task is refused rather than ignored.
 
-This differs from the OLMo single-task and two-task runs, where Tulu 3 is not in the training
-mixture and is staged only for a periodic text-loss validation. The U2 runs train on it, one
-planned microbatch in ten, as the PR #21 reference does.
+**Why: with the U2 backbone frozen, a Tulu row trains nothing.** Its rows are language only: no
+observation and no features. Only the projectors (and any unfrozen encoder) train, and they act on
+observation rows only, so no trainable tensor is in the graph of a Tulu row's loss. U2's v1 forward
+still builds a graph for it through a throwaway zero head (`_unused_head` in
+`src/backends/u2_adapter.py`), so a Tulu microbatch costs a full U2 forward and backward like any
+other, and its gradient ends in that unregistered head. `tests/test_u2_text_lm_role.py` pins this:
+two runs whose Tulu rows differ in every token train identical tensors. What Tulu did change, in
+the plans that kept it:
 
-**What a Tulu row trains: nothing, while the U2 backbone is frozen.** Only the projectors (and
-any unfrozen encoder) train, and they act on observation rows only. A Tulu row has none, so no
-trainable tensor is in the graph of its loss. U2's v1 forward still builds a graph for it through
-a throwaway zero head (`_unused_head` in `src/backends/u2_adapter.py`), so a Tulu microbatch
-costs a full U2 forward and backward like any other, and its gradient ends in that unregistered
-head. `tests/test_u2_text_lm_role.py` pins this: two runs whose Tulu rows differ in every token
-train identical tensors. What Tulu does change:
-
-- All four tasks share one reduction component, `text`, so a Tulu microbatch adds its supervised
-  weight to the window's denominator. The modality gradient of that window is scaled by
-  `C_mod / (C_mod + C_tulu)`, the supervised weights of its modality and Tulu microbatches. A
-  window clipped at `grad_clip` 1.0 loses that scale again; an unclipped one gets less weight in
-  AdamW's running averages.
-- Its loss is part of the logged `objective` (the log has no per-task loss). With nothing
-  trainable on its path, that part does not move in expectation during the run.
+- All text-route tasks share one reduction component, `text`, so a Tulu microbatch added its
+  supervised weight to the window's denominator: the modality gradient of that window was scaled by
+  `C_mod / (C_mod + C_tulu)`, the supervised weights of its modality and Tulu microbatches. The
+  Tulu rows diluted the modality gradient. A window clipped at `grad_clip` 1.0 loses that scale
+  again; an unclipped one gets less weight in AdamW's running averages.
+- Its loss was part of the logged `objective` (the log has no per-task loss); with nothing
+  trainable on its path, that part could not move in expectation.
 - A window whose every microbatch is Tulu would step AdamW on zero gradients (momentum and weight
-  decay only). In the production plans (seeds 42, 43 and 44; 5000 windows of 4 microbatches) no
-  window is all Tulu, about 10% of the microbatches are Tulu, and 34.5% to 34.7% of the windows
-  hold at least one. The combined smoke (seed 42) had 5 Tulu microbatches out of 20 (30 rows),
-  one each in windows 0, 3, 4, 6 and 9.
+  decay only). In the production plans with Tulu (seeds 42, 43 and 44; 5000 windows of 4
+  microbatches) no window was all Tulu, about 10% of the microbatches were Tulu, and 34.5% to 34.7%
+  of the windows held at least one. The first combined smoke (seed 42) had 5 Tulu microbatches out
+  of 20 (30 rows), one each in windows 0, 3, 4, 6 and 9.
 
-So with a frozen backbone Tulu keeps the U2 schedule matched to the other arms and adds a fixed
-text term to the objective, but it cannot teach U2 anything or guard against forgetting: U2's
-answer to a language-only prompt cannot change during training. For the same reason the OLMo
-runs' periodic Tulu text loss has no U2 counterpart (it would read the same value at every
-step). For Tulu to train anything, the run needs a trainable tensor on the text path, and none
-exists today.
+So with a frozen backbone Tulu cannot teach U2 anything or guard against forgetting (U2's answer to
+a language-only prompt cannot change during training), while it costs about a tenth of the compute
+and dilutes the modality gradient. For the same reason the OLMo runs' periodic Tulu text loss has
+no U2 counterpart (it would read the same value at every step). Tulu is worth training only once a
+run has a trainable tensor on the text path, and none exists today.
 
-The `text_lm` task reads the same parquet rows as the autoregressive path, with no new on-disk
-format and no per-example IDs. Set, in the `u2_train` options:
+**The U2 schedule now differs from the OLMo arm's.** PR #21's main regime `joint_6task_tulu3`,
+which the OLMo arm's plan samples, draws Tulu 3 in one microbatch in ten (0.10) and each modality in
+three (0.30; 0.15 per task over the six tasks). U2's plan already kept only the three text-route
+modality tasks, 0.30 each, because the structured-decoder tasks are not trained on this path; Tulu's
+0.10 now goes to those three tasks as well, a third each, so each is drawn about 11% more often than
+with Tulu (1/3 against 0.30). The matched budget (windows, accumulation, batch, ranks, rates) is
+unchanged, but the two plans have different digests and draw different tasks at a given schedule
+position: compare the arms per task, not position by position. The OLMo single-task and two-task
+runs are unchanged: Tulu 3 is not in their training mixture and is staged only for a periodic
+text-loss validation.
+
+#### The Tulu 3 stream, for a run that trains a text path
+
+A run that trains `text_lm` reads it through `options.text_stream`: the same parquet rows as the
+autoregressive path, with no new on-disk format and no per-example IDs. No U2 run config sets it
+now, and a run that excludes `text_lm` refuses a `text_stream` block at startup, before the manifest
+and the model load, instead of ignoring it: the stream would open and check the Tulu 3 files for
+rows no record asks for. Its options, in the `u2_train` options:
 
 ```yaml
 options:
@@ -127,10 +148,14 @@ options:
     trace_dir: <dir>             # optional; default <output_dir>/stream_trace
 ```
 
-The stream serves only the manifest's training rows of `text_lm`. It refuses other `tasks`, a
-`split` other than `train` and another `eval_fraction` at startup: with another fraction its rows
-would differ from the manifest's training rows, and a smaller one, or the `eval` side, would train
-on rows the manifest keeps out of training.
+The stream serves only the manifest's training rows of `text_lm`: the split manifest holds
+`text_lm` as a training-only task, and the U2 path runs no validation pass (`eval_every` is a
+matched budget field that the shared trainer does not act on), so nothing on it reads the Tulu rows
+the eval hash keeps out of training (1%). The stream refuses other `tasks`, a `split` other than
+`train` and another `eval_fraction` when it is built, with the run's provider (after the manifest,
+the plan and the model load), not at startup: with another fraction its rows would differ from the
+manifest's training rows, and a smaller one, or the `eval` side, would train on rows the manifest
+keeps out of training.
 
 `src/data/tulu3_u2_stream.py` subclasses `Tulu3ParquetDataset`: same shard selection, same
 rank and worker striding, same eval split, same row order. It yields `{system, user,
@@ -156,16 +181,6 @@ before W must serve exactly the plan's records of that stream and rank before W,
 file is accepted only when the plan gives that rank no such record. A stream that runs out
 starts a new epoch. The other text-route tasks come from `options.native_streams` (below) or
 `options.example_loader`.
-
-**Known and decided: ALM core and KEGG train on rows the manifest moved out of train.** The
-ALM core and KEGG streams read their native train files, not the manifest's IDs, so they also
-serve the training rows that the split manifest moved out of train because they share a group
-with a held-out row (correction `parent_overlap_with_heldout`: the same crystal for ALM core,
-the same variant for KEGG). In the manifest built for the combined smoke that is 4,550 ALM core
-and 460 KEGG training rows. This is deliberate for now: those rows stay in training, so held-out
-scores on the overlapping groups are not clean. The SciTS stream reads its train shards the
-same way (84 rows moved for `fingerprint_overlap_with_heldout`); that case is not part of this
-decision.
 
 ### Modality rows (ALM core, SciTS QA, KEGG QA) for the arm trainer
 
@@ -194,7 +209,10 @@ options:
     scits_qa:
       root: <dir>                  # holds <subdir>/ with the .tar shards (or a shards/ dir)
       subdir: text
-      max_steps: 128               # default; the most recent 128 steps, one U2 position each
+      max_steps: 128               # default; rows per series, one U2 position each
+      pooling: mean                # default null: the most recent max_steps steps, one row each;
+                                   # mean or max: max_history steps pooled into max_steps rows
+      max_history: 300000          # read only with pooling (default PR #21's ts_max_history)
       ts_variates: 10              # = model.ts_variates: pads narrower series with zero channels,
                                    # keeps the first 10 of wider ones; null keeps the stored ones
       max_chars: 1200
@@ -219,13 +237,17 @@ both DNA spans (reference, then variant) first. Skipped rows (over a cap, a rese
 marker, malformed, no answer) are counted per reason; the counts are in each fingerprint entry
 (`skipped`) and in `stream.skip_counts()`. The caps are heuristics standing in for U2's
 768-position limit (see "Position budget" below). SciTS skips no row for its length or channel
-count: it keeps only the most recent `max_steps` steps and pads or cuts channels to
-`ts_variates`. That is not what PR #21 does for a long series: its Intern-S2-397B encoder
-reads up to `ts_max_history` (300,000) steps and pools them into patches, while here every
-kept step is one of U2's 768 positions, so `max_steps` (default 128) drops most of a long
-series. Each change is counted in `adjusted` (`truncated`, `channels_cut`, `nonfinite`), with
-the total of dropped steps as `truncated_steps`; the counts are in each fingerprint entry
-(`adjusted`) and in `stream.adjusted_counts()`, so a run shows how much of its series it lost.
+count, and every row it yields takes one of U2's 768 positions. The run configs pool (`pooling:
+mean`): the stream keeps the most recent `max_history` steps (300,000, PR #21's
+`ts_max_history`, the history its Intern-S2-397B encoder reads) and averages a longer series into
+exactly `max_steps` (128) rows in time order, while a series of at most 128 steps keeps one row
+per step. Without pooling (the stream's default) it keeps only the most recent `max_steps` steps,
+which drops most of a long series (see "SciTS series" below). Channels are padded or cut to
+`ts_variates`. Each change is counted in `adjusted` (`truncated`, `channels_cut`, `nonfinite`,
+`pooled`), with the steps the history cap drops as `truncated_steps` (with pooling only those
+beyond `max_history`) and the kept steps of the pooled series as `pooled_steps`; the counts are
+in each fingerprint entry (`adjusted`) and in `stream.adjusted_counts()`, so a run shows how much
+of its series it lost or summarized.
 A SciTS rank that finds no usable row stops with `ScitsStarvationError` instead of looping.
 KEGG reasoning is long: with it, every KEGG row read on Aurora (1,159 rows) was
 2,023 to 5,249 characters, so `reasoning_answer` skips them all under the 1,200-character cap
@@ -241,18 +263,18 @@ chain hash and the skip count (plus the `adjusted` counters of SciTS and the run
 `rejected` counts once a row was replaced). Two arms can be compared by content, not by ID.
 
 Position budget: U2 compiles one example into at most 768 positions, and the observation rows
-and the text tokens share them. The observation rows are one per kept SciTS step (at most
-`max_steps`), `2 * max_dna_length` for KEGG and the crystal's rows for ALM (at most
-`max_atoms`); the text is the rendered prompt plus about twice the answer (U2 lays the answer
-out as a noisy copy, padded to its block size, and a clean copy). The character caps only
-bound the text roughly. A row whose compiled example is still over 768 positions is not an
-error: the adapter rejects it, the trainer takes the next row of the same stream for the same
-planned record (its slot, example ID and augmentation seed are unchanged), and the stream
-counts it as `rejected` `over_positions`. Both rows keep an entry in the stream's file (the
-second one's `replaces` holds the first one's fingerprint), so a resume replays the same rows,
-and `stream.skip_counts()` includes the rejections. A microbatch that rejects 64 rows stops
-the run: the caps let through rows that do not fit. Rows looked up by example ID have no next
-row, so an overlong one stops the run with the compile error. The streams serve lane L from
+and the text tokens share them. The observation rows are at most `max_steps` per SciTS series
+(one per pooled row, or per kept step without pooling), `2 * max_dna_length` for KEGG and the
+crystal's rows for ALM (at most `max_atoms`); the text is the rendered prompt plus about twice
+the answer (U2 lays the answer out as a noisy copy, padded to its block size, and a clean copy).
+The character caps only bound the text roughly. A row whose compiled example is still over 768
+positions is not an error: the adapter rejects it, the trainer takes the next row of the same
+stream for the same planned record (its slot, example ID and augmentation seed are unchanged),
+and the stream counts it as `rejected` `over_positions`. Both rows keep an entry in the stream's
+file (the second one's `replaces` holds the first one's fingerprint), so a resume replays the
+same rows, and `stream.skip_counts()` includes the rejections. A microbatch that rejects 64 rows
+stops the run: the caps let through rows that do not fit. Rows looked up by example ID have no
+next row, so an overlong one stops the run with the compile error. The streams serve lane L from
 the rank stream `L % ranks`, which is the rank that trains the lane only with one lane per rank,
 so a run with `text_stream` or `native_streams` and `per_rank_batch` other than 1 is refused at
 startup. With `per_rank_batch` 2 on six ranks, lanes 0 and 6 share rank stream 0 but train on
@@ -270,13 +292,24 @@ IDs, and resume replays the stream and skips the rows already consumed (the same
 transform are not part of a text-route row and are dropped.
 A stream that runs out starts a new epoch.
 
+**Known and decided: ALM core and KEGG train on rows the manifest moved out of train.** The
+ALM core and KEGG streams read their native train files, not the manifest's IDs, so they also
+serve the training rows that the split manifest moved out of train because they share a group
+with a held-out row (correction `parent_overlap_with_heldout`: the same crystal for ALM core,
+the same variant for KEGG). In the manifest built for the combined smoke that is 4,550 ALM core
+and 460 KEGG training rows. This is deliberate for now: those rows stay in training, so held-out
+scores on the overlapping groups are not clean. The SciTS stream reads its train shards the
+same way (84 rows moved for `fingerprint_overlap_with_heldout`); that case is not part of this
+decision.
+
 ### SciTS series: pooled rows or Intern-S2 features
 
-By default the SciTS stream keeps only the most recent `max_steps` (128) steps of a series, one
-U2 position each. Most SciTS series are far longer: 28.9% of the 28,515 train series read on
-Aurora have at most 128 steps, but common lengths are 1,000, 5,000, 6,000 and 220,500 steps (the
-longest has 11.1 million), and the combined smoke dropped about 98,000 steps per SciTS row. So
-U2 sees well under 1% of a typical series. PR #21's OLMo arm instead runs the frozen
+Without pooling (the stream's default) the SciTS stream keeps only the most recent `max_steps`
+(128) steps of a series, one U2 position each. Of the 28,515 train series read on Aurora, 28.9%
+have at most 128 steps and are seen whole. The median series has at most about 6,000 steps, so it
+keeps at least about 2% of them; common lengths are 1,000, 5,000, 6,000 and 220,500 steps (128 is
+under 0.1% of the last), and the longest series has 11.1 million. The first combined smoke, which
+did not pool, dropped about 98,000 steps per SciTS row. PR #21's OLMo arm instead runs the frozen
 Intern-S2-397B time-series encoder over the most recent 300,000 steps (`ts_max_history`) and
 gets 249 rows per series: `tokens_per_instance` is measured at `max_ts_length` 512 with 10
 variates, and `_pad_intern_s2_tokens` pools a longer output to 249 rows with
@@ -284,17 +317,17 @@ variates, and `_pad_intern_s2_tokens` pools a longer output to 249 rows with
 
 | Option | What U2 gets | Needs | Same features as PR #21 |
 |---|---|---|---|
-| (c) pooled rows, `pooling: mean` | the whole kept history (up to 300,000 steps) pooled into at most `max_steps` rows, through the linear encoder | nothing more: in the tree, opt-in | no: a linear encoder over pooled values |
+| (c) pooled rows, `pooling: mean` | the whole kept history (up to 300,000 steps) pooled into at most `max_steps` rows, through the linear encoder | nothing more: in the tree, and set in the smoke and production run configs | no: a linear encoder over pooled values |
 | (a) Intern-S2 inside the U2 venv | Intern-S2 features computed in the run | a compatibility layer for transformers 4.57.6 (below) and a parity check against the 5.2 venv on Aurora | only if that check passes |
 | (b) precomputed Intern-S2 features | PR #21's frozen encoder output, read per row like the ALM Orb cache | one feature job in the 5.2 venv, about 50 to 65 GB of project storage, a cached-feature encoder and stream option (not written yet) | yes, apart from PR #21's training-time dropout (below) |
 
 For a fair U2-versus-OLMo comparison (b) is the one to use: both arms then read the same frozen
 encoder output and differ only in the backbone and the trained projector. (c) is the interim
-that needs no job. It lets U2 see the whole history, but through a weaker encoder than OLMo's,
-so a SciTS gap between the arms would mix encoder and backbone effects. (a) is not recommended
-(see below).
+that needs no job, and the decided setting of the runs until (b) exists. It lets U2 see the whole
+history, but through a weaker encoder than OLMo's, so a SciTS gap between the arms would mix
+encoder and backbone effects. (a) is not recommended (see below).
 
-#### Pooled rows (in the tree, off by default)
+#### Pooled rows (set in the smoke and production run configs)
 
 ```yaml
     scits_qa:
@@ -316,11 +349,14 @@ those series summarize; `pooled_steps / (pooled * max_steps)` is the mean number
 row), and `truncated_steps` then counts only the steps beyond `max_history`. Pooling is
 deterministic, so replay and fingerprints hold. `max_history` without `pooling` is refused.
 
-To switch a run to it, add `pooling: mean` to `native_streams.scits_qa` in both
-`configs/u2_combined_smoke.yaml` and `configs/u2_production_train.yaml` (a test keeps their
-stream options equal). `max_steps` can stay 128; 249 would match PR #21's row count and leave
-519 positions for the text. The combined smoke that passed on Aurora ran without pooling, so run
-the smoke again after the switch and read the `adjusted` and `rejected` counts.
+The stream's default stays `pooling: null`. Both `configs/u2_combined_smoke.yaml` and
+`configs/u2_production_train.yaml` set `pooling: mean` and `max_history: 300000` in
+`native_streams.scits_qa` (a test keeps their stream options equal, and another reads pooled rows
+through them). The Intern-S2 run config does not pool: its encoder pools the stored series itself.
+`max_steps` stays 128; 249 would match PR #21's row count and leave 519 positions for the text.
+The combined smoke that passed on Aurora ran without pooling (and with Tulu 3), so the next
+combined smoke is the first to run pooled rows: read its `adjusted` (`pooled`, `pooled_steps`) and
+`rejected` counts.
 
 #### Intern-S2 inside the U2 venv: what fails
 
@@ -438,19 +474,24 @@ design's dry-run train command and builds its run config, so a design that the t
 refuse fails there.
 `configs/u2_production.yaml` is the `tools/train_arm.py` form of the same budget: `src/train.py`
 refuses its `options.device` and `options.backend_options` (the device comes from the launch, the
-backend options from `model.backend_options`).
+backend options from `model.backend_options`). On that path the real U2 adapter refuses
+`exclude_tasks` (its example store needs rows for every text-route task; only the toy `plan`
+and `run --dry-run` accept it), so that file still plans `text_lm`.
 
 `configs/u2_production_train.yaml` holds the matched budget apart from the run length, regime
-`joint_6task_tulu3` with `text_route_only`, the stream options of the combined smoke (the same caps,
-SciTS `ts_variates` 10 and `resampled: false`, and KEGG `answer_only`; a test keeps the two files
-equal) and the manifest placeholder that refuses to start. It sets no seed.
+`joint_6task_tulu3` with `text_route_only` and `exclude_tasks: [text_lm]` (no Tulu 3 stream), the
+stream options of the combined smoke (the same caps, SciTS pooled rows with `ts_variates` 10 and
+`resampled: false`, and KEGG `answer_only`; a test keeps the two files equal) and the manifest
+placeholder that refuses to start. It sets no seed.
 
 `configs/u2_production_train_intern_s2.yaml`, the run config of
-`PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2`, is that file with two SciTS settings changed, as PR #21
-feeds the Intern-S2-397B encoder: `ts_variates: null` (each series keeps its stored channels; the
-encoder takes any count, and `model.ts_variates` 10 only sizes its token-count probe) and
-`max_steps: 300000` (PR #21's `ts_max_history`, the encoder's own history cap). A test keeps every
-other field equal to the production file, so the matched budget is the same. The longer history
+`PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2`, is that file with the SciTS input changed, as PR #21
+feeds the Intern-S2-397B encoder: no stream pooling (the encoder pools the series itself, so the
+production file's `pooling` and `max_history` are left out), `ts_variates: null` (each series keeps
+its stored channels; the encoder takes any count, and `model.ts_variates` 10 only sizes its
+token-count probe) and `max_steps: 300000` (PR #21's `ts_max_history`, the encoder's own history
+cap). A test keeps every other field equal to the production file, so the matched budget and the
+mixture (no Tulu 3) are the same. The longer history
 costs no extra U2 positions: the encoder's patch stride grows with the series (a 250th of its
 length above 500 steps), so it emits about 250 rows for any longer series and about half the
 steps for a shorter one, and PRISM keeps at most `min(tokens_per_instance(), max_ts_length)`,
@@ -481,28 +522,41 @@ smoke run configs set accumulation 2 and warm-up 2, so the KEGG and combined smo
 `trace_dir` and `example_store.*` have no counterpart on this path and must stay null;
 `training.u2.resume_verify` must stay true. The design's `data.mixture_preset` (of
 `data.mixture_config`) must give the same task and bucket weights as the plan's mixture: the
-regime, restricted to the text-route tasks when `text_route_only` is set. The six-task design is
-refused at startup, as its `training.u2.text_route_only=false` disagrees with the run config. Every
+regime, restricted to the text-route tasks when `text_route_only` is set and without the tasks of
+`exclude_tasks` (so the designs set `u2_text_route_no_tulu3`). The six-task design is refused at
+startup, as its `training.u2.text_route_only=false` disagrees with the run config. Every
 production design sets `+training.max_dna_length=128`, the KEGG stream's span length, so the DNA
 encoder's slot size matches it.
+
+The data streams of the run config must match the tasks the plan draws, also checked at startup
+(`check_streams` in `src/training/backend_train.py`), before the manifest and the model load. A
+stream for a task the plan never draws is refused, not ignored, because it would open and check its
+data for rows no record asks for: a `text_stream` block in a run that excludes `text_lm`, or a
+`native_streams` entry for a task outside the regime. A task the plan draws with no stream is
+refused too unless `options.example_loader` serves it; otherwise the run would stop at that task's
+first record.
 
 ### Combined smoke run
 
 `PRISM-U2-PRODUCTION-COMBINED-SMOKE` (1 node, six ranks, one hour, 10 steps, save 5, eval
-10) runs the four text-route tasks of the preset `u2_text_route_tulu3` together: `text_lm`
-(Tulu text), `alm_core` (with the Orb cache), `scits_qa` and `kegg_qa`. Its stream options are
-in `configs/u2_combined_smoke.yaml`, with small caps, `max_dna_length` 128 and KEGG
-`answer_only` (as in the KEGG-only smoke: with `reasoning_answer` every KEGG row is over
-`max_chars` 1200 and the stream skips them all). Besides the
-`PRISM_U2_*` variables it reads `PRISM_TULU3_ROOT`, `PRISM_ALM_ROOT`, `PRISM_ALM_ORB_CACHE`,
-`PRISM_SCITS_ROOT`, `PRISM_KEGG_ROOT` and `PRISM_KEGG_DNA_TOKENIZER` from the job environment
-(the ALM and SciTS streams expand `${VAR}` in their paths like the KEGG stream does). The
+10) runs the three modality tasks of the preset `u2_text_route_no_tulu3` together, a third each:
+`alm_core` (with the Orb cache), `scits_qa` (pooled rows) and `kegg_qa`; `text_lm` is excluded
+as in the production run. Its stream options are in `configs/u2_combined_smoke.yaml`, with small
+caps, `max_dna_length` 128 and KEGG `answer_only` (as in the KEGG-only smoke: with
+`reasoning_answer` every KEGG row is over `max_chars` 1200 and the stream skips them all). Besides
+the `PRISM_U2_*` variables it reads `PRISM_ALM_ROOT`, `PRISM_ALM_ORB_CACHE`, `PRISM_SCITS_ROOT`,
+`PRISM_KEGG_ROOT` and `PRISM_KEGG_DNA_TOKENIZER` from the job environment (the ALM and SciTS
+streams expand `${VAR}` in their paths like the KEGG stream does); it reads no Tulu 3 data. The
 manifest digest in the config is a placeholder until the frozen split manifest is pinned. The
-first combined smoke on Aurora spent about 19 minutes before its first window (model, manifest
-and plan load) and about 15 seconds per window, 22 to 27 minutes in all, so the design asks for
-one hour rather than 30 minutes. Launch it through the design: `configs/u2_combined_smoke.yaml`
-with the model group alone is refused at startup, as the default training group disagrees with
-its budget (the same holds for `configs/u2_kegg_smoke.yaml`).
+manifest built on Aurora for the first combined smoke covers `text_lm`, `alm_core`, `scits_qa`
+and `kegg_qa`, and it serves this plan as it is: the plan reads the training rows of the tasks it
+draws only, and a test builds a plan without `text_lm` from such a four-task manifest. The first
+combined smoke on Aurora spent about 19 minutes before its first window (model, manifest and plan
+load) and about 15 seconds per window, 22 to 27 minutes in all, so the design asks for one hour
+rather than 30 minutes. That smoke also trained `text_lm` and kept 128 raw SciTS steps per row;
+the next one is the first to run the current config. Launch it through the design:
+`configs/u2_combined_smoke.yaml` with the model group alone is refused at startup, as the default
+training group disagrees with its budget (the same holds for `configs/u2_kegg_smoke.yaml`).
 
 ### Where a run writes, and what to watch
 
@@ -616,7 +670,7 @@ default of 16 would not fit 6 ranks on a node) the output has this shape:
    rank sees its tile as `xpu:0`).
 4. `--- mpiexec line ---`: `mpiexec $HOSTFILE_ARG -n <6 x nodes> -ppn 6 --cpu-bind depth --depth 8 bash -lc '...'`.
 5. `--- train command (run by every rank) ---`: `python src/train.py
-   model=u2_native_omnimodal training=u2_production data.mixture_config=... data.mixture_preset=u2_text_route_tulu3
+   model=u2_native_omnimodal training=u2_production data.mixture_config=... data.mixture_preset=u2_text_route_no_tulu3
    data.sample_every=microbatch training.max_steps=5000 training.u2.text_route_only=True system.seed=42
    +u2_train.config=configs/u2_production_train.yaml +training.max_dna_length=128
    data.<root>=... training.device=xpu exp.id=... hydra.run.dir=<run-dir>/u2-prod-001`.
@@ -682,6 +736,10 @@ in dry-run mode:
   that most rows fit U2's 768 positions (a row that does not is replaced by the next row of its
   stream). Revisit them (both files together) from the smoke's skip and `rejected` counts and the
   SciTS `adjusted` counts.
+- Tulu 3 stays out of the U2 runs while nothing trainable is on the text path; a run that trains
+  such a tensor needs its own decision on `text_lm` (and a `text_stream` block).
+- `tools/u2_data_readiness.py --scope text-route` still checks the Tulu 3 root, which the U2 runs
+  no longer read.
 - The rows and features store of the `tools/train_arm.py` path (`options.example_store`) has no
   builder in the repository yet; the `training.u2.example_store.*` keys are not read and must
   stay null.

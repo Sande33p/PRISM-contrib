@@ -441,6 +441,69 @@ def test_a_mixture_preset_other_than_the_planned_mixture_is_refused(tmp_path):
     restricted = {**route, "training": {"u2": {"text_route_only": True}}}
     config, _ = bt.workflow_config({"config": str(joint)}, **base, cfg=restricted)
     assert config.options["text_route_only"] is True
+    # Without text_lm (options.exclude_tasks) only the preset without Tulu 3 is that mixture.
+    options = {"example_loader": LOADER, "text_route_only": True, "exclude_tasks": ["text_lm"]}
+    no_tulu = _config_file(tmp_path, regime="joint_6task_tulu3", options=options)
+    with pytest.raises(bt.BackendTrainError, match="tasks without \\['text_lm'\\] \\("):
+        bt.workflow_config({"config": str(no_tulu)}, **base, cfg=restricted)
+    design = {
+        "data": {"mixture_config": mixture, "mixture_preset": "u2_text_route_no_tulu3"},
+        "training": {"u2": {"text_route_only": True}},
+    }
+    config, _ = bt.workflow_config({"config": str(no_tulu)}, **base, cfg=design)
+    assert config.options["exclude_tasks"] == ["text_lm"]
+    assert bt.plan_tasks(config) == ("alm_core", "scits_qa", "kegg_qa")
+
+
+@pytest.mark.parametrize(
+    ("regime", "options", "match"),
+    [
+        ("joint_6task_tulu3", {"exclude_tasks": ["text_lm"]}, "needs options.text_route_only"),
+        ("joint_6task_tulu3", {"exclude_tasks": "text_lm"}, "must be a list of task IDs"),
+        ("joint_6task_tulu3", {"exclude_tasks": ["text_lm"] * 2}, "lists a task twice"),
+        ("joint_6task_tulu3", {"exclude_tasks": ["kegg_qa"]}, r"only \['text_lm'\], not"),
+        ("single_kegg_qa", {"exclude_tasks": ["text_lm"]}, r"cannot exclude \['text_lm'\]"),
+    ],
+)
+def test_exclude_tasks_is_checked_before_the_manifest_loads(tmp_path, regime, options, match):
+    """Only text_lm can be left out, of a text-route plan that draws it; checked at startup."""
+    route = {} if "needs" in match else {"text_route_only": True}
+    path = _config_file(
+        tmp_path, regime=regime, options={"example_loader": LOADER, **route, **options}
+    )
+    with pytest.raises(bt.BackendTrainError, match=match):
+        bt.workflow_config(
+            {"config": str(path)}, arm="u2_native", seed=1, world_size=1, output_dir=str(tmp_path)
+        )
+
+
+def test_the_configured_streams_must_match_the_planned_tasks(tmp_path):
+    """Checked at startup: no stream for a task the plan never draws, none missing."""
+    base = dict(arm="u2_native", seed=1, world_size=1, output_dir=str(tmp_path))
+    streams = {task: {"root": "unused"} for task in ("alm_core", "scits_qa", "kegg_qa")}
+    plan = {"text_route_only": True, "exclude_tasks": ["text_lm"], "native_streams": streams}
+
+    def check(regime, options):
+        path = _config_file(tmp_path, regime=regime, options=options)
+        return bt.workflow_config({"config": str(path)}, **base)
+
+    config, _ = check("joint_6task_tulu3", plan)
+    assert bt.plan_tasks(config) == tuple(streams)
+    # A Tulu 3 stream in a run that excludes text_lm is refused, not ignored.
+    with pytest.raises(bt.BackendTrainError, match="options.text_stream \\(text_lm\\)"):
+        check("joint_6task_tulu3", {**plan, "text_stream": {"tasks": ["text_lm"]}})
+    # So is a modality stream the regime never draws.
+    with pytest.raises(bt.BackendTrainError, match="options.native_streams.alm_core"):
+        check("single_kegg_qa", {"text_route_only": True, "native_streams": streams})
+    # A planned task with no stream stops here unless the example loader serves it.
+    missing = {**plan, "native_streams": {"alm_core": {}, "kegg_qa": {}}}
+    with pytest.raises(bt.BackendTrainError, match="draws \\['scits_qa'\\].*no stream serves"):
+        check("joint_6task_tulu3", missing)
+    config, _ = check("joint_6task_tulu3", {**missing, "example_loader": LOADER})
+    assert "scits_qa" not in config.options["native_streams"]
+    # Without text_route_only the plan draws the structured-decoder tasks, which no stream serves.
+    with pytest.raises(bt.BackendTrainError, match="set options.text_route_only"):
+        check("joint_6task_tulu3", {"native_streams": streams})
 
 
 # ---- resume through PRISM's resume setting ---------------------------------------------------
@@ -970,6 +1033,7 @@ def test_a_failed_adapter_run_reports_the_error_and_skips_the_barrier(monkeypatc
 # ---- streamed rows: the run's start window and rows over U2's position budget ---------------
 
 TEXT_ROUTE_TASKS = ("text_lm", "alm_core", "scits_qa", "kegg_qa")
+MODALITY_TASKS = ("alm_core", "scits_qa", "kegg_qa")
 OVERLONG = " ".join(["7"] * 400)  # compiles to 809 positions, over U2's 768
 
 
@@ -1067,6 +1131,67 @@ def test_a_resume_starts_a_stream_whose_first_record_is_after_the_checkpoint(
     resume = str(tmp_path / "split2" / "checkpoints" / "step-000002")
     with pytest.raises(ValueError, match="rank 1 at window 2: u2_stream_kegg_qa_rank1.jsonl is"):
         run({bt.SECTION: {**cfg[bt.SECTION], "resume": resume}}, tmp_path / "split3")
+
+
+def _four_task_manifest(tmp_path):
+    """Write a frozen manifest of text_lm, alm_core, scits_qa and kegg_qa, like the pinned one.
+
+    The split manifest built on Aurora for the combined smoke covers exactly these four tasks
+    (text_lm training only); this is the synthetic manifest restricted to them.
+    """
+    from src.data import split_manifest as sm
+    from src.training.arm_toy import synthetic_manifest
+
+    full = synthetic_manifest()
+    manifest = dataclasses.replace(
+        full,
+        tasks=tuple(entry for entry in full.tasks if entry.task in TEXT_ROUTE_TASKS),
+        records=tuple(record for record in full.records if record.task in TEXT_ROUTE_TASKS),
+    )
+    assert {entry.task for entry in manifest.tasks} == set(TEXT_ROUTE_TASKS)
+    assert manifest.digest != full.digest
+    path = tmp_path / "split_manifest.json"
+    sm.write_manifest(path, manifest)
+    return path, manifest
+
+
+def test_a_four_task_manifest_serves_a_plan_without_text_lm(tmp_path, toy, monkeypatch):
+    """The pinned manifest also holds text_lm; a plan that excludes it reads only its tasks.
+
+    The manifest loads with its pinned digest, the plan draws only alm_core, scits_qa and
+    kegg_qa (a third each), and a run whose provider has no Tulu 3 stream trains every window:
+    a text_lm record would have stopped it ("not served").
+    """
+    path, manifest = _four_task_manifest(tmp_path)
+    options = {"text_route_only": True, "exclude_tasks": ["text_lm"]}
+    pin = dict(manifest_path=str(path), manifest_digest=manifest.digest)
+    cfg = section(regime="joint_6task_tulu3", windows=6, accumulation=2, options=options, **pin)
+    config, _ = bt.workflow_config(
+        cfg[bt.SECTION], arm="u2_native", seed=1, world_size=1, output_dir=str(tmp_path)
+    )
+    loaded = aw.load_manifest(config)
+    assert loaded.digest == manifest.digest and loaded.records_for("text_lm", "train")
+    plan = aw.build_plan(config, loaded, mixture=aw._text_route_mixture(config))
+    assert dict(plan.regime.weights) == pytest.approx(dict.fromkeys(MODALITY_TASKS, 1 / 3))
+    assert set(plan.realized_counts()) == set(MODALITY_TASKS)
+    text_ids = {record.example_id for record in loaded.records_for("text_lm")}
+    assert not text_ids & {record.example_id for record in plan.records}
+    # The same manifest plans text_lm when the run config keeps it (the earlier plans).
+    kept = dataclasses.replace(config, options={"text_route_only": True})
+    with_tulu = aw.build_plan(kept, loaded, mixture=aw._text_route_mixture(kept))
+    assert set(with_tulu.realized_counts()) == {"text_lm", *MODALITY_TASKS}
+    # Through the trainer: the modality streams alone serve the whole run.
+    use_streams(monkeypatch, tmp_path / "trace", tasks=MODALITY_TASKS)
+    result = run(cfg, tmp_path / "run")
+    assert result.next_window == 6 and result.stepped_windows == 6
+    written = rt.SchedulePlan.from_json((tmp_path / "run" / aw.PLAN_FILE).read_text())
+    assert written.digest == plan.digest
+    # The run records what it left out: the option is in the run manifest and the config digest.
+    described = json.loads((tmp_path / "run" / aw.RUN_FILE).read_text())
+    assert described["manifest_digest"] == manifest.digest
+    assert described["config"]["options"]["exclude_tasks"] == ["text_lm"]
+    assert described["config_digest"] == config.digest != kept.digest
+    assert set(described["realized_counts"]) == set(MODALITY_TASKS)
 
 
 def test_a_row_over_the_position_budget_is_replaced_by_the_next_row_of_its_stream(

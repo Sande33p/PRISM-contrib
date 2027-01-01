@@ -169,6 +169,37 @@ def test_full_regime_plan_builds(manifest):
     assert len(full.records) == 5000 * 4 * 6
 
 
+def test_exclude_tasks_leaves_text_lm_out_of_the_text_route_plan_only(tmp_path, manifest):
+    """``options.exclude_tasks`` reshapes a text-route plan; the arms' matched plans keep Tulu 3."""
+    route = make_config(tmp_path, windows=40, options={"text_route_only": True})
+    no_text = dataclasses.replace(route, options={**route.options, "exclude_tasks": ["text_lm"]})
+    kept = aw.build_plan(route, manifest, mixture=aw._text_route_mixture(route))
+    dropped = aw.build_plan(no_text, manifest, mixture=aw._text_route_mixture(no_text))
+    assert set(kept.realized_counts()) == {"text_lm", "alm_core", "scits_qa", "kegg_qa"}
+    assert set(dropped.realized_counts()) == {"alm_core", "scits_qa", "kegg_qa"}
+    thirds = dict.fromkeys(("alm_core", "scits_qa", "kegg_qa"), 1 / 3)
+    assert dict(dropped.regime.weights) == pytest.approx(thirds)
+    # Recorded in the config digest; the matched fields do not change.
+    assert no_text.digest != route.digest and no_text.matched() == route.matched()
+    for options, match in (
+        ({"exclude_tasks": ["text_lm"]}, "needs options.text_route_only"),
+        ({"text_route_only": True, "exclude_tasks": ["alm_core"]}, "may list only"),
+        ({"text_route_only": True, "exclude_tasks": "text_lm"}, "must be a list"),
+    ):
+        with pytest.raises(aw.WorkflowError, match=match):
+            aw._text_route_mixture(dataclasses.replace(route, options=options))
+    # The arms of a matched comparison carry no options: each plans the whole regime.
+    for config in aw.iter_arm_configs(no_text):
+        assert aw._text_route_mixture(config) is None
+    assert "text_lm" in aw.build_plan(aw.iter_arm_configs(no_text)[0], manifest).realized_counts()
+    # The command line plans a run config with the option the same way.
+    path = tmp_path / "no_text.json"
+    path.write_text(json.dumps(no_text.to_dict()), encoding="utf-8")
+    assert aw.main(["plan", "--config", str(path), "--output-dir", str(tmp_path / "p")]) == 0
+    written = rt.SchedulePlan.from_json((tmp_path / "p" / aw.PLAN_FILE).read_text())
+    assert written.digest == dropped.digest
+
+
 # --------------------------------------------------------------------------------------------
 # Arms, data order and trace
 # --------------------------------------------------------------------------------------------

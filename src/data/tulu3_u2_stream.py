@@ -30,11 +30,14 @@ the trainer replaces a row that fails it by the stream's next row, see ``replace
 looking at the record's example ID, and logs a content fingerprint per example in a
 per-rank file so two arms can be compared by content.
 
-On the U2 path Tulu 3 is a training task and the language-only part of the mixture: its rows
-carry no observation and no features. ``stream_from_options``, which builds the stream the
-trainers use, therefore serves only ``text_lm`` records and only rows the frozen split manifest
-holds as training rows: the ``train`` side of the eval hash, at the manifest's fraction
-(``TULU3_EVAL_FRACTION``).
+On the U2 path Tulu 3 is the language-only task: its rows carry no observation and no
+features, so while the U2 backbone is frozen they train nothing, and the U2 run configs leave
+``text_lm`` out (``options.exclude_tasks``; a run that excludes it refuses a ``text_stream``
+block at startup). A run that does train it reads it through ``stream_from_options``, which
+builds the stream the trainers use and serves only ``text_lm`` records and only rows the frozen
+split manifest holds as training rows: the ``train`` side of the eval hash, at the manifest's
+fraction (``TULU3_EVAL_FRACTION``). Those option checks run when the stream is built, with the
+run's provider, not at startup.
 """
 
 from __future__ import annotations
@@ -504,7 +507,7 @@ def check_layout(config: Any) -> None:
 def stream_from_options(options: Mapping[str, Any], config: Any) -> Tulu3U2Stream:
     """Build the trainer's stream from ``options.text_stream`` and the workflow config.
 
-    The stream serves the language-only training task ``text_lm`` and only rows the split
+    The stream serves the language-only task ``text_lm`` for training, and only rows the split
     manifest holds as training rows, so ``tasks`` must be ``[text_lm]``, ``split`` must be
     ``train`` and ``eval_fraction`` must be the manifest's ``TULU3_EVAL_FRACTION``; each may be
     left out. Another value is refused: it would put Tulu rows in a modality task's slots, or
@@ -529,8 +532,8 @@ def stream_from_options(options: Mapping[str, Any], config: Any) -> Tulu3U2Strea
     split = options.get("split", "train")
     if split != "train":
         raise ValueError(
-            f"text_stream.split must be 'train', got {split!r}: Tulu 3 is a training task on "
-            "this path, and its held-out rows stay out of training"
+            f"text_stream.split must be 'train', got {split!r}: the stream serves Tulu 3 for "
+            "training, and its held-out rows stay out of training"
         )
     eval_fraction = options.get("eval_fraction", TULU3_EVAL_FRACTION)
     if eval_fraction != TULU3_EVAL_FRACTION:

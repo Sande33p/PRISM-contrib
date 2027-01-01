@@ -6,13 +6,16 @@
 # model.ts_encoder_id=<weights file> on the command line.
 #
 # Everything but the SciTS stream is configs/u2_production_train.yaml: the matched budget (a test
-# keeps the two files equal apart from the two SciTS keys below), regime joint_6task_tulu3 with
-# text_route_only, the stream caps, the ${...} data roots and the manifest placeholder that refuses
-# to start. Like that file it sets no seed, windows, save_every or eval_every: system.seed and the
+# keeps the two files equal apart from the SciTS keys below), regime joint_6task_tulu3 with
+# text_route_only and exclude_tasks [text_lm] (alm_core, scits_qa and kegg_qa, a third each; no
+# Tulu 3), the stream caps, the ${...} data roots and the manifest placeholder that refuses to
+# start. Like that file it sets no seed, windows, save_every or eval_every: system.seed and the
 # training.* keys of the design give them, and a field that disagrees with its Hydra key refuses
 # the run.
 #
 # SciTS differs in what the encoder reads, as in PR #21:
+# - no pooling: the production file's pooling: mean and max_history are left out. The stream
+#   passes the series on, and the Intern-S2 encoder pools it itself.
 # - ts_variates null: each series keeps its stored channels. The Intern-S2 encoder takes any
 #   channel count; the linear encoder of the production file needs exactly 10 (model.ts_variates,
 #   which here only sizes the encoder's token-count probe).
@@ -21,7 +24,8 @@
 #   pools a series into about 250 rows whatever its length (about half the steps for one shorter
 #   than 500), and PRISM caps them at min(its row count for max_ts_length steps, max_ts_length),
 #   249 with max_ts_length 512, so a SciTS row leaves over 500 of U2's 768 positions for the
-#   text. The linear encoder of the production file keeps 128 steps, one position each.
+#   text. The production file's stream pools up to the same 300,000 steps into at most 128 rows
+#   for its linear encoder, one position each.
 arm: u2_native
 regime: joint_6task_tulu3
 accumulation: 4
@@ -42,10 +46,7 @@ adapter: src.training.u2_arm_adapter:build_adapter
 provider: src.training.u2_arm_adapter:build_provider
 options:
   text_route_only: true
-  text_stream:
-    tasks: [text_lm]
-    eval_fraction: 0.01
-    max_chars: 1500
+  exclude_tasks: [text_lm]      # Tulu 3 is left out of U2's runs, as in the production file
   native_streams:
     alm_core:
       alm_root: ${PRISM_ALM_ROOT}

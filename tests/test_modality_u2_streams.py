@@ -704,17 +704,32 @@ def test_scits_pooling_options_are_checked(tmp_path):
         ms._check_keys("scits_qa", {"pool": "mean"}, scits.OPTION_KEYS)
 
 
-def test_scits_pooling_is_a_one_line_opt_in_for_the_run_configs(tmp_path, monkeypatch):
-    """``pooling: mean`` added to the SciTS options of either run config is accepted."""
+def test_both_run_configs_pool_scits_rows_over_pr21s_history(tmp_path, monkeypatch):
+    """The smoke and production configs pool each series (mean) into at most 128 rows.
+
+    The kept history is PR #21's 300,000 steps; a longer series gives exactly max_steps rows
+    and a short one keeps one row per step. The Intern-S2 config does not pool (its encoder
+    does; see tests/test_launch_u2.py).
+    """
+    pytest.importorskip("webdataset")
     root = tmp_path / "scits"
-    (root / "text" / "shards").mkdir(parents=True)
+    # Six shards, one per rank (shards[rank::6]); rank 0's holds a long and a short series.
+    first = _rows("a", 1, steps=1000, channels=1) + _rows("b", 1, steps=8, channels=1)
+    others = [_rows(f"z{rank}", 1, steps=4, channels=1) for rank in range(1, 6)]
+    _scits_dir(root / "text" / "shards", [first, *others])
     monkeypatch.setenv("PRISM_SCITS_ROOT", str(root))
     for name in ("u2_combined_smoke", "u2_production_train"):
         data = yaml.safe_load((REPO_ROOT / "configs" / f"{name}.yaml").read_text())
-        options = {**data["options"]["native_streams"]["scits_qa"], "pooling": "mean"}
+        options = data["options"]["native_streams"]["scits_qa"]
         assert set(options) <= scits.OPTION_KEYS
+        assert options["pooling"] == "mean" and options["max_steps"] == 128
+        assert options["max_history"] == scits.DEFAULT_MAX_HISTORY == 300_000
         factories = scits.factories_from_options(options, ranks=6)
         assert sorted(factories) == list(range(6))
+        dataset = factories[0]()
+        shapes = sorted(tuple(_input(row).shape) for row in dataset)
+        assert shapes == [(1, 8, options["ts_variates"]), (1, 128, options["ts_variates"])]
+        assert dataset.adjusted == Counter(pooled=1, pooled_steps=1000)
 
 
 def test_scits_local_shards_pool_long_multichannel_rows(tmp_path):

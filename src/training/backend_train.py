@@ -75,6 +75,7 @@ ALLOWED_OPTIONS = frozenset(
         "example_loader",
         "example_store",
         "text_route_only",
+        "exclude_tasks",
         "text_stream",
         "native_streams",
         "u2_projector",
@@ -245,8 +246,11 @@ def build_provider(config: aw.WorkflowConfig) -> BackendExampleProvider | _Strea
     """Provider factory: ``options['example_loader']`` is a ``module:callable`` factory.
 
     With ``options['text_stream']`` the text-stream tasks (``text_lm``) are read from the
-    native Tulu 3 parquet rows (``src.data.tulu3_u2_stream``), and ``example_loader`` is
-    only needed for the other text-route tasks.
+    native Tulu 3 parquet rows (``src.data.tulu3_u2_stream``), and with
+    ``options['native_streams']`` the modality tasks from their native files;
+    ``example_loader`` is only needed for a planned task no stream serves. Which streams a run
+    may configure is checked at startup (:func:`check_streams`); the streams check their own
+    options here, when the provider is built.
     """
     options = dict(config.options)
     reference = options.get("example_loader")
@@ -721,13 +725,88 @@ def _weights_text(weights: Mapping[str, float]) -> str:
     return ", ".join(f"{key} {value:.4g}" for key, value in sorted(weights.items()))
 
 
+def _plan_label(config: aw.WorkflowConfig) -> str:
+    """Describe the mixture a run's plan samples, for error messages."""
+    label = f"regime {config.regime!r}"
+    if dict(config.options).get("text_route_only"):
+        label += " restricted to text-route tasks"
+        excluded = aw.excluded_tasks(config)
+        if excluded:
+            label += f" without {list(excluded)}"
+    return label
+
+
+def plan_tasks(config: aw.WorkflowConfig) -> tuple[str, ...]:
+    """Return the tasks the run's plan draws, in the mixture's order.
+
+    The plan samples the run config's ``regime`` of the PR #21 mixture, restricted to the
+    text-route tasks when ``options.text_route_only`` is set and without the tasks of
+    ``options.exclude_tasks`` (see ``trainer_zone_a_new.excluded_tasks``). Only the mixture file
+    is read, so :func:`workflow_config` refuses an option the plan cannot honour before the
+    manifest and the model load.
+    """
+    from src.data.hierarchical_mixture import resolve_hierarchical_preset
+
+    try:
+        mixture = aw._text_route_mixture(config) or bplan.load_mixture()
+        weights = resolve_hierarchical_preset(mixture, config.regime)
+    except (OSError, ValueError) as exc:
+        raise BackendTrainError(str(exc)) from exc
+    return tuple(task for task, weight in weights.items() if weight > 0)
+
+
+def check_streams(config: aw.WorkflowConfig, tasks: Sequence[str]) -> None:
+    """Refuse data streams that do not match the planned ``tasks``, before any data opens.
+
+    Every stream must serve a task the plan draws. A stream for another task would still open
+    and check its data although no record asks for a row: a ``text_stream`` block in a run that
+    excludes ``text_lm`` would need ``PRISM_TULU3_ROOT`` and read the Tulu 3 files, so it is
+    refused rather than ignored. Without ``options.example_loader`` every planned task also
+    needs a stream; otherwise the run would stop at that task's first record, after the
+    manifest and the model load.
+    """
+    options = dict(config.options)
+    served: dict[str, str] = {}
+    if options.get("text_stream") is not None:
+        from src.data.tulu3_u2_stream import TEXT_TASK
+
+        served[TEXT_TASK] = f"options.text_stream ({TEXT_TASK})"
+    native = options.get("native_streams")
+    if isinstance(native, Mapping):
+        for task in native:
+            served[str(task)] = f"options.native_streams.{task}"
+    unused = [where for task, where in served.items() if task not in tasks]
+    if unused:
+        raise BackendTrainError(
+            f"the plan draws {list(tasks)} ({_plan_label(config)}), so {unused} would serve no "
+            f"record: remove {'it' if len(unused) == 1 else 'them'} from the run config (a "
+            "stream opens and checks its data even when no record reads it)"
+        )
+    if options.get("example_loader") is None:
+        missing = [task for task in tasks if task not in served]
+        if missing:
+            if any(bplan.TASK_ROUTES.get(task) != (TEXT,) for task in missing):
+                advice = "set options.text_route_only: structured decoders are not trained here"
+            else:
+                advice = (
+                    "give each a stream (options.native_streams, or options.text_stream for "
+                    "text_lm) or leave it out of the plan (options.exclude_tasks for text_lm)"
+                )
+            raise BackendTrainError(
+                f"the plan draws {missing} ({_plan_label(config)}), but no stream serves them "
+                f"and options.example_loader is not set: {advice}. The run would otherwise stop "
+                "at their first record"
+            )
+
+
 def check_mixture(config: aw.WorkflowConfig, cfg: Any) -> None:
     """Refuse a run whose ``data.mixture_preset`` is not the mixture its plan samples.
 
     The plan samples the run config's ``regime`` of the PR #21 mixture, restricted to the
-    text-route tasks when ``options.text_route_only`` is set. The design states its mixture as
-    ``data.mixture_preset`` (of ``data.mixture_config``); both must give the same task and bucket
-    weights. Without ``data.mixture_preset`` there is nothing to compare.
+    text-route tasks when ``options.text_route_only`` is set and without the tasks of
+    ``options.exclude_tasks``. The design states its mixture as ``data.mixture_preset`` (of
+    ``data.mixture_config``); both must give the same task and bucket weights. Without
+    ``data.mixture_preset`` there is nothing to compare.
     """
     preset = hydra_value(cfg, "data.mixture_preset")
     if preset is None:
@@ -748,12 +827,9 @@ def check_mixture(config: aw.WorkflowConfig, cfg: Any) -> None:
         math.isclose(want[key], got[key], rel_tol=1e-9, abs_tol=1e-12) for key in want
     )
     if not same:
-        restricted = (
-            " restricted to text-route tasks" if dict(config.options).get("text_route_only") else ""
-        )
         raise BackendTrainError(
             f"data.mixture_preset {preset!r} ({_weights_text(want)}) is not the mixture the plan "
-            f"samples, regime {config.regime!r}{restricted} ({_weights_text(got)})"
+            f"samples, {_plan_label(config)} ({_weights_text(got)})"
         )
 
 
@@ -773,10 +849,11 @@ def workflow_config(
     may repeat it but not differ from it. ``ranks`` falls back to the world size when neither the
     file nor an inline key sets it. ``cfg`` is the composed Hydra config of the run: see
     :func:`apply_hydra_settings` (the budget keys), :func:`resume_checkpoint` (the ``resume``
-    control) and :func:`check_mixture`. ``output_dir`` is the run's own output directory and
-    receives the arm outputs (see :func:`run_output_dir`). ``ranks`` is the plan's reference
-    topology: it must equal the world size, or the process must be alone (it then simulates the
-    reference ranks in turn).
+    control) and :func:`check_mixture`. The plan's tasks and the configured data streams must
+    match (:func:`plan_tasks`, :func:`check_streams`). ``output_dir`` is the run's own output
+    directory and receives the arm outputs (see :func:`run_output_dir`). ``ranks`` is the plan's
+    reference topology: it must equal the world size, or the process must be alone (it then
+    simulates the reference ranks in turn).
     """
     data = dict(_plain(section) or {})
     controls = {key: data.pop(key) for key in list(data) if key in _SECTION_KEYS}
@@ -814,6 +891,7 @@ def workflow_config(
     unknown = sorted(set(config.options) - ALLOWED_OPTIONS)
     if unknown:
         raise BackendTrainError(f"unknown {SECTION} options: {unknown}")
+    tasks = plan_tasks(config)
     if any(config.options.get(key) is not None for key in ("text_stream", "native_streams")):
         # Refused here, before the manifest and the model load, not only when the streams open.
         from src.data.tulu3_u2_stream import check_layout
@@ -822,6 +900,7 @@ def workflow_config(
             check_layout(config)
         except ValueError as exc:
             raise BackendTrainError(str(exc)) from exc
+        check_streams(config, tasks)
     if world_size > 1 and config.ranks != world_size:
         raise BackendTrainError(
             f"the plan's reference topology has {config.ranks} ranks but the job runs "
@@ -959,7 +1038,9 @@ __all__ = [
     "build_provider",
     "check_mixture",
     "check_row",
+    "check_streams",
     "hydra_value",
+    "plan_tasks",
     "require_backend",
     "resume_checkpoint",
     "run_output_dir",

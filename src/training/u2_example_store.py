@@ -21,9 +21,10 @@ not match the record, a row that is missing, duplicated or labelled with another
 feature file that is missing although the row promises it. Construction checks that every
 training ID of every text-route task has a row, so a gap is found before the first step.
 
-``text_route_mixture`` derives the mixture the first production run uses: the PR #21 preset
-restricted to text-route tasks with the remaining weights renormalized per modality and
-across modalities. It is not the matched six-task plan, and its plan digest differs.
+``text_route_mixture`` derives the mixture of the U2 runs: the PR #21 preset restricted to
+text-route tasks, less any task the run config excludes (``options.exclude_tasks``), with the
+remaining weights renormalized per modality and across modalities. It is not the matched
+six-task plan, and its plan digest differs.
 """
 
 from __future__ import annotations
@@ -55,12 +56,16 @@ def text_route_tasks() -> tuple[str, ...]:
     return tuple(task for task, routes in bplan.TASK_ROUTES.items() if routes == ("text",))
 
 
-def text_route_mixture(mixture: Mapping[str, Any], preset: str) -> dict[str, Any]:
+def text_route_mixture(
+    mixture: Mapping[str, Any], preset: str, *, exclude: Sequence[str] = ()
+) -> dict[str, Any]:
     """Return ``mixture`` with ``preset`` restricted to text-route tasks.
 
-    Tasks with a structured decoder are dropped, then the weights inside each modality and
-    across the remaining modalities are renormalized (the hierarchical resolver refuses a
-    distribution that does not sum to one). Every other preset is left as it was.
+    Tasks with a structured decoder are dropped, and so is every task in ``exclude``; then the
+    weights inside each modality and across the remaining modalities are renormalized (the
+    hierarchical resolver refuses a distribution that does not sum to one). A task in
+    ``exclude`` must be a text-route task the preset draws, so a misspelt one is refused
+    instead of leaving the mixture as it was. Every other preset is left as it was.
     """
     out = copy.deepcopy(dict(mixture))
     presets = out.get("presets")
@@ -68,6 +73,20 @@ def text_route_mixture(mixture: Mapping[str, Any], preset: str) -> dict[str, Any
         raise ExampleStoreError(f"the mixture has no preset {preset!r}")
     chosen = presets[preset]
     keep = set(text_route_tasks())
+    drawn = {
+        task
+        for modality, weight in chosen["modality_weights"].items()
+        if weight > 0
+        for task, value in chosen["within_modality"].get(modality, {}).items()
+        if task in keep and value > 0
+    }
+    absent = sorted(set(exclude) - drawn)
+    if absent:
+        raise ExampleStoreError(
+            f"cannot exclude {absent}: preset {preset!r} draws no such text-route task "
+            f"(it draws {sorted(drawn)})"
+        )
+    keep -= set(exclude)
     within: dict[str, dict[str, float]] = {}
     modality_weight: dict[str, float] = {}
     for modality, weight in chosen["modality_weights"].items():
@@ -81,7 +100,8 @@ def text_route_mixture(mixture: Mapping[str, Any], preset: str) -> dict[str, Any
             within[modality] = {task: value / total for task, value in tasks.items()}
             modality_weight[modality] = float(weight)
     if not within:
-        raise ExampleStoreError(f"preset {preset!r} holds no text-route task")
+        left = f" once {sorted(exclude)} are excluded" if exclude else ""
+        raise ExampleStoreError(f"preset {preset!r} holds no text-route task{left}")
     total = sum(modality_weight.values())
     chosen["modality_weights"] = {key: value / total for key, value in modality_weight.items()}
     chosen["within_modality"] = within

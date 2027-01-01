@@ -170,6 +170,31 @@ def test_text_route_mixture_keeps_only_text_tasks_and_renormalizes():
         store.text_route_mixture(mixture, "nope")
 
 
+def test_text_route_mixture_can_exclude_text_lm_and_renormalizes():
+    mixture = bplan.load_mixture()
+    plain = store.text_route_mixture(mixture, bplan.MAIN_REGIME)
+    assert store.text_route_mixture(mixture, bplan.MAIN_REGIME, exclude=()) == plain
+    derived = store.text_route_mixture(mixture, bplan.MAIN_REGIME, exclude=["text_lm"])
+    weights = resolve_hierarchical_preset(derived, bplan.MAIN_REGIME, expand_buckets=True)
+    # Tulu 3's 0.10 goes to the three modalities: a third each.
+    assert set(weights) == {"alm_core", "scits_qa", "kegg_qa"}
+    assert all(value == pytest.approx(1 / 3) for value in weights.values())
+    assert sum(weights.values()) == pytest.approx(1.0)
+    # The other presets, and the input mixture, are left as they were.
+    assert derived["presets"]["single_kegg_qa"] == mixture["presets"]["single_kegg_qa"]
+    assert "text" in mixture["presets"][bplan.MAIN_REGIME]["modality_weights"]
+    # A task the preset does not draw as a text-route task is refused, not ignored.
+    for preset, exclude in (
+        (bplan.MAIN_REGIME, ["text_llm"]),
+        (bplan.MAIN_REGIME, ["alm_edit"]),
+        ("single_kegg_qa", ["text_lm"]),
+    ):
+        with pytest.raises(store.ExampleStoreError, match="cannot exclude"):
+            store.text_route_mixture(mixture, preset, exclude=exclude)
+    with pytest.raises(store.ExampleStoreError, match="no text-route task once"):
+        store.text_route_mixture(mixture, "single_kegg_qa", exclude=["kegg_qa"])
+
+
 def test_the_text_route_plan_holds_only_text_tasks(manifest):
     config = aw.WorkflowConfig(arm=bplan.U2_ARM, windows=3, ranks=2, accumulation=2, dry_run=True)
     mixture = store.text_route_mixture(bplan.load_mixture(), config.regime)

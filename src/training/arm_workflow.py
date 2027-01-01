@@ -35,6 +35,7 @@ check_same_data = _trainer.check_same_data
 copy_config = _trainer.copy_config
 cosine_schedule = _trainer.cosine_schedule
 digest_of = _trainer.digest_of
+excluded_tasks = _trainer.excluded_tasks
 iter_arm_configs = _trainer.iter_arm_configs
 load_config = _trainer.load_config
 load_manifest = _trainer.load_manifest

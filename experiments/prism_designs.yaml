@@ -1322,7 +1322,9 @@ experiments:
       model: u2_native_omnimodal
       training: u2_production
       data.mixture_config: "src/conf/data/omnimodal_u2.yaml"
-      data.mixture_preset: "u2_text_route_tulu3"
+      # alm_core, scits_qa and kegg_qa, a third each: the run configs exclude Tulu 3 (text_lm,
+      # options.exclude_tasks), so this is not the OLMo arm's joint_6task_tulu3 plan.
+      data.mixture_preset: "u2_text_route_no_tulu3"
       data.sample_every: "microbatch"
       training.max_steps: 5000
       training.u2.text_route_only: true
@@ -1340,12 +1342,12 @@ experiments:
     variants:
       - id: PRISM-U2-PRODUCTION-TEXT-ROUTE
         resources: *u2_resources
-        name: "text-route-first mixture (text_lm, alm_core, scits_qa, kegg_qa), linear time-series projector"
+        name: "text-route mixture without Tulu 3 (alm_core, scits_qa, kegg_qa), linear time-series projector on pooled SciTS rows"
         overrides: {}
 
       - id: PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2
         resources: *u2_resources
-        name: "text-route-first mixture with the Intern-S2 time-series encoder (needs the intern-s2 venv)"
+        name: "text-route mixture without Tulu 3, Intern-S2 time-series encoder (needs the intern-s2 venv)"
         overrides:
           model.ts_projector: "intern_s2_397b"
           model.d_ts: 4096
@@ -1353,7 +1355,8 @@ experiments:
           model.ts_load_pretrained: true
           model.normalize_ts_in_encoder: true
           # The production run config with the SciTS stream PR #21 feeds this encoder: the
-          # stored channels (ts_variates null) and its 300,000-step history; same budget.
+          # stored channels (ts_variates null) and its 300,000-step history, not pooled by the
+          # stream (the encoder pools); same budget and mixture (no Tulu 3).
           "+u2_train.config": "configs/u2_production_train_intern_s2.yaml"
 
       - id: PRISM-U2-PRODUCTION-SIX-TASK
@@ -1367,7 +1370,7 @@ experiments:
 
       - id: PRISM-U2-PRODUCTION-SMOKE
         resources: *u2_resources
-        name: "20-step smoke on the text-route mixture"
+        name: "20-step smoke on the text-route mixture without Tulu 3"
         overrides:
           training.max_steps: 20
           training.save_every_n_steps: 10
@@ -1397,22 +1400,22 @@ experiments:
           "+training.max_dna_length": 128
           "+u2_train.config": "configs/u2_kegg_smoke.yaml"
 
-      # One combined smoke over the four text-route tasks: Tulu text (text_lm), ALM core with
-      # the Orb cache (alm_core), SciTS QA (scits_qa) and KEGG (kegg_qa). The run config holds
-      # the stream options; the data roots and the NT tokenizer directory come from the job
-      # environment (PRISM_TULU3_ROOT, PRISM_ALM_ROOT, PRISM_ALM_ORB_CACHE, PRISM_SCITS_ROOT,
-      # PRISM_KEGG_ROOT, PRISM_KEGG_DNA_TOKENIZER). Needs the frozen split manifest named in it.
-      # One hour: the first combined smoke on Aurora spent about 19 minutes before its first
-      # window (model, manifest and plan load) and about 15 s per window, 22 to 27 minutes in
-      # all, which left too little margin in 30.
+      # One combined smoke over the three modality tasks, a third each: ALM core with the Orb
+      # cache (alm_core), SciTS QA (scits_qa, pooled rows) and KEGG (kegg_qa); Tulu 3 (text_lm)
+      # is excluded as in the production run. The run config holds the stream options; the data
+      # roots and the NT tokenizer directory come from the job environment (PRISM_ALM_ROOT,
+      # PRISM_ALM_ORB_CACHE, PRISM_SCITS_ROOT, PRISM_KEGG_ROOT, PRISM_KEGG_DNA_TOKENIZER). Needs
+      # the frozen split manifest set in it. One hour: the first combined smoke on Aurora spent
+      # about 19 minutes before its first window (model, manifest and plan load) and about 15 s
+      # per window, 22 to 27 minutes in all, which left too little margin in 30.
       - id: PRISM-U2-PRODUCTION-COMBINED-SMOKE
         resources:
           ngpus: 6
           topology: "6xpu_aurora"
           walltime: "01:00:00"
-        name: "Combined U2 smoke: text_lm, alm_core, scits_qa, kegg_qa (1 node, 10 steps)"
+        name: "Combined U2 smoke: alm_core, scits_qa, kegg_qa without Tulu 3 (1 node, 10 steps)"
         overrides:
-          data.mixture_preset: "u2_text_route_tulu3"
+          data.mixture_preset: "u2_text_route_no_tulu3"
           training.max_steps: 10
           training.save_every_n_steps: 5
           training.eval_every_n_steps: 10

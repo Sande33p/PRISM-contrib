@@ -117,7 +117,9 @@ intervals, `data.sample_every`, and `grad_clip`, `dry_run`, the manifest and pla
 `options.text_route_only` against `training.u2.*`; the full list is `HYDRA_FIELDS` in
 `src/training/backend_train.py`) takes the Hydra value when the run config leaves it out, and must
 agree with it when the run config sets it; a disagreement refuses the run at startup.
-`data.mixture_preset` must give the same weights as the plan's mixture. A resume comes from
+`data.mixture_preset` must give the same weights as the plan's mixture (the regime, restricted by
+`options.text_route_only` and `options.exclude_tasks`), and the run config's data streams must
+match the tasks that mixture draws. A resume comes from
 `training.resume_from_checkpoint` (the launchers' `--resume-from-checkpoint`) or
 `+u2_train.resume`; `training.resume_weights_only` is refused. See
 [u2_production.md](u2_production.md#run-config-for-every-production-design).
