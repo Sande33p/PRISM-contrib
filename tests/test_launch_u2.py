@@ -547,7 +547,8 @@ def test_every_production_design_passes_the_run_config(
     res = _run("launch_aurora_unified.py", tmp_path, args, env)
     assert res.returncode == 0, res.stderr + res.stdout
     train = res.stdout.splitlines()[-1]
-    assert "+u2_train.config=configs/u2_" in train
+    run_config = RUN_CONFIGS.get(design, "u2_production_train")
+    assert f"+u2_train.config=configs/{run_config}.yaml" in train
     assert train.count("+u2_train.config=") == 1
     # The train command builds its run config the way src/train.py does on six ranks.
     pytest.importorskip("torch")
@@ -571,10 +572,22 @@ def test_every_production_design_passes_the_run_config(
     if kegg is not None:
         assert kegg["answer_style"] == "answer_only"
         assert cfg.training.max_dna_length == kegg["max_dna_length"]  # the DNA encoder's slot
+    scits = config.options.get("native_streams", {}).get("scits_qa")
+    if scits is not None:
+        # The linear encoder reads model.ts_variates channels; Intern-S2 takes the stored ones.
+        intern = cfg.model.ts_projector == "intern_s2_397b"
+        assert scits["ts_variates"] == (None if intern else cfg.model.ts_variates)
     assert config.manifest_digest == "REPLACE_WITH_MANIFEST_SHA256"
     with pytest.raises(OSError):
         aw.load_manifest(config)  # the placeholder refuses to start
 
+
+# The run config each design passes when it is not configs/u2_production_train.yaml.
+RUN_CONFIGS = {
+    "PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2": "u2_production_train_intern_s2",
+    "PRISM-U2-PRODUCTION-KEGG-SMOKE": "u2_kegg_smoke",
+    "PRISM-U2-PRODUCTION-COMBINED-SMOKE": "u2_combined_smoke",
+}
 
 # The matched budget (catalog) and, for the smokes, the values their designs and run configs set.
 _MATCHED = {
@@ -678,4 +691,27 @@ def test_the_production_run_config_uses_the_combined_smoke_streams():
     assert not {"seed", "windows", "save_every", "eval_every", "output_dir"} & set(production)
     assert production["manifest_digest"] == "REPLACE_WITH_MANIFEST_SHA256"
     text = (REPO_ROOT / "configs" / "u2_production_train.yaml").read_text()
+    assert all(not line.split(":")[-1].strip().startswith("/") for line in text.splitlines())
+
+
+def test_the_intern_s2_run_config_changes_only_the_scits_input():
+    """The Intern-S2 variant's run config is the production one but for what its encoder reads."""
+    pytest.importorskip("torch")
+    from src.encoders.time_series import TimeSeriesEncoder
+
+    def load(name: str) -> dict:
+        return yaml.safe_load((REPO_ROOT / "configs" / f"{name}.yaml").read_text())
+
+    production, intern = load("u2_production_train"), load("u2_production_train_intern_s2")
+    scits = intern["options"]["native_streams"]["scits_qa"]
+    # As PR #21 feeds that encoder: the stored channels and its whole history cap.
+    assert scits["ts_variates"] is None
+    assert scits["max_steps"] == TimeSeriesEncoder.INTERN_S2_397B_MAX_HISTORY
+    assert production["options"]["native_streams"]["scits_qa"]["max_steps"] < scits["max_steps"]
+    # Everything else is the production file's: the matched budget, the other streams, the pin.
+    for config in (production, intern):
+        for key in ("ts_variates", "max_steps"):
+            del config["options"]["native_streams"]["scits_qa"][key]
+    assert intern == production
+    text = (REPO_ROOT / "configs" / "u2_production_train_intern_s2.yaml").read_text()
     assert all(not line.split(":")[-1].strip().startswith("/") for line in text.splitlines())

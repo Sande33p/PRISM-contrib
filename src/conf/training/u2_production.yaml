@@ -19,7 +19,8 @@ max_steps: 5000
 finite_epoch_steps: 0
 learning_rate: 5e-5
 lr_connector: 1e-4
-lr_vit: 6e-6                  # used only when model.freeze_encoders=false
+lr_vit: 6e-6                  # not read on this path (see the header): unfrozen encoders
+                              # (model.freeze_encoders=false) train at learning_rate
 
 freeze_llm: true
 freeze_vit: true

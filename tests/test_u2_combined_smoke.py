@@ -34,6 +34,20 @@ def test_config_parses_as_a_workflow_config():
     assert aw.WorkflowConfig.from_mapping(config.to_dict()) == config
 
 
+def test_more_than_one_lane_per_rank_is_refused_before_the_model_loads():
+    import pytest
+    from src.training import backend_train as bt
+
+    with pytest.raises(bt.BackendTrainError, match="per_rank_batch is 2, but the U2 data streams"):
+        bt.workflow_config(
+            {"config": str(CONFIG), "per_rank_batch": 2},
+            arm="u2_native",
+            seed=42,
+            world_size=6,
+            output_dir="out",
+        )
+
+
 def test_kegg_rows_fit_the_text_cap_with_answer_only():
     """With the reasoning every KEGG row read on Aurora was over max_chars, so all were skipped.
 
@@ -92,7 +106,9 @@ def test_design_entry_shape():
     entry = next(d for d in doc["experiments"] if d["id"] == "PRISM-U2-PRODUCTION")
     variant = next(v for v in entry["variants"] if v["id"] == DESIGN)
     assert variant["resources"]["ngpus"] == 6
-    assert variant["resources"]["walltime"] == "00:30:00"
+    # The first combined smoke on Aurora needed 22 to 27 minutes (about 19 before the first
+    # window); one hour leaves margin for a slower start.
+    assert variant["resources"]["walltime"] == "01:00:00"
     overrides = variant["overrides"]
     assert overrides["+u2_train.config"] == "configs/u2_combined_smoke.yaml"
     assert overrides["data.mixture_preset"] == "u2_text_route_tulu3"

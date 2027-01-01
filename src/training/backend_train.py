@@ -814,6 +814,14 @@ def workflow_config(
     unknown = sorted(set(config.options) - ALLOWED_OPTIONS)
     if unknown:
         raise BackendTrainError(f"unknown {SECTION} options: {unknown}")
+    if any(config.options.get(key) is not None for key in ("text_stream", "native_streams")):
+        # Refused here, before the manifest and the model load, not only when the streams open.
+        from src.data.tulu3_u2_stream import check_layout
+
+        try:
+            check_layout(config)
+        except ValueError as exc:
+            raise BackendTrainError(str(exc)) from exc
     if world_size > 1 and config.ranks != world_size:
         raise BackendTrainError(
             f"the plan's reference topology has {config.ranks} ranks but the job runs "

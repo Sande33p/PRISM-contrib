@@ -1,5 +1,11 @@
-# KEGG-only U2 smoke run for src/train.py (Route A trainer), loaded with
-#   model=u2_native_omnimodal +u2_train.config=configs/u2_kegg_smoke.yaml
+# KEGG-only U2 smoke run for src/train.py (Route A trainer). The design
+# PRISM-U2-PRODUCTION-KEGG-SMOKE (experiments/prism_designs.yaml) loads it with
+#   model=u2_native_omnimodal training=u2_production +u2_train.config=configs/u2_kegg_smoke.yaml
+# plus data.mixture_preset=single_kegg_qa, +training.max_dna_length=128 and the training.* keys
+# of the budget below (10 steps, save 5, eval 10, accumulation 2, warm-up 2). Launch it through
+# that design: with the model group and this file alone, the default training group disagrees
+# with that budget and src/train.py refuses the run at startup.
+#
 # Mirrors BioReason stage 1 (frozen backbone, frozen NT encoder, only the DNA projector
 # trains). The regime single_kegg_qa makes every planned slot a KEGG row.
 #
