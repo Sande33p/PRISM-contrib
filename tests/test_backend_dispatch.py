@@ -11,6 +11,7 @@ does it.
 """
 
 import copy
+import inspect
 import random
 import sys
 import types
@@ -24,8 +25,9 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 import transformers
+import typing_extensions
 from omegaconf import OmegaConf
-from src.backends import capabilities, factory
+from src.backends import capabilities, execution, factory
 from src.backends.capabilities import describe_backend
 from src.backends.contracts import BackendDescriptor
 from src.backends.execution import (
@@ -36,9 +38,11 @@ from src.backends.execution import (
     ContextStates,
     Example,
     GenerationOptions,
+    LanguageBackend,
     LossTerm,
     Prompt,
     Turn,
+    is_language_backend,
 )
 from src.config import ModelConfig
 from src.decoders.base import OutputDecoder
@@ -198,6 +202,18 @@ class _ModuleBackend(nn.Module):
 
     def encode_context(self, context):
         return self.inner.encode_context(context)
+
+
+class _GetattrBackend:
+    """Plumbing test only: serves every backend member through ``__getattr__``, storing none."""
+
+    def __init__(self, inner):
+        self._inner = inner
+
+    def __getattr__(self, member):
+        if member.startswith("_"):
+            raise AttributeError(member)
+        return getattr(self._inner, member)
 
 
 class _ForbidImports:
@@ -529,6 +545,8 @@ def test_a_missing_preset_id_passes_the_config_and_is_refused_at_model_construct
         ("module_not_nn", TypeError, "must expose an nn.Module as backend.module"),
         ("preset_mismatch", TypeError, "returned identity for preset 'other'"),
         ("leaky_module_backend", TypeError, "holds parameters or buffers outside"),
+        ("attribute_missing", TypeError, "did not return a LanguageBackend"),
+        ("method_blocked", TypeError, "did not return a LanguageBackend"),
     ],
 )
 def test_adapter_failures_propagate_without_fallback(
@@ -541,6 +559,10 @@ def test_adapter_failures_propagate_without_fallback(
         harness.adapter.wrap = lambda backend: setattr(backend, "module", object()) or backend
     elif case == "preset_mismatch":
         harness.adapter.identity = {"preset": "other"}
+    elif case == "attribute_missing":
+        harness.adapter.wrap = lambda backend: delattr(backend, "input_width") or backend
+    elif case == "method_blocked":
+        harness.adapter.wrap = lambda backend: setattr(backend, "encode_context", None) or backend
     else:
         harness.adapter.wrap = lambda backend: _ModuleBackend(backend, leak=True)
     with pytest.raises(error, match=message):
@@ -563,6 +585,47 @@ def test_module_backend_without_stray_tensors_is_registered_once(install, ar_gua
         "language_backend.mix",
         "language_backend.scale",
     ]
+
+
+@pytest.mark.parametrize("name", FACTORY_BACKENDS)
+@pytest.mark.parametrize("kind", ("module_backend", "getattr_only"))
+def test_members_served_by_getattr_conform_on_every_python(install, name, kind):
+    # From Python 3.12, isinstance(x, LanguageBackend) reads members with
+    # inspect.getattr_static, which cannot see the ones below. Both backends passed
+    # that check on 3.10 and failed it on 3.12 (an nn.Module keeps its submodules
+    # in _modules); the factory's getattr lookup accepts them on every Python.
+    harness = install(name)
+    if kind == "module_backend":
+        harness.adapter.wrap = lambda backend: _ModuleBackend(backend, leak=False)
+        unseen = ("module",)
+    else:
+        harness.adapter.wrap = _GetattrBackend
+        unseen = tuple(sorted(typing_extensions.get_protocol_members(LanguageBackend)))
+    built = factory.create_language_backend(
+        name, {"root": "fixture-root"}, preset=f"{name}_fixture"
+    )
+    assert built is harness.adapter.built[0] and is_language_backend(built)
+    for member in unseen:
+        with pytest.raises(AttributeError):
+            inspect.getattr_static(built, member)
+
+
+def test_the_conformance_check_covers_every_protocol_member():
+    members = typing_extensions.get_protocol_members(LanguageBackend)
+    attributes, methods = set(execution._BACKEND_ATTRIBUTES), set(execution._BACKEND_METHODS)
+    assert attributes | methods == members and not attributes & methods
+    assert {member for member in members if callable(getattr(LanguageBackend, member, None))} == (
+        methods
+    )
+    plumbing = _PlumbingBackend("u2_native", "p", describe_backend("u2_native").capabilities)
+    full = {member: getattr(plumbing, member) for member in members}
+    assert is_language_backend(plumbing) and is_language_backend(SimpleNamespace(**full))
+    for member in sorted(members):
+        rest = {key: value for key, value in full.items() if key != member}
+        assert not is_language_backend(SimpleNamespace(**rest)), member
+        if member in methods:
+            for blocked in (None, "not callable"):
+                assert not is_language_backend(SimpleNamespace(**rest, **{member: blocked}))
 
 
 # --- Training forward ----------------------------------------------------------

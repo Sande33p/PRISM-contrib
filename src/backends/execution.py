@@ -16,7 +16,7 @@ import math
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass, field
 from types import MappingProxyType
-from typing import Any, Literal, Protocol, get_args, runtime_checkable
+from typing import Any, Literal, Protocol, TypeGuard, get_args, runtime_checkable
 
 import torch
 from torch import Tensor, nn
@@ -496,6 +496,29 @@ class LanguageBackend(Protocol):
         ...
 
 
+# The members of LanguageBackend: the attributes an adapter sets, then the methods.
+# tests/test_backend_dispatch.py holds this split equal to the protocol's own members.
+_BACKEND_ATTRIBUTES = ("identity", "input_width", "capabilities", "module")
+_BACKEND_METHODS = ("embed_tokens", "compile", "training_terms", "generate", "encode_context")
+
+
+def is_language_backend(value: object) -> TypeGuard[LanguageBackend]:
+    """Whether ``value`` has every :class:`LanguageBackend` member, by ordinary lookup.
+
+    Every attribute must be present and every method callable (``isinstance``
+    asks only that a method is not ``None``). This is the structural test of
+    ``isinstance(value, LanguageBackend)`` with plain ``getattr``, on purpose:
+    from Python 3.12 ``isinstance`` reads protocol members with
+    ``inspect.getattr_static``, which cannot see a member served by
+    ``__getattr__``. ``nn.Module`` serves its submodules, parameters and buffers
+    that way, so a backend that is itself an ``nn.Module``, with ``module`` a
+    registered submodule, would conform on Python 3.10 and not on 3.12.
+    """
+    return all(hasattr(value, member) for member in _BACKEND_ATTRIBUTES) and all(
+        callable(getattr(value, member, None)) for member in _BACKEND_METHODS
+    )
+
+
 __all__ = (
     "BackendBatch",
     "BackendCapabilities",
@@ -514,4 +537,5 @@ __all__ = (
     "Role",
     "Turn",
     "combine_terms",
+    "is_language_backend",
 )
