@@ -1433,3 +1433,45 @@ experiments:
           training.warmup_steps: 2
           "+training.max_dna_length": 128
           "+u2_train.config": "configs/u2_combined_smoke.yaml"
+
+  # ---------------------------------------------------------------------------
+  # U2 LoRA: a SEPARATE experiment, NOT matched with the frozen OLMo or U2 arms (the U2
+  # production designs above keep the backbone frozen and leave Tulu 3 out). It brings Tulu 3
+  # (text_lm) back and trains low-rank adapters on U2's own backbone next to the projectors
+  # (options.backbone_lora in configs/u2_lora_combined_smoke.yaml; src/backends/u2_lora.py):
+  # rank 32, alpha 64, on the attention (query_key_value, dense) of all 20 layers and the dense
+  # and shared-expert MLPs (gate_proj, up_proj, down_proj), 11,255,808 adapter parameters; the
+  # base weights stay frozen and checked. Its mixture (the preset u2_text_route_tulu3: text_lm
+  # 0.10, alm_core, scits_qa and kegg_qa 0.30 each) and its trainable set differ from the
+  # matched arms', so compare it with them per task, not as a benchmark cell. Same model and
+  # training groups, budget and stream options as PRISM-U2-PRODUCTION-COMBINED-SMOKE; the job
+  # also reads PRISM_TULU3_ROOT. The manifest pin (the four-task manifest of the first combined
+  # smoke) goes on the command line:
+  #   python tools/launch_aurora_unified.py --storage u2 --design PRISM-U2-LORA-COMBINED-SMOKE \
+  #     --nodes 1 --batch --queue debug --walltime 01:00:00 --use-shared-venv --cpus-per-task 8 \
+  #     --output-dir <run-dir> +u2_train.manifest_path=<manifest> \
+  #     +u2_train.manifest_digest=<sha256> --dry-run --print-script
+  # ---------------------------------------------------------------------------
+  - id: PRISM-U2-LORA-COMBINED-SMOKE
+    name: "U2 LoRA smoke (separate, not matched): Tulu 3 back, LoRA on U2's backbone + projectors (1 node, 10 steps)"
+    resources:
+      ngpus: 6
+      topology: "6xpu_aurora"
+      walltime: "01:00:00"
+    common_overrides:
+      model: u2_native_omnimodal
+      training: u2_production
+      data.mixture_config: "src/conf/data/omnimodal_u2.yaml"
+      # text_lm 0.10 and the three modality tasks 0.30 each: the run config keeps Tulu 3.
+      data.mixture_preset: "u2_text_route_tulu3"
+      data.sample_every: "microbatch"
+      training.u2.text_route_only: true
+      system.seed: 42
+      training.max_steps: 10
+      training.save_every_n_steps: 5
+      training.eval_every_n_steps: 10
+      # The run config's accumulation and warm-up (the trainer refuses a disagreement).
+      training.gradient_accumulation_steps: 2
+      training.warmup_steps: 2
+      "+training.max_dna_length": 128
+      "+u2_train.config": "configs/u2_lora_combined_smoke.yaml"

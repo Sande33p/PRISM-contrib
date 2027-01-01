@@ -18,8 +18,10 @@ The regular AR `ZoneATrainer` is unchanged.
   normalization, inactive gradients are unset, and a globally empty window skips the optimizer
   and the schedule together. Nemotron joint SFT has two components (causal CE and block
   diffusion) with the diffusion coefficient as the component weight; masked alignment has one.
-- Optimizer: AdamW, connector group at `lr_connector`, other groups at `learning_rate`, weight
-  decay on all, clip 1.0, cosine schedule with warm-up. The matched fields are listed in
+- Optimizer: AdamW, connector group at `lr_connector`, other groups at `learning_rate` unless the
+  adapter gives a group a rate of its own (`group_learning_rates()`, today only the opt-in U2
+  `backbone_lora` group; never the connector), weight decay on all, clip 1.0, cosine schedule
+  with warm-up. The matched fields are listed in
   `MATCHED_FIELDS`; `check_matched` refuses arms that differ in any of them.
 - Trace: each arm records the IDs its collated batch actually carries (a wrong example shows up as
   `replaced`, a missing one as a skip). A trace snapshot per rank is saved next to every model
@@ -34,7 +36,11 @@ The regular AR `ZoneATrainer` is unchanged.
   cross-rank mean gradient of that objective), `clip_coef` (the factor clipping applied,
   `min(1, grad_clip / (grad_norm + 1e-6))`), `grad_norm_post_clip` (the norm the optimizer
   received) and `clipped`. They are None for a window that does not step. `lr` is the rate each
-  group's update used (read before the schedule moves on).
+  group's update used (read before the schedule moves on). An adapter may report values of its
+  own for each window: `window_counts()` (nonnegative integers, summed over the ranks) and
+  `window_metrics()` (read after the update), logged under `adapter` and in `perf.jsonl` as
+  `adapter/<key>`; today only the opt-in U2 backbone adapters do (`lora_adapted_calls`,
+  `lora_b_norm`), and an adapter that reports nothing logs as before.
 - Non-finite gradients: a window whose pre-clip norm is not finite takes no optimizer and no
   schedule step (its gradients are dropped) and logs `nonfinite_grad` (`nan`, `inf`) and
   `nonfinite_streak`; the flag is reduced across ranks, so every rank skips the same windows.

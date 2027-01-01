@@ -957,6 +957,7 @@ class ModelTrainer:
         return {name: base[name] * float(own.get(name, 1.0)) for name in components}
 
     def _optimizer(self) -> torch.optim.Optimizer:
+        own = self._group_rates()
         groups = []
         for name, params in self.groups.items():
             trainable = [p for p in params if p.requires_grad]
@@ -966,8 +967,37 @@ class ModelTrainer:
                     if name == CONNECTOR_GROUP
                     else self.config.learning_rate
                 )
+                rate = own.get(name, rate)
                 groups.append({"params": trainable, "lr": rate, "name": name})
         return torch.optim.AdamW(groups, weight_decay=self.config.weight_decay)
+
+    def _group_rates(self) -> dict[str, float]:
+        """Return the rates of groups that the adapter gives a rate of their own.
+
+        An adapter may define ``group_learning_rates()`` (for example the ``backbone_lora``
+        group of the opt-in U2 backbone adapters); without it every group takes its usual rate.
+        The ``connector`` group keeps ``lr_connector``, a matched field.
+        """
+        method = getattr(self.adapter, "group_learning_rates", None)
+        if not callable(method):
+            return {}
+        rates = dict(method())
+        unknown = sorted(set(rates) - set(self.groups))
+        if unknown:
+            raise WorkflowError(f"learning rates given for unknown trainable groups {unknown}")
+        if CONNECTOR_GROUP in rates:
+            raise WorkflowError(
+                "the connector group takes lr_connector, a matched field; it has no other rate"
+            )
+        for name, rate in rates.items():
+            if (
+                isinstance(rate, bool)
+                or not isinstance(rate, int | float)
+                or not math.isfinite(rate)
+                or rate < 0
+            ):
+                raise WorkflowError(f"the learning rate of group {name!r} is invalid: {rate!r}")
+        return {name: float(rate) for name, rate in rates.items()}
 
     def describe(self) -> dict[str, Any]:
         """Return the run manifest: trainable groups, components, budget and digests."""
@@ -1108,15 +1138,25 @@ class ModelTrainer:
             grad_norm = float(clip(grads, self.config.grad_clip))
         nonfinite = grad_norm is not None and not math.isfinite(grad_norm)
         examples = sum(len(p.carried_ids) for _, p in entries if p is not None)
+        # Counts the adapter keeps for this window (this process's; none for most adapters).
+        own = self._adapter_counts()
         if not self.simulated:
             # A mean of rank-local loss values is wrong when supervised weights differ. The
-            # non-finite flag rides along, so every rank skips the same windows.
+            # non-finite flag rides along, so every rank skips the same windows, and so do the
+            # adapter's counts, summed like the supervision counts.
             vector = torch.tensor(
-                [*(numerators[name] for name in scales.components), examples, float(nonfinite)],
+                [
+                    *(numerators[name] for name in scales.components),
+                    *own.values(),
+                    examples,
+                    float(nonfinite),
+                ],
                 dtype=torch.float64,
             )
             totals = red.global_sums(vector, self.world, self.all_reduce).tolist()
-            numerators = dict(zip(scales.components, totals[:-2], strict=True))
+            width = len(scales.components)
+            numerators = dict(zip(scales.components, totals[:width], strict=True))
+            own = {key: int(value) for key, value in zip(own, totals[width:-2], strict=True)}
             examples = int(totals[-2])
             nonfinite = totals[-1] > 0.0
         # The rate this window's update uses: the schedule only moves on after the step.
@@ -1133,7 +1173,7 @@ class ModelTrainer:
             for name in scales.active
         )
         kept_norm = None if nonfinite else grad_norm
-        return {
+        record = {
             "window": window,
             "stepped": stepped,
             "active": list(scales.active),
@@ -1148,6 +1188,56 @@ class ModelTrainer:
             "lr": lr,
             "examples": examples,
         }
+        # What the adapter reports for the window: its counts (over all ranks) and values read
+        # after the update. Absent when it reports nothing, as for a frozen backbone.
+        stats = {**own, **self._adapter_metrics(own)}
+        if stats:
+            record["adapter"] = stats
+        return record
+
+    def _adapter_counts(self) -> dict[str, int]:
+        """Return the counts the adapter kept for the window just run, on this process.
+
+        An adapter may define ``window_counts()`` (for example the changed ``F.linear`` calls of
+        the opt-in U2 backbone adapters): nonnegative integers since its previous call, which
+        the trainer sums over the ranks and logs under ``adapter``. Without it, nothing.
+        """
+        method = getattr(self.adapter, "window_counts", None)
+        if not callable(method):
+            return {}
+        counts = dict(method())
+        for key, value in counts.items():
+            if not isinstance(key, str) or type(value) is not int or value < 0:
+                raise WorkflowError(
+                    f"the adapter's window count {key!r} must be a nonnegative integer, got "
+                    f"{value!r}"
+                )
+        return counts
+
+    def _adapter_metrics(self, counts: Mapping[str, int]) -> dict[str, Any]:
+        """Return the values the adapter reads after the window's update (same on every rank).
+
+        An adapter may define ``window_metrics()`` (for example the ``lora_b`` norm of the opt-in
+        U2 backbone adapters): text, booleans, integers, finite numbers or None, logged with its
+        counts under ``adapter``. Without it, nothing.
+        """
+        method = getattr(self.adapter, "window_metrics", None)
+        if not callable(method):
+            return {}
+        metrics = dict(method())
+        clash = sorted(set(metrics) & set(counts))
+        if clash:
+            raise WorkflowError(f"the adapter reports {clash} both as window counts and metrics")
+        for key, value in metrics.items():
+            scalar = isinstance(value, str | int | float | None)
+            if isinstance(value, float) and not math.isfinite(value):
+                scalar = False
+            if not isinstance(key, str) or not scalar:
+                raise WorkflowError(
+                    f"the adapter's window metric {key!r} must be text, a boolean, an integer, a "
+                    f"finite number or None, got {value!r}"
+                )
+        return metrics
 
     @staticmethod
     def _check_counts(
@@ -1358,6 +1448,10 @@ class ModelTrainer:
         extra: dict[str, Any] = {}
         if record["nonfinite_grad"] is not None:
             extra["nonfinite_grad"] = record["nonfinite_grad"]
+        # The adapter's window values (see _window), as adapter/<key>; text goes to perf only.
+        for key, value in record.get("adapter", {}).items():
+            numeric = isinstance(value, int | float) and not isinstance(value, bool)
+            (metrics if numeric else extra)[f"adapter/{key}"] = value
         log_perf_record(
             self.out,
             {

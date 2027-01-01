@@ -10,7 +10,10 @@ What is reused, not copied:
 * The model is PRISM's ``UnifiedTransformer`` built with the backend on this rank's device.
   Its frozen backbone is never wrapped, moved or given an optimizer. What trains is the
   library frontend: the encoders and projectors the config leaves trainable
-  (``freeze_encoders``), and optionally the admitted ``U2ContinuousProjector``.
+  (``freeze_encoders``), and optionally the admitted ``U2ContinuousProjector``. Opt-in, for a
+  separate experiment that is not matched with the frozen arms, ``options.backbone_lora``
+  attaches low-rank adapters to the backbone (``src.backends.u2_lora``; the base weights stay
+  frozen) and trains them as the ``backbone_lora`` group, so language-only rows train them too.
 * The loop is ``trainer_zone_a_new.ModelTrainer``: the schedule plan from the frozen split
   manifest, the S7 reduction (counts pass, per-microbatch backward, clip, clear inactive
   gradients), the replay trace with one snapshot per rank next to each checkpoint, and the
@@ -34,10 +37,12 @@ from __future__ import annotations
 
 import dataclasses
 import hashlib
+import json
 import logging
 import math
 import os
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Callable, Iterator, Mapping, Sequence
+from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Final
@@ -64,6 +69,13 @@ from src.training.trainer_zone_a_new import (
 TEXT = "text"
 CONNECTOR = aw.CONNECTOR_GROUP
 ENCODER = "encoder"
+# The optimizer group of the opt-in backbone adapters (options.backbone_lora).
+LORA = "backbone_lora"
+# What a window of a run with backbone adapters logs (train_log.jsonl "adapter", perf.jsonl
+# "adapter/<key>"): the adapted F.linear calls of its training forwards, summed over the ranks,
+# and the total L2 norm of the lora_b tensors after its update.
+LORA_CALLS = "lora_adapted_calls"
+LORA_B_NORM = "lora_b_norm"
 SECTION = "u2_train"
 IMPLEMENTATION = "backend-train-v1"
 # Why a compiled row is replaced by the next row of its stream (``ExampleRejected.reason``).
@@ -81,6 +93,7 @@ ALLOWED_OPTIONS = frozenset(
         "u2_projector",
         "projector_seed",
         "projector_state",
+        LORA,
     }
 )
 _SECTION_KEYS = frozenset({"config", "resume", "until_window", "use_accelerate"})
@@ -327,6 +340,12 @@ class ModelArmAdapter:
     The backend's own module is frozen and stays where the backend put it. Trainable are the
     frontend projectors (group ``connector``, the connector learning rate), the encoders left
     unfrozen (group ``encoder``) and the optional ``U2ContinuousProjector`` (``connector``).
+    ``backbone_lora``, the adapters attached to the backend by ``options.backbone_lora``, is the
+    group ``backbone_lora`` at ``lora_learning_rate``; its tensors are kept as
+    ``backbone_lora.<parameter>`` and it adds a ``backbone_lora`` entry to the identity, and each
+    window's log gets their changed-call count and ``lora_b`` norm (``window_counts``,
+    ``window_metrics``). Without it the groups, keys, identity and log are those of the frozen
+    backbone.
     """
 
     components = (TEXT,)
@@ -338,6 +357,8 @@ class ModelArmAdapter:
         arm: str,
         count_fn: CountFn,
         u2_projector: nn.Module | None = None,
+        backbone_lora: nn.Module | None = None,
+        lora_learning_rate: float | None = None,
     ) -> None:
         backend = getattr(model, "_execution_backend", None)
         if backend is None:
@@ -366,7 +387,27 @@ class ModelArmAdapter:
             for p in module.parameters()
             if p.requires_grad
         ]
-        self._groups = {CONNECTOR: connector, ENCODER: encoders}
+        self.backbone_lora = backbone_lora
+        self._rates: dict[str, float] = {}
+        lora: list[nn.Parameter] = []
+        if backbone_lora is not None:
+            lora = list(backbone_lora.parameters())
+            if not lora or not all(p.requires_grad for p in lora):
+                raise BackendTrainError("the backbone adapters must have trainable tensors")
+            if (
+                isinstance(lora_learning_rate, bool)
+                or not isinstance(lora_learning_rate, int | float)
+                or not math.isfinite(lora_learning_rate)
+                or lora_learning_rate < 0
+            ):
+                raise BackendTrainError(
+                    f"the backbone adapters need a finite nonnegative learning rate, got "
+                    f"{lora_learning_rate!r}"
+                )
+            self._rates[LORA] = float(lora_learning_rate)
+        elif lora_learning_rate is not None:
+            raise BackendTrainError("lora_learning_rate is set but no backbone adapter is given")
+        self._groups = {CONNECTOR: connector, ENCODER: encoders, LORA: lora}
         self._groups = {key: params for key, params in self._groups.items() if params}
         flat = [id(p) for params in self._groups.values() for p in params]
         if len(flat) != len(set(flat)):
@@ -382,6 +423,8 @@ class ModelArmAdapter:
 
     def _named(self) -> dict[str, nn.Parameter]:
         by_id = {id(p): key for key, p in self.model.named_parameters()}
+        if self.backbone_lora is not None:
+            by_id.update((id(p), key) for key, p in self.backbone_lora.named_parameters())
         out: dict[str, nn.Parameter] = {}
         for group, params in self._groups.items():
             for index, parameter in enumerate(params):
@@ -398,7 +441,7 @@ class ModelArmAdapter:
         objective = next(
             (item.objective for item in bplan.ARM_SPECS if item.name == self.arm), identity.backend
         )
-        return {
+        record = {
             "arm": self.arm,
             "backend": identity.backend,
             "objective": objective,
@@ -410,10 +453,48 @@ class ModelArmAdapter:
             "trainable": hashlib.sha256(repr(layout).encode()).hexdigest(),
             "components": ",".join(self.components),
         }
+        lora_identity = getattr(self.backbone_lora, "identity", None)
+        if callable(lora_identity):
+            record[LORA] = str(lora_identity())
+        return record
 
     def trainable_groups(self) -> dict[str, list[nn.Parameter]]:
         """Return the trainable parameters by optimizer group."""
         return {key: list(params) for key, params in self._groups.items()}
+
+    def group_learning_rates(self) -> dict[str, float]:
+        """Return the learning rates of groups with a rate of their own (``backbone_lora``).
+
+        The trainer gives every other group its usual rate (``lr_connector`` for ``connector``,
+        ``learning_rate`` otherwise); without backbone adapters this is empty.
+        """
+        return dict(self._rates)
+
+    def window_counts(self) -> dict[str, int]:
+        """Return this process's counts for the window that just ran; the trainer sums the ranks.
+
+        With backbone adapters: ``lora_adapted_calls``, the ``F.linear`` calls the adapters
+        changed in the window's training forwards (each forward has already checked that every
+        adapted linear was changed once per backbone pass). Without them nothing, so a frozen
+        run's window log is unchanged.
+        """
+        lora: Any = self.backbone_lora
+        if lora is None:
+            return {}
+        return {LORA_CALLS: int(lora.take_calls())}
+
+    def window_metrics(self) -> dict[str, float | str]:
+        """Return values read after the window's update, the same on every rank.
+
+        With backbone adapters: ``lora_b_norm``, the total L2 norm of the ``lora_b`` tensors.
+        They start at zero, so it turns positive at the first update with a nonzero rate (with
+        a warm-up the first window's rate is 0). Without them nothing.
+        """
+        lora: Any = self.backbone_lora
+        if lora is None:
+            return {}
+        norm = float(lora.b_norm())
+        return {LORA_B_NORM: norm if math.isfinite(norm) else str(norm)}
 
     def component_parameters(self) -> dict[str, list[nn.Parameter]]:
         """Return the parameters the text component can reach."""
@@ -850,6 +931,54 @@ def check_mixture(config: aw.WorkflowConfig, cfg: Any) -> None:
         )
 
 
+def lora_settings(config: aw.WorkflowConfig) -> Any:
+    """Return the parsed ``options.backbone_lora`` of a run, or None (no backbone adapter).
+
+    The settings are checked here, at startup, before the manifest and the model load
+    (``src.backends.u2_lora.parse_settings``). The option is part of the config digest and of
+    ``run_manifest.json``, so a checkpoint records it and only a run with the same settings
+    resumes it.
+    """
+    value = dict(config.options).get(LORA)
+    if value is None:
+        return None
+    from src.backends.u2_lora import parse_settings
+
+    try:
+        return parse_settings(value)
+    except ValueError as exc:
+        raise BackendTrainError(str(exc)) from exc
+
+
+def check_text_root(config: aw.WorkflowConfig, tasks: Sequence[str]) -> None:
+    """Refuse a Tulu 3 stream whose root is not set or holds no parquet shards, at startup.
+
+    Only when the plan draws ``text_lm`` and ``options.text_stream`` serves it. The root is
+    ``text_stream.root``, else ``PRISM_TULU3_ROOT``, resolved and searched as the stream does
+    (``src.data.tulu3_u2_stream.check_root``; nothing is read). Without this check the run
+    would stop only when the stream opens, after the manifest and the model load (about 19
+    minutes for U2). A run that excludes ``text_lm``, or serves it from
+    ``options.example_loader``, reads no Tulu 3 root and is not checked.
+    """
+    stream = dict(config.options).get("text_stream")
+    if stream is None:
+        return
+    from src.data import tulu3_u2_stream as ts
+
+    if ts.TEXT_TASK not in tasks:
+        return
+    if not isinstance(stream, Mapping):
+        raise BackendTrainError(f"options.text_stream must be a mapping, got {stream!r}")
+    try:
+        ts.check_root(stream)
+    except ValueError as exc:
+        raise BackendTrainError(
+            f"the plan draws {ts.TEXT_TASK} from options.text_stream, but {exc}: set "
+            f"{ts.ROOT_ENV} (or text_stream.root) to the Tulu 3 dataset directory. Refused at "
+            "startup, before the manifest and the model load"
+        ) from exc
+
+
 def workflow_config(
     section: Mapping[str, Any] | None,
     *,
@@ -867,10 +996,11 @@ def workflow_config(
     file nor an inline key sets it. ``cfg`` is the composed Hydra config of the run: see
     :func:`apply_hydra_settings` (the budget keys), :func:`resume_checkpoint` (the ``resume``
     control) and :func:`check_mixture`. The plan's tasks and the configured data streams must
-    match (:func:`plan_tasks`, :func:`check_streams`). ``output_dir`` is the run's own output
-    directory and receives the arm outputs (see :func:`run_output_dir`). ``ranks`` is the plan's
-    reference topology: it must equal the world size, or the process must be alone (it then
-    simulates the reference ranks in turn).
+    match (:func:`plan_tasks`, :func:`check_streams`), and a Tulu 3 stream the plan draws from
+    needs a root with parquet shards (:func:`check_text_root`). ``output_dir`` is the run's own
+    output directory and receives the arm outputs (see :func:`run_output_dir`). ``ranks`` is the
+    plan's reference topology: it must equal the world size, or the process must be alone (it
+    then simulates the reference ranks in turn).
     """
     data = dict(_plain(section) or {})
     controls = {key: data.pop(key) for key in list(data) if key in _SECTION_KEYS}
@@ -908,6 +1038,7 @@ def workflow_config(
     unknown = sorted(set(config.options) - ALLOWED_OPTIONS)
     if unknown:
         raise BackendTrainError(f"unknown {SECTION} options: {unknown}")
+    lora_settings(config)
     tasks = plan_tasks(config)
     if any(config.options.get(key) is not None for key in ("text_stream", "native_streams")):
         # Refused here, before the manifest and the model load, not only when the streams open.
@@ -918,6 +1049,7 @@ def workflow_config(
         except ValueError as exc:
             raise BackendTrainError(str(exc)) from exc
         check_streams(config, tasks)
+        check_text_root(config, tasks)
     if world_size > 1 and config.ranks != world_size:
         raise BackendTrainError(
             f"the plan's reference topology has {config.ranks} ranks but the job runs "
@@ -968,6 +1100,49 @@ def _u2_projector(config: aw.WorkflowConfig, device: torch.device) -> nn.Module 
     from src.training import u2_arm_adapter as ua
 
     return ua._projector(config, options).to(device)
+
+
+@contextmanager
+def _backbone_lora(model: nn.Module, config: aw.WorkflowConfig) -> Iterator[Any]:
+    """Attach the run's backbone adapters for the block and detach them after; None if off.
+
+    Without ``options.backbone_lora`` nothing is attached and the block gets None. The adapters
+    start from ``system.seed`` (the run seed); the backend's ``attach_backbone_lora`` refuses a
+    backend that has none.
+    """
+    settings = lora_settings(config)
+    if settings is None:
+        yield None
+        return
+    backend = getattr(model, "_execution_backend", None)
+    attach = getattr(backend, "attach_backbone_lora", None)
+    if not callable(attach):
+        raise BackendTrainError(
+            f"options.{LORA} needs a backend with backbone adapters; "
+            f"{type(backend).__name__} has none"
+        )
+    lora = attach(settings, seed=config.seed)
+    try:
+        yield lora
+    finally:
+        backend.detach_backbone_lora(lora)
+
+
+def _report_peak_memory(device: torch.device, rank: int) -> None:
+    """Print this rank's peak device memory (a backbone-adapter run; no-op on the CPU)."""
+    module = getattr(torch, device.type, None)
+    peak = getattr(module, "max_memory_allocated", None)
+    if device.type == "cpu" or not callable(peak):
+        return
+    reserved = getattr(module, "max_memory_reserved", None)
+    record = {
+        "event": "u2_backbone_lora_peak_memory",
+        "rank": rank,
+        "device": str(device),
+        "peak_allocated_bytes": int(peak(device)),
+        "peak_reserved_bytes": int(reserved(device)) if callable(reserved) else None,
+    }
+    print(json.dumps(record, sort_keys=True), flush=True)
 
 
 def train_adapter_backend(
@@ -1022,22 +1197,34 @@ def train_adapter_backend(
         plan = aw.build_plan(config, manifest, mixture=aw._text_route_mixture(config))
         if model is None:
             model = build_model(model_config, torch_device)
-        adapter = ModelArmAdapter(
-            model, arm=arm, count_fn=count, u2_projector=_u2_projector(config, torch_device)
-        )
-        trainer = ModelTrainer(
-            config,
-            adapter,
-            build_provider(config),
-            plan,
-            manifest_digest=manifest.digest,
-            distributed=world_size > 1,
-            accelerator=accelerator,
-        )
-        resume = controls.get("resume")
-        if resume:
-            trainer.resume(resume)
-        result = trainer.train(stop=stop, until_window=controls.get("until_window"))
+        with _backbone_lora(model, config) as lora:
+            rate = None
+            if lora is not None:
+                own = lora.settings.learning_rate
+                rate = config.learning_rate if own is None else own
+            adapter = ModelArmAdapter(
+                model,
+                arm=arm,
+                count_fn=count,
+                u2_projector=_u2_projector(config, torch_device),
+                backbone_lora=lora,
+                lora_learning_rate=rate,
+            )
+            trainer = ModelTrainer(
+                config,
+                adapter,
+                build_provider(config),
+                plan,
+                manifest_digest=manifest.digest,
+                distributed=world_size > 1,
+                accelerator=accelerator,
+            )
+            resume = controls.get("resume")
+            if resume:
+                trainer.resume(resume)
+            result = trainer.train(stop=stop, until_window=controls.get("until_window"))
+            if lora is not None:
+                _report_peak_memory(torch_device, rank)
     if rank == 0:
         print(result.summary_json(), flush=True)
     return result
@@ -1049,6 +1236,9 @@ __all__ = [
     "BackendExampleProvider",
     "BackendTrainError",
     "GradientSync",
+    "LORA",
+    "LORA_B_NORM",
+    "LORA_CALLS",
     "ModelArmAdapter",
     "apply_hydra_settings",
     "build_model",
@@ -1056,7 +1246,9 @@ __all__ = [
     "check_mixture",
     "check_row",
     "check_streams",
+    "check_text_root",
     "hydra_value",
+    "lora_settings",
     "plan_tasks",
     "require_backend",
     "resume_checkpoint",

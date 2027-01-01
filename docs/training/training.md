@@ -81,7 +81,10 @@ backend (for example `nemotron_diffusion`) is still refused with a precise error
 
 What trains: the library projectors, the encoders `freeze_encoders` leaves open, and
 optionally the U2 continuous projector (`options.u2_projector`). The backbone is frozen, is
-never wrapped for data parallelism and has no optimizer. Data parallelism averages the
+never wrapped for data parallelism and has no optimizer. For a separate experiment that is not
+matched with the frozen arms, `options.backbone_lora` attaches low-rank adapters to the U2
+backbone and trains them as their own optimizer group (the base weights stay frozen); see
+[u2_production.md](u2_production.md#lora-experiment-with-tulu-3-separate-not-matched). Data parallelism averages the
 gradients of the trainable tensors only (one gradient reduction per window, plus reductions
 for supervision counts and logging); rank 0 broadcasts the starting values.
 
