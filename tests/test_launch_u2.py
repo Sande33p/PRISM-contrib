@@ -755,3 +755,82 @@ def test_the_intern_s2_run_config_changes_only_the_scits_input():
     assert intern["options"]["exclude_tasks"] == ["text_lm"]
     text = (REPO_ROOT / "configs" / "u2_production_train_intern_s2.yaml").read_text()
     assert all(not line.split(":")[-1].strip().startswith("/") for line in text.splitlines())
+
+
+# --------------------------------------------------------------------------- production walltime
+
+
+def _walltime_warning(tmp_path: Path, *more: str) -> str:
+    res = _run("launch_aurora_unified.py", tmp_path, _u2_args(*more), _asset_env(tmp_path))
+    assert res.returncode == 0, res.stderr + res.stdout
+    return "\n".join(
+        line for line in res.stderr.splitlines() if line.startswith("WARNING: U2 walltime")
+    )
+
+
+def test_a_production_launch_whose_walltime_cannot_cover_its_windows_warns(tmp_path: Path):
+    """5,000 windows at about 25 s need about 35 h: the design's 06:00:00 is far too short."""
+    full = _walltime_warning(tmp_path)
+    assert full.startswith(
+        "WARNING: U2 walltime 06:00:00 cannot cover the 5000 windows 0 to 5000 of "
+        "PRISM-U2-PRODUCTION-TEXT-ROUTE"
+    )
+    assert "J1 with +u2_train.until_window=500 --queue capacity --walltime 06:00:00" in full
+    assert "--resume-from-checkpoint <run>/checkpoints/step-000500 --walltime 52:00:00" in full
+    # The chain the project runs passes: J1 stops at window 500, J2 resumes there.
+    j1 = ("+u2_train.until_window=500", "--queue", "capacity", "--walltime", "06:00:00")
+    assert _walltime_warning(tmp_path, *j1) == ""
+    j2 = ("--resume-from-checkpoint", "/runs/u2-prod/checkpoints/step-000500")
+    assert _walltime_warning(tmp_path, *j2, "--walltime", "52:00:00") == ""
+    assert "the 4500 windows 500 to 5000" in _walltime_warning(tmp_path, *j2)
+    # A segment that still does not fit gets its own advice; the smoke designs fit.
+    assert "lower +u2_train.until_window" in _walltime_warning(
+        tmp_path, "+u2_train.until_window=2000"
+    )
+    for design in ("PRISM-U2-PRODUCTION-SMOKE", "PRISM-U2-PRODUCTION-COMBINED-SMOKE"):
+        assert _walltime_warning(tmp_path, "--design", design) == ""
+    # The DAOS launcher warns the same way.
+    env = {"PATH": "/usr/bin:/bin", "HOME": str(tmp_path), "USER": "tester"}
+    env.update(VENV_PATH="/venvs/pr21", **_asset_env(tmp_path))
+    cmd = [
+        sys.executable,
+        "-I",
+        "-B",
+        str(TOOLS / "launch_aurora_daos.py"),
+        *("--nodes", "1", "--id", "T-u2", "--batch", "--dry-run"),
+        *("--prism-dir", str(REPO_ROOT), "--file", str(DESIGNS)),
+        *("--design", "PRISM-U2-PRODUCTION-TEXT-ROUTE", "--use-shared-venv"),
+        *("--cpus-per-task", "8", "--output-dir", str(tmp_path / "out")),
+    ]
+    res = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr + res.stdout
+    assert "WARNING: U2 walltime 06:00:00 cannot cover the 5000 windows" in res.stderr
+
+
+def test_the_walltime_check_reads_the_windows_a_job_runs():
+    from tools._launch_u2 import u2_walltime_warning, walltime_seconds
+
+    assert (walltime_seconds("52:00:00"), walltime_seconds("30:00"), walltime_seconds("90")) == (
+        187_200,
+        1_800,
+        90,
+    )
+    assert walltime_seconds("1:2:3:4") is None and walltime_seconds("six hours") is None
+    design = {"training.max_steps": 5000}
+
+    def check(design_id="PRISM-U2-PRODUCTION", args=(), **kwargs):
+        kwargs.setdefault("walltime", "06:00:00")
+        return u2_walltime_warning(design_id, design, list(args), **kwargs)
+
+    assert check() is not None
+    assert check("PRISM-IMAGE-ONLY-2N") is None and check(walltime="soon") is None
+    # --max-steps, then a command-line override, set the last window.
+    assert check(max_steps=500) is None
+    assert check(args=["training.max_steps=500"]) is None
+    assert check(args=["training.max_steps=5000"], max_steps=500) is not None
+    # The checkpoint a job resumes from sets its first window, however it is given.
+    assert check(resume="/runs/x/checkpoints/step-004500/") is None
+    assert check(args=["training.resume_from_checkpoint=/runs/x/checkpoints/step-004500"]) is None
+    assert check(args=["+u2_train.resume=/runs/x/checkpoints/step-004500"]) is None
+    assert check(resume="/runs/x/latest") is not None  # no window in the name: from 0
+    assert check(args=["++u2_train.until_window=100"]) is None

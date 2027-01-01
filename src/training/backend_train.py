@@ -215,12 +215,29 @@ class _StreamRoutedProvider:
         self._stream = stream
         self._fallback = fallback
 
-    def begin(self, start_window: int, plan: rt.SchedulePlan) -> None:
-        """Tell the streams the run's start window: fresh at 0, a resume otherwise."""
+    def begin(
+        self,
+        start_window: int,
+        plan: rt.SchedulePlan,
+        cursors: Mapping[str, Any] | None = None,
+    ) -> None:
+        """Tell the streams the run's start window: fresh at 0, a resume otherwise.
+
+        ``cursors`` are the stream cursors of the checkpoint a run resumes from (None when it
+        saved none); each stream checks its files against them.
+        """
         try:
-            self._stream.begin(start_window, plan)
+            if cursors is None:
+                self._stream.begin(start_window, plan)
+            else:
+                self._stream.begin(start_window, plan, cursors)
         except ValueError as exc:
             raise BackendTrainError(str(exc)) from exc
+
+    def stream_cursors(self, rank: int) -> dict[str, dict[str, Any]] | None:
+        """Return the streams' cursors of rank ``rank`` for a checkpoint (None: none kept)."""
+        cursors = getattr(self._stream, "cursors", None)
+        return None if cursors is None else dict(cursors(rank))
 
     def load(self, record: rt.ScheduleRecord) -> Mapping[str, Any]:
         if record.source in self._stream.tasks:

@@ -390,3 +390,10 @@ def test_the_stream_provider_passes_begin_and_replace_to_its_stream(tmp_path):
     assert stream.skip_counts() == {"over_positions": 1}
     with pytest.raises(ua.U2ArmError, match="looked up by example ID"):
         provider.replace(plan.records[1], "over_positions")
+    # A checkpoint saves the stream's cursors; a resume passes them back to the stream.
+    name = "u2_stream_alm_core_rank0.jsonl"
+    cursors = provider.stream_cursors(0)
+    assert list(cursors) == [name] and cursors[name]["rows"] == 2
+    provider.begin(1, plan, cursors=cursors)
+    with pytest.raises(ua.U2ArmError, match="saved this stream at position 1"):
+        provider.begin(1, plan, cursors={name: {**cursors[name], "rows": 1}})

@@ -110,6 +110,57 @@ def fingerprint(example: Mapping[str, Any]) -> str:
 
 _ENTRY_INTS = ("window", "microbatch", "lane", "position")
 _ENTRY_TEXTS = ("fingerprint", "chain")
+# The cursor of a rank stream that has served no row.
+_NO_ROWS: Mapping[str, Any] = {"rows": 0, "chain": ""}
+
+
+def _slot(entry: Mapping[str, Any]) -> tuple[int, int, int]:
+    return (entry["window"], entry["microbatch"], entry["lane"])
+
+
+def _rejected_counts(entry: Mapping[str, Any] | None) -> Counter[str] | None:
+    """Return an entry's running ``rejected`` counts (empty before the first), None if malformed."""
+    if entry is None:
+        return Counter()
+    counts = entry.get("rejected", {})
+    if not isinstance(counts, dict) or not all(
+        isinstance(reason, str) and type(count) is int and count >= 0
+        for reason, count in counts.items()
+    ):
+        return None
+    return Counter(counts)
+
+
+def _replacement_problem(
+    entry: Mapping[str, Any], previous: Mapping[str, Any] | None
+) -> str | None:
+    """Return why ``entry`` cannot follow ``previous`` in a rank's file, or None when it can.
+
+    A replacement (an entry with ``replaces``) comes right after the row it replaces, in the same
+    slot, and holds that row's fingerprint; a second row for the slot of the entry before it is
+    always a replacement; and the running ``rejected`` counts grow by one at a replacement and
+    stay the same at any other entry.
+    """
+    replaces = entry.get("replaces")
+    follows = previous is not None and _slot(previous) == _slot(entry)
+    if replaces is not None:
+        if previous is None or not follows or replaces != previous["fingerprint"]:
+            return "its replacement entry does not come right after the row it replaces"
+    elif follows:
+        return "a second row for the slot of the entry before it is not marked as a replacement"
+    before, after = _rejected_counts(previous), _rejected_counts(entry)
+    if before is None or after is None:
+        return "its rejected counts are not a mapping of reasons to counts"
+    if before - after or sum((after - before).values()) != int(replaces is not None):
+        return "its running rejected counts do not follow the entry before it"
+    return None
+
+
+def _end_of(kept: Sequence[Mapping[str, Any]]) -> dict[str, Any]:
+    """Return the cursor the kept entries of a rank end at: rows consumed and the chain hash."""
+    if not kept:
+        return dict(_NO_ROWS)
+    return {"rows": kept[-1]["position"], "chain": kept[-1]["chain"]}
 
 
 def _read_entries(path: Path, where: str) -> list[dict[str, Any]]:
@@ -232,11 +283,19 @@ class Tulu3U2Stream:
     window of a rank's first record stands in for the start window and the rank's file is
     checked at that load. A stream that runs out starts again (epoch + 1).
 
+    A rank stream's cursor (:meth:`cursors`) is where it stands: the rows it has consumed and the
+    chain hash of their fingerprints. The trainer saves every rank's cursor with each checkpoint
+    and gives them back to :meth:`begin` on a resume, where the kept entries of each rank must end
+    exactly at its saved cursor. The plan's slots cannot show a lost last entry when it is the
+    replacement of a rejected row (both rows share one slot); the cursor can.
+
     A row the caller cannot use (for example a compiled example over U2's 768 positions) is
     replaced through :meth:`replace` by the next row of the same rank stream. Both rows keep
     their entry, the second one holds the first one's fingerprint in ``replaces``, and every
     later entry carries the running ``rejected`` counts by reason, so a replay consumes the
-    same rows (one per entry) and :meth:`skip_counts` reports the rejections.
+    same rows (one per entry) and :meth:`skip_counts` reports the rejections. A resume checks
+    that chain too: a replacement comes right after the row it replaces, in the same slot, and
+    the ``rejected`` counts grow by one there and nowhere else.
     """
 
     label = "Tulu 3"
@@ -244,6 +303,8 @@ class Tulu3U2Stream:
     # before it (None without a plan).
     _start_window: int | None = None
     _planned: dict[int, set[tuple[int, int, int]]] | None = None
+    # Set by ``begin`` with a plan: per rank, the cursor its kept entries end at.
+    _begun: dict[int, dict[str, Any]] | None = None
 
     def __init__(
         self,
@@ -278,7 +339,9 @@ class Tulu3U2Stream:
     def _path(self, rank: int) -> Path:
         return self.trace_dir / FINGERPRINT_FILE.format(rank=rank)
 
-    def begin(self, start_window: int, plan: Any = None) -> None:
+    def begin(
+        self, start_window: int, plan: Any = None, cursors: Mapping[str, Any] | None = None
+    ) -> None:
         """Start the run at ``start_window`` (0: fresh, else a resume); see the class docstring.
 
         ``plan`` is the run's schedule plan (anything with ``records``). With a plan, a resume
@@ -287,22 +350,72 @@ class Tulu3U2Stream:
         the same verdict. Each rank re-reads its file at its next load, so a later call (another
         segment of the same run) replays from the file instead of trusting rows a stopped
         segment may have consumed.
+
+        ``cursors`` are the cursors the checkpoint saved (:meth:`cursors` of every rank, merged
+        into one mapping keyed by file), or None for a checkpoint saved without them, which
+        resumes as before. With them, the kept entries of each rank must end at its saved
+        cursor (the same stream position and chain hash); they need the plan.
         """
         if type(start_window) is not int or start_window < 0:
             raise ValueError(f"start_window must be a nonnegative integer, got {start_window!r}")
+        if cursors is not None and (plan is None or not isinstance(cursors, Mapping)):
+            raise ValueError("stream cursors must be a mapping and need the run's plan")
         self._reset()
         self._start_window = start_window
         self._planned = None if plan is None else self._slots_before(plan, start_window)
+        self._begun = {}
         if self._planned is None:
             return
         problems = []
         for rank in range(self.ranks):
             try:
-                self._kept(rank, start_window, self._path(rank))
+                end = _end_of(self._kept(rank, start_window, self._path(rank)))
+                if cursors is not None:
+                    self._check_cursor(rank, start_window, end, cursors)
+                self._begun[rank] = end
             except ValueError as exc:
                 problems.append(str(exc))
         if problems:
             raise ValueError("; ".join(problems))
+
+    def _check_cursor(
+        self, rank: int, start: int, end: Mapping[str, Any], cursors: Mapping[str, Any]
+    ) -> None:
+        """Raise ``ValueError`` unless the kept entries of ``rank`` end at its saved cursor."""
+        name = self._path(rank).name
+        where = f"cannot resume rank {rank} at window {start}: {name}"
+        saved = cursors.get(name)
+        if not (
+            isinstance(saved, Mapping)
+            and type(saved.get("rows")) is int
+            and saved["rows"] >= 0
+            and isinstance(saved.get("chain"), str)
+        ):
+            raise ValueError(f"{where}: the checkpoint holds no stream cursor for it")
+        if (saved["rows"], saved["chain"]) != (end["rows"], end["chain"]):
+            raise ValueError(
+                f"{where}: its entries before that window end at stream position {end['rows']} "
+                f"(chain {end['chain'][:8] or '-'}), but the checkpoint saved this stream at "
+                f"position {saved['rows']} (chain {saved['chain'][:8] or '-'}): an entry is "
+                "missing, such as the last replacement of a rejected row, or the file was "
+                "changed or written by another run"
+            )
+
+    def cursors(self, rank: int) -> dict[str, dict[str, Any]]:
+        """Return the cursor of rank ``rank``'s stream, keyed by its file name.
+
+        The cursor is ``{"rows": <rows consumed>, "chain": <chain hash of their fingerprints>}``.
+        A rank that has not loaded a row since :meth:`begin` stands where its kept entries end
+        (no rows on a fresh run). The trainer saves the cursors with each checkpoint.
+        """
+        if type(rank) is not int or not 0 <= rank < self.ranks:
+            raise ValueError(f"rank must be an integer in [0, {self.ranks}), got {rank!r}")
+        state = self._state.get(rank)
+        if state is not None:
+            cursor = {"rows": state["position"], "chain": state["chain"]}
+        else:
+            cursor = dict((self._begun or {}).get(rank, _NO_ROWS))
+        return {self._path(rank).name: cursor}
 
     def _slots_before(self, plan: Any, window: int) -> dict[int, set[tuple[int, int, int]]]:
         """Return per rank the ``(window, microbatch, lane)`` of this stream's records before."""
@@ -364,7 +477,8 @@ class Tulu3U2Stream:
 
         Raises ``ValueError`` when the file cannot resume the rank: it is missing, a line other
         than a cut-short last one is not an entry, the entries before ``start`` do not come
-        first at positions 1, 2, ... with an unbroken chain hash, or (with a plan) they do not
+        first at positions 1, 2, ... with an unbroken chain hash, a replacement does not follow
+        the row it replaces (see :func:`_replacement_problem`), or (with a plan) they do not
         serve exactly the plan's records of this stream and rank before ``start``.
         """
         planned = None if self._planned is None else self._planned[rank]
@@ -377,6 +491,7 @@ class Tulu3U2Stream:
             raise ValueError(f"{where} is missing")
         kept = [entry for entry in _read_entries(path, where) if entry["window"] < start]
         chain = ""
+        previous: dict[str, Any] | None = None
         for position, entry in enumerate(kept, start=1):
             chain = hashlib.sha256((chain + entry["fingerprint"]).encode()).hexdigest()[:32]
             if entry["position"] != position or entry["chain"] != chain:
@@ -384,6 +499,10 @@ class Tulu3U2Stream:
                     f"{where} breaks at stream position {position}: an entry before that "
                     "window is missing, out of order or changed"
                 )
+            problem = _replacement_problem(entry, previous)
+            if problem is not None:
+                raise ValueError(f"{where} breaks at stream position {position}: {problem}")
+            previous = entry
         if planned is not None:
             served = {(entry["window"], entry["microbatch"], entry["lane"]) for entry in kept}
             if served != planned:

@@ -211,20 +211,33 @@ class CombinedStream:
     def _streams(self) -> list[Any]:
         return list({id(s): s for s in self._by_task.values()}.values())
 
-    def begin(self, start_window: int, plan: Any = None) -> None:
-        """Pass the run's start window and plan to every stream (see ``Tulu3U2Stream``).
+    def begin(
+        self, start_window: int, plan: Any = None, cursors: Mapping[str, Any] | None = None
+    ) -> None:
+        """Pass the run's start window, plan and saved cursors to every stream.
 
-        Every stream checks its files even when an earlier one fails; one ``ValueError`` lists
-        the problems of all of them.
+        See ``Tulu3U2Stream.begin``: each stream checks its own files against the cursors it
+        finds there. Every stream checks its files even when an earlier one fails; one
+        ``ValueError`` lists the problems of all of them.
         """
         problems = []
         for stream in self._streams():
             try:
-                stream.begin(start_window, plan)
+                if cursors is None:
+                    stream.begin(start_window, plan)
+                else:
+                    stream.begin(start_window, plan, cursors)
             except ValueError as exc:
                 problems.append(str(exc))
         if problems:
             raise ValueError("; ".join(problems))
+
+    def cursors(self, rank: int) -> dict[str, dict[str, Any]]:
+        """Return the cursors of rank ``rank`` in every stream, keyed by file name."""
+        merged: dict[str, dict[str, Any]] = {}
+        for stream in self._streams():
+            merged.update(stream.cursors(rank))
+        return merged
 
     def load(self, record: Any) -> dict[str, Any]:
         return self._by_task[record.source].load(record)  # type: ignore[no-any-return]

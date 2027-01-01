@@ -1236,6 +1236,178 @@ def test_a_rejected_row_without_a_replacement_stops_the_run_clearly(tmp_path, to
         run(section(), tmp_path / "all-long")
 
 
+# ---- a resume continues the uninterrupted run: random state and stream cursors ---------------
+
+
+class _DropoutImage(_Image):
+    """A frozen image encoder that still runs dropout in training mode, as Intern-S2's does."""
+
+    def __init__(self, d_img, model_name):
+        super().__init__(d_img, model_name)
+        self.dropout = nn.Dropout(0.5)
+
+    def forward(self, images):
+        return self.dropout(super().forward(images))
+
+
+def test_a_resume_with_a_dropout_encoder_reproduces_the_uninterrupted_run(
+    tmp_path, toy, monkeypatch
+):
+    monkeypatch.setattr(model_module, "ImageEncoder", _DropoutImage)
+    run(section(), tmp_path / "whole")
+    run(section(until_window=2), tmp_path / "split")
+    checkpoint = tmp_path / "split" / "checkpoints" / "step-000002"
+    done = run(section(resume=str(checkpoint)), tmp_path / "split2")
+    assert done.next_window == 3
+    model = bt.build_model(model_config(), "cpu")
+    frozen = model.encoders["image"]
+    assert isinstance(frozen, _DropoutImage)
+    assert not any(p.requires_grad for p in frozen.parameters())  # frozen, yet it draws
+    _same(_state(tmp_path / "whole", 3), _state(tmp_path / "split2", 3))
+    for rank in (0, 1):
+        name = f"checkpoints/step-000003/state_rank{rank}.pt"
+        want = torch.load(tmp_path / "whole" / name, weights_only=True)["rng"]
+        assert torch.equal(want["cpu"], torch.load(tmp_path / "split2" / name)["rng"]["cpu"])
+    # The dropout draws matter: without the saved random state the resumed run differs.
+    for path in checkpoint.glob("state_rank*.pt"):
+        path.unlink()
+    run(section(resume=str(checkpoint)), tmp_path / "legacy")
+    with pytest.raises(AssertionError):
+        _same(_state(tmp_path / "whole", 3), _state(tmp_path / "legacy", 3))
+
+
+def test_a_resume_refuses_a_stream_trace_that_lost_its_last_replacement(tmp_path, toy, monkeypatch):
+    # Rank 1's second alm_core row is over U2's positions: window 1 serves it and then its
+    # replacement, the last entry before the checkpoint at window 2. Both share the record's slot.
+    overlong = {("alm_core", 1): [1]}
+    use_streams(monkeypatch, tmp_path / "trace", overlong=overlong)
+    run(section(until_window=2), tmp_path / "split")
+    checkpoint = tmp_path / "split" / "checkpoints" / "step-000002"
+    name = "u2_stream_alm_core_rank1.jsonl"
+    path = tmp_path / "trace" / name
+    whole = path.read_text()
+    entries = _entries(path)
+    assert [(e["window"], "replaces" in e) for e in entries] == [(0, False), (1, False), (1, True)]
+    cut = "".join(whole.splitlines(keepends=True)[:2])
+    path.write_text(cut)
+    with pytest.raises(
+        bt.BackendTrainError,
+        match=f"rank 1 at window 2: {name}: its entries before that window end at stream "
+        r"position 2 \(chain [0-9a-f]{8}\), but the checkpoint saved this stream at position 3",
+    ):
+        run(section(resume=str(checkpoint)), tmp_path / "split2")
+    assert path.read_text() == cut  # refused before any row was read or rewritten
+    # The cursors rank 1 saved: one per stream of the rank; the streams of the tasks this plan
+    # never draws read no row.
+    saved = torch.load(checkpoint / "state_rank1.pt", weights_only=True)["stream_cursors"]
+    assert saved[name] == {"rows": 3, "chain": entries[-1]["chain"]}
+    assert sorted(saved) == [f"u2_stream_{task}_rank1.jsonl" for task in sorted(TEXT_ROUTE_TASKS)]
+    assert all(cursor == {"rows": 0, "chain": ""} for key, cursor in saved.items() if key != name)
+    # With its whole trace the same checkpoint resumes and trains as the uninterrupted run.
+    path.write_text(whole)
+    run(section(resume=str(checkpoint)), tmp_path / "split3")
+    use_streams(monkeypatch, tmp_path / "whole-trace", overlong=overlong)
+    run(section(), tmp_path / "whole")
+    _same(_state(tmp_path / "whole", 3), _state(tmp_path / "split3", 3))
+
+
+def test_a_checkpoint_without_per_rank_state_still_resumes_its_streams(
+    tmp_path, toy, monkeypatch, caplog
+):
+    overlong = {("alm_core", 1): [1]}
+    use_streams(monkeypatch, tmp_path / "whole-trace", overlong=overlong)
+    run(section(), tmp_path / "whole")
+    use_streams(monkeypatch, tmp_path / "trace", overlong=overlong)
+    run(section(until_window=2), tmp_path / "split")
+    # As a checkpoint saved before the per-rank state and the non-finite streak were added.
+    checkpoint = tmp_path / "split" / "checkpoints" / "step-000002"
+    for path in checkpoint.glob("state_rank*.pt"):
+        path.unlink()
+    state = torch.load(checkpoint / "state.pt", weights_only=False)
+    del state["nonfinite_streak"]
+    torch.save(state, checkpoint / "state.pt")
+    with caplog.at_level("WARNING", logger="src.training.trainer_zone_a_new"):
+        done = run(section(resume=str(checkpoint)), tmp_path / "split2")
+    assert done.next_window == 3
+    assert "has no state_rank<r>.pt files" in caplog.text
+    assert "without checking the data streams against saved cursors" in caplog.text
+    _same(_state(tmp_path / "whole", 3), _state(tmp_path / "split2", 3))
+
+
+def _stream_worker(rank, world, port, out, extra, queue, trace, overlong):
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+        os.environ[name] = "1"
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=world, timeout=datetime.timedelta(seconds=60)
+    )
+    patch = pytest.MonkeyPatch()
+    try:
+        install(patch)
+        use_streams(patch, Path(trace), overlong=overlong)
+        torch.manual_seed(100)
+        result = bt.train_adapter_backend(
+            section(**extra),
+            model_config(),
+            rank=rank,
+            world_size=world,
+            device="cpu",
+            output_dir=out,
+            seed=1,
+        )
+        queue.put((rank, result.next_window, None))
+    except BaseException as error:  # noqa: BLE001
+        queue.put((rank, None, f"{type(error).__name__}: {error}"))
+    finally:
+        patch.undo()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _launch_streams(out, trace, overlong, **extra):
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    port = _free_port()
+    args = (str(out), extra, queue, str(trace), overlong)
+    procs = [ctx.Process(target=_stream_worker, args=(r, 2, port, *args)) for r in range(2)]
+    for proc in procs:
+        proc.start()
+    results = [queue.get(timeout=240) for _ in procs]
+    for proc in procs:
+        proc.join(timeout=60)
+    return {rank: (window, error) for rank, window, error in results}
+
+
+def test_two_gloo_ranks_save_their_stream_cursors_and_both_refuse_a_lost_replacement(tmp_path):
+    overlong = {("alm_core", 1): [1]}
+    trace = tmp_path / "trace"
+    assert _launch_streams(tmp_path / "split", trace, overlong, until_window=2) == {
+        0: (2, None),
+        1: (2, None),
+    }
+    checkpoint = tmp_path / "split" / "checkpoints" / "step-000002"
+    # Rank 1's file loses its last entry, the replacement: rank 0 reads and refuses it too.
+    path = trace / "u2_stream_alm_core_rank1.jsonl"
+    whole = path.read_text()
+    path.write_text("".join(whole.splitlines(keepends=True)[:2]))
+    refused = _launch_streams(tmp_path / "resumed", trace, overlong, resume=str(checkpoint))
+    for rank in (0, 1):
+        window, error = refused[rank]
+        assert window is None and error.startswith("BackendTrainError: "), refused
+        assert "rank 1 at window 2: u2_stream_alm_core_rank1.jsonl: its entries before" in error
+    # Each process saved its own rank's cursors.
+    saved = {
+        rank: torch.load(checkpoint / f"state_rank{rank}.pt", weights_only=True)["stream_cursors"]
+        for rank in (0, 1)
+    }
+    assert saved[0]["u2_stream_alm_core_rank0.jsonl"]["rows"] == 2
+    assert saved[1]["u2_stream_alm_core_rank1.jsonl"]["rows"] == 3
+    path.write_text(whole)
+    again = _launch_streams(tmp_path / "resumed", trace, overlong, resume=str(checkpoint))
+    assert again == {0: (3, None), 1: (3, None)}
+
+
 # ---- the ranks of a run agree on its output directory -------------------------------------
 
 

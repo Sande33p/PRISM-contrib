@@ -47,6 +47,7 @@ from _launch_u2 import (  # noqa: E402
     u2_missing_assets,
     u2_rank_env_block,
     u2_required_asset_vars,
+    u2_walltime_warning,
 )
 
 
@@ -1518,6 +1519,18 @@ clean-dfuse.sh ${{DAOS_POOL}}:${{DAOS_MODELS_CONT}} || true
 
     if args.batch:
         wt = args.walltime if args.walltime else resources.get("walltime", "01:00:00")
+        if is_u2:
+            # A warning only: a U2 production design's 5,000 windows outlast its walltime.
+            walltime_warning = u2_walltime_warning(
+                design_id,
+                final_overrides,
+                unknown_args,
+                walltime=wt,
+                max_steps=args.max_steps if args.max_steps is not None else target_flops_steps,
+                resume=args.resume_from_checkpoint,
+            )
+            if walltime_warning:
+                print(walltime_warning, file=sys.stderr)
         # IMPORTANT: Request daos_user_fs filesystem
         header = f"""#!/bin/bash -l
 #PBS -l select={args.nodes}

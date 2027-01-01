@@ -218,6 +218,96 @@ def u2_missing_assets(required: tuple[str, ...], pairs: list[tuple[str, str]]) -
     return [var for var in required if var not in present and var not in U2_OPTIONAL_ASSETS]
 
 
+# ---------------------------------------------------------------------------
+# Walltime of a U2 production run
+# ---------------------------------------------------------------------------
+#
+# On one Aurora node a U2 production window (six ranks, accumulation 4) takes about 25 s,
+# after about 20 minutes of model, manifest and plan loading, so the 5,000 windows of a
+# production design need about 35 hours, far beyond the design's 06:00:00. The project runs
+# them as a chain of two jobs (docs/training/u2_production.md); the launchers warn about a
+# production launch whose walltime cannot cover the windows it would run.
+
+U2_PRODUCTION_PREFIX = "PRISM-U2-PRODUCTION"
+U2_WINDOW_SECONDS = 25
+U2_STARTUP_SECONDS = 20 * 60
+U2_CHAIN = (
+    "J1 with +u2_train.until_window=500 --queue capacity --walltime 06:00:00, then J2 with "
+    "--resume-from-checkpoint <run>/checkpoints/step-000500 --walltime 52:00:00"
+)
+_STEP_DIRECTORY = re.compile(r"step-(\d+)")
+
+
+def walltime_seconds(value: Any) -> int | None:
+    """Return a PBS walltime (``[[hours:]minutes:]seconds``) in seconds, None if unreadable."""
+    parts = str(value).strip().split(":")
+    if not 1 <= len(parts) <= 3 or not all(part.isdigit() for part in parts):
+        return None
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + int(part)
+    return seconds
+
+
+def _whole_number(value: Any) -> int | None:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def u2_walltime_warning(
+    design_id: str,
+    overrides: dict[str, Any],
+    unknown_args: list[str],
+    *,
+    walltime: Any,
+    max_steps: int | None = None,
+    resume: str | None = None,
+) -> str | None:
+    """Return a warning when a U2 production design's walltime cannot cover its windows.
+
+    Only for the ``PRISM-U2-PRODUCTION*`` designs. The job runs from the window of the checkpoint
+    it resumes from (``step-NNNNNN`` of ``resume``, the launcher's --resume-from-checkpoint, or
+    of ``training.resume_from_checkpoint`` / ``u2_train.resume``; else 0) to
+    ``u2_train.until_window`` when set, else to ``training.max_steps`` (a command-line override,
+    then ``max_steps``, the launcher's --max-steps, then the design). It needs about
+    ``U2_STARTUP_SECONDS`` plus ``U2_WINDOW_SECONDS`` per window. Returns None when the walltime
+    covers that, or when a value cannot be read; the launch goes ahead either way.
+    """
+    if not design_id.startswith(U2_PRODUCTION_PREFIX):
+        return None
+    if max_steps is not None:
+        overrides = {**overrides, "training.max_steps": max_steps}
+    limit = walltime_seconds(walltime)
+    total = _whole_number(resolve_hydra_override(overrides, unknown_args, "training.max_steps"))
+    if limit is None or total is None:
+        return None
+    until = _whole_number(resolve_hydra_override(overrides, unknown_args, "u2_train.until_window"))
+    checkpoint = resume or resolve_hydra_override(
+        overrides, unknown_args, "training.resume_from_checkpoint"
+    )
+    checkpoint = checkpoint or resolve_hydra_override(overrides, unknown_args, "u2_train.resume")
+    start = 0
+    if checkpoint:
+        match = _STEP_DIRECTORY.fullmatch(os.path.basename(os.path.normpath(str(checkpoint))))
+        start = int(match.group(1)) if match else 0
+    end = total if until is None else min(until, total)
+    windows = max(0, end - start)
+    need = U2_STARTUP_SECONDS + windows * U2_WINDOW_SECONDS
+    if need <= limit:
+        return None
+    text = (
+        f"WARNING: U2 walltime {walltime} cannot cover the {windows} windows {start} to {end} of "
+        f"{design_id}: at about {U2_WINDOW_SECONDS} s per window after about "
+        f"{U2_STARTUP_SECONDS // 60} min of loading they need about {need / 3600:.1f} h, and the "
+        "job would stop at its walltime, after its last checkpoint."
+    )
+    if until is None:
+        return f"{text} Run the production windows as a chain: {U2_CHAIN}."
+    return f"{text} Raise --walltime or lower +u2_train.until_window."
+
+
 def mpiexec_lines(script_text: str) -> list[str]:
     """Return the mpiexec invocation line(s) of a generated job script."""
     return [line for line in script_text.splitlines() if line.lstrip().startswith("mpiexec ")]

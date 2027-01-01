@@ -24,7 +24,9 @@ planned microbatches each; Tulu 3 (`text_lm`) is left out by decision (see
 | Launcher | `tools/launch_aurora_unified.py --storage u2` (dispatches to `tools/launch_aurora_web.py`; `tools/launch_aurora_daos.py` takes the same flags) |
 | Data readiness check (login node, read-only) | `tools/u2_data_readiness.py` |
 
-Variants of the design (each 6 XPU ranks on one node, walltime 06:00:00):
+Variants of the design (each 6 XPU ranks on one node, walltime 06:00:00; that fits the smoke and
+one segment of a production run, whose 5,000 windows run as a chain of two jobs, see
+[Real run and resume](#4-real-run-and-resume)):
 
 | Variant | Mixture | Use |
 |---|---|---|
@@ -272,7 +274,11 @@ positions is not an error: the adapter rejects it, the trainer takes the next ro
 stream for the same planned record (its slot, example ID and augmentation seed are unchanged),
 and the stream counts it as `rejected` `over_positions`. Both rows keep an entry in the stream's
 file (the second one's `replaces` holds the first one's fingerprint), so a resume replays the
-same rows, and `stream.skip_counts()` includes the rejections. A microbatch that rejects 64 rows
+same rows, and `stream.skip_counts()` includes the rejections. A resume checks that chain: a
+replacement comes right after the row it replaces, in its slot, and the running `rejected` counts
+grow by one there and nowhere else. As the two rows share a slot, a lost last replacement is
+caught by the stream cursors saved with the checkpoint (see
+[Real run and resume](#4-real-run-and-resume)). A microbatch that rejects 64 rows
 stops the run: the caps let through rows that do not fit. Rows looked up by example ID have no
 next row, so an overlong one stops the run with the compile error. The streams serve lane L from
 the rank stream `L % ranks`, which is the rank that trains the lane only with one lane per rank,
@@ -292,15 +298,16 @@ IDs, and resume replays the stream and skips the rows already consumed (the same
 transform are not part of a text-route row and are dropped.
 A stream that runs out starts a new epoch.
 
-**Known and decided: ALM core and KEGG train on rows the manifest moved out of train.** The
-ALM core and KEGG streams read their native train files, not the manifest's IDs, so they also
-serve the training rows that the split manifest moved out of train because they share a group
-with a held-out row (correction `parent_overlap_with_heldout`: the same crystal for ALM core,
+**Known and decided: ALM core, KEGG and SciTS QA train on rows the manifest moved out of
+train.** The ALM core and KEGG streams read their native train files, not the manifest's IDs, so
+they also serve the training rows that the split manifest moved out of train because they share a
+group with a held-out row (correction `parent_overlap_with_heldout`: the same crystal for ALM core,
 the same variant for KEGG). In the manifest built for the combined smoke that is 4,550 ALM core
 and 460 KEGG training rows. This is deliberate for now: those rows stay in training, so held-out
 scores on the overlapping groups are not clean. The SciTS stream reads its train shards the
-same way (84 rows moved for `fingerprint_overlap_with_heldout`); that case is not part of this
-decision.
+same way (84 series moved for `fingerprint_overlap_with_heldout`, byte-identical to held-out
+series), and the same decision keeps them in training, as for the KEGG and ALM rows, so held-out
+SciTS scores on those series are not clean either.
 
 ### SciTS series: pooled rows or Intern-S2 features
 
@@ -581,12 +588,14 @@ moves on (with warm-up, the first window's rate is 0).
 A window whose pre-clip gradient norm is not finite (the loss itself is checked when the terms are
 built) is never applied: it takes no optimizer and no schedule step, and the log shows `stepped`
 false, `grad_norm` null, `nonfinite_grad` (the norm as text, `nan` or `inf`) and
-`nonfinite_streak` (such windows in a row). Every rank skips the same windows. The run-config field
-`max_nonfinite_windows` (default 1, not a matched field and not in the config digest) is the streak
-that stops the run with `NonFiniteGradientError`, after that window is logged and before any
-further checkpoint: by default the first one stops it, as PRISM's Zone A trainer stops on a NaN
-loss. To skip isolated windows, resume from the last checkpoint with
-`+u2_train.max_nonfinite_windows=3` (for example); the streak is saved with each checkpoint.
+`nonfinite_streak` (such windows in a row; any other window, an empty one too, resets it). Every
+rank skips the same windows. The run-config field `max_nonfinite_windows` (default 1, not a
+matched field and not in the config digest) is the streak that stops the run with
+`NonFiniteGradientError`, after that window is logged and before any further checkpoint: by
+default the first one stops it, as PRISM's Zone A trainer stops on a NaN loss. To skip isolated
+windows, resume from the last checkpoint with `+u2_train.max_nonfinite_windows=3` (for example);
+the streak is saved with each checkpoint, and a resume whose limit the saved streak already
+reaches is refused.
 
 ## 2. Environment
 
@@ -687,6 +696,24 @@ Read the plan, then check it against section 1 before any real submission. Use
 A real run is the same command without `--dry-run`, after approval. The script
 is written to `jobs/` and submitted with `qsub`; logs go under `logs/<design>/`.
 
+The 5,000 windows of a production design do not fit its 06:00:00 walltime: a window takes about
+25 seconds on one node after about 20 minutes of loading, so the windows alone need about 35
+hours. A production run is therefore a chain of two jobs with the same flags and `--output-dir`:
+
+```bash
+# J1: windows 0 to 499; the run stops after the checkpoint step-000500
+python tools/launch_aurora_unified.py --storage u2 ...same flags... \
+    +u2_train.until_window=500 --queue capacity --walltime 06:00:00
+# J2: from that checkpoint to window 5,000
+python tools/launch_aurora_unified.py --storage u2 ...same flags... \
+    --resume-from-checkpoint <run-dir>/u2-prod-001/checkpoints/step-000500 --walltime 52:00:00
+```
+
+For a `PRISM-U2-PRODUCTION*` design the launchers print `WARNING: U2 walltime ...` when the
+walltime cannot cover the windows the job would run at that rate (from the window of the
+checkpoint it resumes from to `u2_train.until_window`, else to `training.max_steps`); the launch
+still goes ahead.
+
 To resume, add a checkpoint directory of the run:
 
 ```bash
@@ -699,20 +726,36 @@ from it (an inline `+u2_train.resume=<path>` works the same way; the two may not
 directories). Before any state changes the trainer checks the arm and backend identity, the config
 digest, the plan and manifest digests, the trainable tensors and every rank's trace snapshot
 against the plan. It then restores the trainable state, the optimizer, the schedule, the
-stepped-window count and the non-finite streak, and continues at the first window not yet run (a
-partly run window is replayed whole). Keep the same `--output-dir`, node count, seed and data
-roots: the streams resume from `stream_trace/` in that directory. `--resume-weights-only`
-(`training.resume_weights_only`) is refused on this path, and `training.u2.resume_verify` must stay
-true.
+stepped-window count and the non-finite streak (a streak that already reaches the run's
+`max_nonfinite_windows` is refused), and continues at the first window not yet run (a partly run
+window is replayed whole). Each rank also restores its random state (CPU, and its XPU), saved
+with its data streams' cursors in `state_rank<r>.pt` next to its trace snapshot, so a frozen
+encoder that still runs dropout in training mode (Intern-S2's) draws as the uninterrupted run
+did. Keep the same `--output-dir`, node count, seed and data roots: the streams resume from
+`stream_trace/` in that directory. `--resume-weights-only` (`training.resume_weights_only`) is
+refused on this path, and `training.u2.resume_verify` must stay true.
+
+Before its first window a run moves the entries of `train_log.jsonl` and `perf.jsonl` for the
+windows it is about to run, which the job that stopped after its last checkpoint wrote (up to the
+window that failed), to `train_log.rolled_back.jsonl` and `perf.rolled_back.jsonl`, after a header
+line (a fresh run in a directory that already holds logs moves all their window entries). Each
+log then holds one entry per window, and the entries of the failed job stay readable.
+
+A checkpoint saved before `state_rank<r>.pt` existed (for example by a chain started on older
+code) still resumes as before, with a warning in the log: its random state is not restored and
+the streams are not checked against saved cursors.
 
 Before any row is read, each rank checks every stream file the resume needs: one per task and
 rank that the plan gives a record before the resume window, also a task with no record after it
 (which the run would never read again). Each file must exist, its entries before that window
 must come first, at stream positions 1, 2, ... with an unbroken chain hash, and they must serve
 exactly the plan's records of that task and rank before the window; a last line cut short by a
-crash is dropped. One error lists every file that fails. The ranks then agree in one all-reduce,
-so a refusal on any rank stops them all before the first window instead of leaving the others
-waiting in a collective. A stream file is rewritten with its kept entries in one step, so a
+crash is dropped. Each replacement must follow the row it replaces, and the kept entries must end
+at the stream's cursor in the checkpoint (rows consumed and chain hash), which catches a lost last
+entry, such as the replacement of a rejected row, that the plan's slots cannot show. Every process
+reads the cursors of all ranks. One error lists every file that fails. The ranks then agree in one
+all-reduce, so a refusal on any rank stops them all before the first window instead of leaving the
+others waiting in a collective. A stream file is rewritten with its kept entries in one step, so a
 crash during the resume leaves the old file or the new one.
 
 ## Steps that need approval

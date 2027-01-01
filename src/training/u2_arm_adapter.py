@@ -160,12 +160,24 @@ class _StreamRoutedProvider:
         self._stream = stream
         self._fallback = fallback
 
-    def begin(self, start_window: int, plan: Any) -> None:
-        """Tell the stream the run's start window: fresh at 0, a resume otherwise."""
+    def begin(self, start_window: int, plan: Any, cursors: Mapping[str, Any] | None = None) -> None:
+        """Tell the stream the run's start window: fresh at 0, a resume otherwise.
+
+        ``cursors`` are the stream cursors of the checkpoint a run resumes from (None when it
+        saved none); the stream checks its files against them.
+        """
         try:
-            self._stream.begin(start_window, plan)
+            if cursors is None:
+                self._stream.begin(start_window, plan)
+            else:
+                self._stream.begin(start_window, plan, cursors)
         except ValueError as exc:
             raise U2ArmError(str(exc)) from exc
+
+    def stream_cursors(self, rank: int) -> dict[str, dict[str, Any]] | None:
+        """Return the stream's cursors of rank ``rank`` for a checkpoint (None: none kept)."""
+        cursors = getattr(self._stream, "cursors", None)
+        return None if cursors is None else dict(cursors(rank))
 
     def load(self, record: ScheduleRecord) -> Mapping[str, Any]:
         _require_text_task(record.source)

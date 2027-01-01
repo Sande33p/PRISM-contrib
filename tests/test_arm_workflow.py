@@ -960,6 +960,200 @@ def test_the_streak_is_saved_with_the_checkpoint_and_restored(tmp_path, manifest
         _trainer(make_config(tmp_path / "d"), manifest, plan).resume(legacy)
 
 
+def test_an_empty_window_ends_a_non_finite_streak(tmp_path, monkeypatch, manifest, plan):
+    # Windows 1 and 3 are non-finite and window 2 carries no target on any rank: the two
+    # non-finite windows are not consecutive, so a limit of 2 does not stop the run.
+    config = make_config(tmp_path, max_nonfinite_windows=2)
+    trainer, poison = _poisoned(config, manifest, plan, {1, 3})
+    real = trainer._window
+
+    def window(number, batches):
+        if number == 2:
+            batches = [[(view, None) for view, _ in row] for row in batches]
+        return real(number, batches)
+
+    monkeypatch.setattr(trainer, "_window", window)
+    result = trainer.train(stop=poison.stop)
+    assert result.next_window == WINDOWS
+    log = result.log
+    assert [entry["nonfinite_grad"] for entry in log] == [None, "nan", None, "nan"]
+    assert [entry["stepped"] for entry in log] == [True, False, False, False]
+    assert log[2]["active"] == [] and log[2]["examples"] == 0  # the empty window
+    assert [entry["nonfinite_streak"] for entry in log] == [0, 1, 0, 1]
+
+
+def test_a_resume_under_a_limit_the_saved_streak_reaches_is_refused(tmp_path, manifest, plan):
+    # Saved with a streak of 2 under a limit of 3 (windows 0 and 1 non-finite).
+    first = make_config(tmp_path / "a", max_nonfinite_windows=3)
+    trainer, poison = _poisoned(first, manifest, plan, {0, 1})
+    trainer.train(stop=poison.stop, until_window=2)
+    checkpoint = Path(first.output_dir) / "checkpoints" / "step-000002"
+    assert torch.load(checkpoint / aw.STATE_FILE, weights_only=True)["nonfinite_streak"] == 2
+    for limit in (1, 2):
+        lower_config = make_config(tmp_path / f"limit{limit}", max_nonfinite_windows=limit)
+        lower = _trainer(lower_config, manifest, plan)
+        before = lower.adapter.trainable_state()
+        with pytest.raises(
+            aw.CheckpointMismatchError,
+            match=rf"step-000002 was saved after 2 consecutive non-finite window\(s\), which "
+            rf"already reaches this run's max_nonfinite_windows={limit}; resume with "
+            r"max_nonfinite_windows above 2",
+        ):
+            lower.resume(checkpoint)
+        # Refused before any state changed.
+        assert lower.next_window == 0 and lower.nonfinite_streak == 0
+        assert lower.scheduler.last_epoch == 0
+        for key, value in lower.adapter.trainable_state().items():
+            assert torch.equal(value, before[key]), key
+    same = _trainer(make_config(tmp_path / "same", max_nonfinite_windows=3), manifest, plan)
+    assert same.resume(checkpoint) == 2 and same.nonfinite_streak == 2
+
+
+def _lines(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_a_failed_then_resumed_run_logs_each_window_once(tmp_path, manifest, plan):
+    config = make_config(tmp_path)  # the default limit: window 3's non-finite gradient stops it
+    failing, poison = _poisoned(config, manifest, plan, {3}, float("inf"))
+    with pytest.raises(aw.NonFiniteGradientError, match="window 3"):
+        failing.train(stop=poison.stop)
+    out = Path(config.output_dir)
+    assert [row["window"] for row in _lines(out / aw.LOG_FILE)] == [0, 1, 2, 3]
+    failed = _lines(out / aw.LOG_FILE)[2:]
+    # The rerun resumes from the last checkpoint in the same output directory.
+    again = _trainer(config, manifest, plan)
+    assert again.resume(out / "checkpoints" / "step-000002") == 2
+    result = again.train()
+    rows = _lines(out / aw.LOG_FILE)
+    assert [row["window"] for row in rows] == [0, 1, 2, 3]
+    assert [row["nonfinite_grad"] for row in rows] == [None, None, None, None]
+    assert rows[2:] == json.loads(aw.canonical_json(result.log))
+    perf = _lines(out / "perf.jsonl")
+    assert [row["step"] for row in perf] == [1, 2, 3, 4]
+    assert [row["loss"] for row in perf[2:]] == [entry["objective"] for entry in result.log]
+    # The entries the failed run wrote after its last checkpoint are kept apart, after a header.
+    header, *moved = _lines(out / "train_log.rolled_back.jsonl")
+    assert header["event"] == "rolled_back" and header["log"] == aw.LOG_FILE
+    assert (header["start_window"], header["entries"]) == (2, 2)
+    assert moved == failed and moved[-1]["nonfinite_grad"] == "inf"
+    header, *moved = _lines(out / "perf.rolled_back.jsonl")
+    assert (header["log"], header["start_window"], header["entries"]) == ("perf.jsonl", 2, 2)
+    assert [row["step"] for row in moved] == [3, 4] and moved[-1]["nonfinite_grad"] == "inf"
+
+
+def test_the_log_rollback_keeps_other_entries_and_drops_a_cut_short_line(tmp_path):
+    from src.training import trainer_zone_a_new as tz
+
+    log = tmp_path / "perf.jsonl"
+    other = {"event": "startup", "step": 9}
+    rows = [{"event": "train_window", "step": step} for step in (1, 2, 3)]
+    log.write_text("".join(json.dumps(row) + "\n" for row in [rows[0], other, *rows[1:]]))
+    with log.open("a") as handle:
+        handle.write('{"event": "train_window", "st')  # a write a crash cut short
+
+    def window(entry):
+        return entry["step"] - 1 if entry.get("event") == "train_window" else None
+
+    assert tz.roll_back_log(log, 1, window) == 3
+    assert _lines(log) == [rows[0], other]
+    header, second, third, cut = tz.rolled_back_path(log).read_text().splitlines()
+    assert json.loads(header)["entries"] == 3
+    assert [json.loads(second), json.loads(third)] == rows[1:]
+    assert cut == '{"event": "train_window", "st'
+    # Nothing to move: the log stays, a missing log is fine; a last line without its newline
+    # gets one, so the next entry starts on a line of its own.
+    assert tz.roll_back_log(log, 5, window) == 0 and _lines(log) == [rows[0], other]
+    assert tz.roll_back_log(tmp_path / "absent.jsonl", 0, window) == 0
+    log.write_text(json.dumps(rows[0]))
+    assert tz.roll_back_log(log, 5, window) == 0 and log.read_text() == json.dumps(rows[0]) + "\n"
+
+
+def test_each_rank_saves_its_random_state_and_a_resume_restores_it(tmp_path, manifest, plan):
+    config = make_config(tmp_path / "s")
+    aw.train(config, manifest=manifest, plan=plan, until_window=2)
+    checkpoint = Path(config.output_dir) / "checkpoints" / "step-000002"
+    saved = {
+        rank: torch.load(checkpoint / f"state_rank{rank}.pt", weights_only=True) for rank in (0, 1)
+    }
+    for rank, state in saved.items():
+        assert (state["schema"], state["rank"], state["next_window"]) == (
+            "prism.arm_workflow_rank_state.v1",
+            rank,
+            2,
+        )
+        assert set(state["rng"]) == {"cpu"} and state["stream_cursors"] is None
+    trainer = _trainer(make_config(tmp_path / "r"), manifest, plan)
+    assert trainer.resume(checkpoint) == 2
+    torch.manual_seed(1234)  # anything drawn before the first window does not count
+    trainer.train(until_window=2)  # runs no window: restores the state, then stops
+    assert torch.equal(torch.get_rng_state(), saved[0]["rng"]["cpu"])
+
+
+def _copy_checkpoint(checkpoint, target):
+    target.mkdir()
+    for path in checkpoint.iterdir():
+        (target / path.name).write_bytes(path.read_bytes())
+    return target
+
+
+def test_a_checkpoint_without_per_rank_state_still_resumes(tmp_path, manifest, plan, caplog):
+    whole_config = make_config(tmp_path / "whole")
+    whole = aw.train(whole_config, manifest=manifest, plan=plan)
+    config = make_config(tmp_path / "s")
+    aw.train(config, manifest=manifest, plan=plan, until_window=2)
+    checkpoint = Path(config.output_dir) / "checkpoints" / "step-000002"
+    # As saved before the per-rank state and the non-finite streak were added.
+    legacy = _copy_checkpoint(checkpoint, tmp_path / "legacy")
+    for path in legacy.glob("state_rank*.pt"):
+        path.unlink()
+    state = torch.load(legacy / aw.STATE_FILE, weights_only=True)
+    del state["nonfinite_streak"]
+    torch.save(state, legacy / aw.STATE_FILE)
+    trainer = _trainer(make_config(tmp_path / "r"), manifest, plan)
+    with caplog.at_level("WARNING", logger="src.training.trainer_zone_a_new"):
+        assert trainer.resume(legacy) == 2
+    assert "has no state_rank<r>.pt files, as checkpoints saved before they were added" in (
+        caplog.text
+    )
+    assert trainer.train().log == whole.log[2:]  # the toy draws no random numbers
+    # Some ranks' files without the others', or a file of another window, are refused.
+    partial = _copy_checkpoint(checkpoint, tmp_path / "partial")
+    (partial / "state_rank1.pt").unlink()
+    with pytest.raises(aw.CheckpointMismatchError, match=r"no per-rank state for ranks \[1\]"):
+        _trainer(make_config(tmp_path / "p"), manifest, plan).resume(partial)
+    mixed = _copy_checkpoint(checkpoint, tmp_path / "mixed")
+    step4 = Path(whole_config.output_dir) / "checkpoints" / "step-000004" / "state_rank0.pt"
+    (mixed / "state_rank0.pt").write_bytes(step4.read_bytes())
+    with pytest.raises(aw.CheckpointMismatchError, match="is for rank 0 at window 4"):
+        _trainer(make_config(tmp_path / "m"), manifest, plan).resume(mixed)
+
+
+def test_the_random_state_of_the_trainable_device_is_saved_and_restored(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.training import trainer_zone_a_new as tz
+
+    restored = []
+    fake = SimpleNamespace(
+        get_rng_state=lambda device: torch.tensor([7, 8], dtype=torch.uint8),
+        set_rng_state=lambda state, device: restored.append((state.tolist(), str(device))),
+    )
+    monkeypatch.setattr(torch, "xpu", fake, raising=False)
+    device = torch.device("xpu", 0)
+    state = tz.rng_state(device)
+    assert set(state) == {"cpu", "xpu"} and state["xpu"].tolist() == [7, 8]
+    assert tz.rng_state(None).keys() == {"cpu"}
+    assert tz.restore_rng_state(state, device) == [] and restored == [([7, 8], "xpu:0")]
+    # What cannot be restored is reported (the trainer logs it) instead of failing the resume.
+    assert tz.restore_rng_state(state, None) == [
+        "the checkpoint's xpu random state has no xpu device here"
+    ]
+    assert tz.restore_rng_state({"cpu": state["cpu"]}, device) == [
+        "the checkpoint holds no xpu random state for xpu:0"
+    ]
+
+
 # --------------------------------------------------------------------------------------------
 # The ranks agree on the provider's start before any row is read
 # --------------------------------------------------------------------------------------------

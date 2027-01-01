@@ -974,6 +974,21 @@ def test_build_provider_wraps_value_errors(tmp_path):
     assert "native_streams" in bt.ALLOWED_OPTIONS and "text_stream" in bt.ALLOWED_OPTIONS
 
 
+def test_the_stream_provider_reports_and_passes_on_stream_cursors(tmp_path):
+    plan = _plan_of(["alm_core"] * 2, ranks=1)
+    stream = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    provider = bt._StreamRoutedProvider(ms.CombinedStream([stream]), None)
+    provider.begin(0, plan)
+    provider.load(plan.record_at(0, 0, 0))
+    cursors = provider.stream_cursors(0)
+    assert cursors == stream.cursors(0) and cursors["u2_stream_alm_core_rank0.jsonl"]["rows"] == 1
+    provider.begin(1, plan, cursors=cursors)
+    with pytest.raises(bt.BackendTrainError, match="holds no stream cursor"):
+        provider.begin(1, plan, cursors={})
+    # A stream without cursors keeps none, so the checkpoint saves none for it.
+    assert bt._StreamRoutedProvider(SimpleNamespace(tasks=()), None).stream_cursors(0) is None
+
+
 def test_adapter_binds_dna_roles_in_order(monkeypatch):
     from src.frontend import observation as observation_module
 
@@ -1192,6 +1207,126 @@ def test_a_resume_refuses_a_trace_that_lost_a_replaced_row(tmp_path):
     path.write_text(json.dumps({**first, "fingerprint": "0" * 32}) + "\n" + "".join(lines[1:]))
     with pytest.raises(ValueError, match="rank0.jsonl breaks at stream position 1"):
         _memory_stream("alm_core", tmp_path / "trace", ranks=1).begin(2, plan)
+
+
+def test_a_resume_checks_the_replacement_chain(tmp_path):
+    # Row a0 of window 0 is replaced by a1; window 1 serves a2. The chain hash covers the
+    # fingerprints only, so edits of ``replaces`` or ``rejected`` keep it whole: the replacement
+    # chain check catches them.
+    plan = _plan_of(["alm_core"] * 3, ranks=1)
+    stream = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    stream.begin(0, plan)
+    stream.load(plan.record_at(0, 0, 0))
+    stream.replace(plan.record_at(0, 0, 0), "over_positions")
+    stream.load(plan.record_at(1, 0, 0))
+    path = tmp_path / "trace" / "u2_stream_alm_core_rank0.jsonl"
+    whole = path.read_text()
+    entries = [json.loads(line) for line in whole.splitlines()]
+
+    def refused(edited, match):
+        path.write_text("".join(json.dumps(entry, sort_keys=True) + "\n" for entry in edited))
+        with pytest.raises(ValueError, match=match):
+            _memory_stream("alm_core", tmp_path / "trace", ranks=1).begin(2, plan)
+
+    first, replacement, later = entries
+    position = "rank0.jsonl breaks at stream position"
+    # A replacement that holds another row's fingerprint, or that does not follow its row.
+    refused(
+        [first, {**replacement, "replaces": "0" * 32}, later],
+        f"{position} 2: its replacement entry does not come right after the row it replaces",
+    )
+    refused(
+        [first, replacement, {**later, "replaces": replacement["fingerprint"]}],
+        f"{position} 3: its replacement entry does not come right after",
+    )
+    # A second row for one slot that is not marked as a replacement.
+    unmarked = {key: value for key, value in replacement.items() if key != "replaces"}
+    refused([first, unmarked, later], f"{position} 2: a second row for the slot")
+    # Running rejected counts that do not grow by one at the replacement, or change elsewhere.
+    refused(
+        [first, {**replacement, "rejected": {"over_positions": 2}}, later],
+        f"{position} 2: its running rejected counts do not follow",
+    )
+    dropped = {key: value for key, value in later.items() if key != "rejected"}
+    refused([first, replacement, dropped], f"{position} 3: its running rejected counts")
+    refused(
+        [first, {**replacement, "rejected": ["over_positions"]}, later],
+        f"{position} 2: its rejected counts are not a mapping",
+    )
+    # The file as written resumes, and window 2 gets the next row.
+    path.write_text(whole)
+    resumed = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    resumed.begin(2, plan)
+    assert resumed.load(plan.record_at(2, 0, 0))["answer"] == "a3"
+
+
+def test_a_resume_checks_the_saved_stream_cursors(tmp_path):
+    # Window 1's row a1 is replaced by a2: the replacement is the last entry before window 2.
+    plan = _plan_of(["alm_core"] * 3, ranks=1)
+    stream = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    stream.begin(0, plan)
+    name = "u2_stream_alm_core_rank0.jsonl"
+    assert stream.cursors(0) == {name: {"rows": 0, "chain": ""}}  # a fresh run, no row yet
+    stream.load(plan.record_at(0, 0, 0))
+    stream.load(plan.record_at(1, 0, 0))
+    stream.replace(plan.record_at(1, 0, 0), "over_positions")
+    path = tmp_path / "trace" / name
+    whole = path.read_text()
+    lines = whole.splitlines(keepends=True)
+    cursors = stream.cursors(0)  # what the checkpoint at window 2 saves
+    assert cursors == {name: {"rows": 3, "chain": json.loads(lines[-1])["chain"]}}
+    # Without its last entry the plan's slots are all still there, so a check of the slots
+    # alone resumes, skips one row too few and serves the used replacement a2 again.
+    path.write_text("".join(lines[:2]))
+    blind = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    blind.begin(2, plan)
+    assert blind.load(plan.record_at(2, 0, 0))["answer"] == "a2"
+    # The saved cursor catches it, before any row is read or the file is rewritten.
+    path.write_text("".join(lines[:2]))
+    with pytest.raises(
+        ValueError,
+        match=f"cannot resume rank 0 at window 2: {name}: its entries before that window end at "
+        r"stream position 2 \(chain [0-9a-f]{8}\), but the checkpoint saved this stream at "
+        r"position 3 \(chain [0-9a-f]{8}\)",
+    ):
+        _memory_stream("alm_core", tmp_path / "trace", ranks=1).begin(2, plan, cursors)
+    assert path.read_text() == "".join(lines[:2])
+    # A cursor the checkpoint lacks is refused too; the cursors need the plan.
+    with pytest.raises(ValueError, match=f"{name}: the checkpoint holds no stream cursor"):
+        _memory_stream("alm_core", tmp_path / "trace", ranks=1).begin(2, plan, {})
+    with pytest.raises(ValueError, match="need the run's plan"):
+        _memory_stream("alm_core", tmp_path / "trace", ranks=1).begin(2, None, cursors)
+    # The whole file matches its cursor and resumes at the right row.
+    path.write_text(whole)
+    resumed = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    resumed.begin(2, plan, cursors)
+    assert resumed.cursors(0) == cursors  # not loaded yet: where its kept entries end
+    assert resumed.load(plan.record_at(2, 0, 0))["answer"] == "a3"
+    assert resumed.cursors(0)[name]["rows"] == 4
+
+
+def test_every_process_checks_the_cursors_of_every_rank_and_task(tmp_path):
+    plan = _plan_of(["alm_core", "scits_qa", "alm_core"])
+    straight = _two_tasks(tmp_path / "trace")
+    straight.begin(0, plan)
+    _feed(straight, plan)
+    # The checkpoint at window 2: the cursors of both ranks and tasks, one mapping per rank.
+    resumed = _two_tasks(tmp_path / "trace")
+    resumed.begin(2, plan)
+    saved = {rank: resumed.cursors(rank) for rank in (0, 1)}
+    assert sorted(saved[1]) == ["u2_stream_alm_core_rank1.jsonl", "u2_stream_scits_qa_rank1.jsonl"]
+    cursors = {**saved[0], **saved[1]}
+    _two_tasks(tmp_path / "trace").begin(2, plan, cursors)
+    # A cursor of rank 1 that does not match its file stops a stream object that would only
+    # load rank 0, so every process reaches the same verdict.
+    wrong = {**cursors, "u2_stream_scits_qa_rank1.jsonl": {"rows": 2, "chain": "0" * 32}}
+    with pytest.raises(ValueError) as refused:
+        _memory_stream("scits_qa", tmp_path / "trace").begin(2, plan, wrong)
+    assert "rank 1 at window 2: u2_stream_scits_qa_rank1.jsonl: its entries before" in str(
+        refused.value
+    )
+    with pytest.raises(ValueError, match="rank must be an integer"):
+        resumed.cursors(2)
 
 
 def test_a_resume_drops_a_last_line_cut_short_and_refuses_other_damage(tmp_path):
