@@ -197,7 +197,7 @@ Items that only matter for later P3 comparisons (adaptive-loss, merging,
 **M1 data and validation status.**
 
 - [x] Staged and validated the five understanding and seven generation source
-  buckets under `/flare/ModCon/pemami/data/webdataset/alm-complete`; these are
+  buckets under `/flare/ModCon/<user>/data/webdataset/alm-complete`; these are
   source-record shards, **not training-ready examples**.
 - [ ] Build filtered, formatted Stage 1/2 examples and join them with cached
   Orb features. Light dedup and split audit completed (see
@@ -229,7 +229,7 @@ Items that only matter for later P3 comparisons (adaptive-loss, merging,
   Edit decoder backend remain.
 - [x] Add [Tulu 3 SFT](https://huggingface.co/datasets/allenai/tulu-3-sft-mixture)
   as `text_lm` in the high-level modality mixture (5–10% initial share):
-  staged and fingerprinted under `/flare/ModCon/pemami/data/tulu-3-sft-mixture`
+  staged and fingerprinted under `/flare/ModCon/<user>/data/tulu-3-sft-mixture`
   (6 parquet shards, 939,343 rows; deterministic 1% eval split = 929,870 train
   / 9,473 eval in `manifest.json`), with assistant-only SFT formatter
   (`src/data/tulu3.py`, Tulu/OLMo native turn headers + EOS, validated on 100

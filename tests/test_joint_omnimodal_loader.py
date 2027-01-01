@@ -12,15 +12,14 @@ import torch
 import torch.nn as nn
 
 pytest.importorskip("transformers")
-from transformers import AutoTokenizer
-
 from src.config import ModelConfig
 from src.data.alm_dataset import ALMEditDataset, ALMTextDataset
-from src.data.alm_splits import EditSplitFilter, structure_fingerprint
+from src.data.alm_splits import EditSplitFilter
 from src.data.joint_omnimodal import HomogeneousJointLoader
 from src.decoders import RegressionDecoder
 from src.model import UnifiedTransformer
 from tools.build_olmo_omnimodal_tokenizer import DESTINATION
+from transformers import AutoTokenizer
 
 pytestmark = pytest.mark.unit
 

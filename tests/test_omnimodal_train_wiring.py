@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 from pathlib import Path
-from types import SimpleNamespace
 
 import pyarrow as pa
 import pyarrow.parquet as pq
@@ -13,17 +12,15 @@ import yaml
 from omegaconf import OmegaConf
 
 pytest.importorskip("transformers")
-from transformers import AutoTokenizer
-
 from src.config import ModelConfig, TrainingConfig
 from src.data.collate import MultimodalCollator
 from src.data.omnimodal_builder import (
-    DreamExpressionDataset,
     Tulu3ParquetDataset,
     build_omnimodal_joint_loader,
 )
 from tools._launch_common import lookup_experiment
 from tools.build_olmo_omnimodal_tokenizer import DESTINATION
+from transformers import AutoTokenizer
 
 pytestmark = pytest.mark.unit
 

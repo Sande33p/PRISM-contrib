@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import pytest
-
 from src.data.alm_splits import (
     EditSplitFilter,
     TextDedupFilter,

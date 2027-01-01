@@ -1,14 +1,12 @@
 """Offline tests for Tulu 3 assistant-only SFT formatting and deterministic splits."""
 
 import pytest
-import torch
 
 pytest.importorskip("transformers")
-from transformers import AutoTokenizer
-
 from src.data.collate import MultimodalCollator
 from src.data.tulu3 import assign_tulu3_split, encode_tulu3_sft
 from tools.build_olmo_omnimodal_tokenizer import DESTINATION
+from transformers import AutoTokenizer
 
 pytestmark = pytest.mark.unit
 

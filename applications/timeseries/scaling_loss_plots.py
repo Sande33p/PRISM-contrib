@@ -134,7 +134,7 @@ def select(args) -> list[dict]:
     for run in runs:
         losses = read_val_losses(run["perf"])
         ckpts = saved_checkpoints(run["ckpt_root"])
-        series = sorted((s, l) for s, l in losses.items() if s in ckpts)
+        series = sorted((s, loss) for s, loss in losses.items() if s in ckpts)
         if not series:
             print(f"[select] {run['run_id']}: no eval at a saved checkpoint; skipping", file=sys.stderr)
             continue
@@ -151,7 +151,7 @@ def select(args) -> list[dict]:
             "selection_method": SELECTION_METHOD,
             "last_checkpoint_step": max(ckpts),
             "combined_val_loss": dict(series)[step],
-            "val_series": [[s, l] for s, l in series],
+            "val_series": [[s, loss] for s, loss in series],
         }
         selections.append(sel)
         print(f"[select] {run['run_id']}: step_{step} "
@@ -364,9 +364,9 @@ def plot(args) -> None:
         print(f"[plot] wrote {out}")
 
     fig, axes = plt.subplots(2, len(methods), figsize=(6.5 * len(methods), 11), squeeze=False)
-    for ax, method in zip(axes[0], methods):
+    for ax, method in zip(axes[0], methods, strict=True):
         _draw(ax, rows, method, args.log)
-    for ax, method in zip(axes[1], methods):
+    for ax, method in zip(axes[1], methods, strict=True):
         _draw(ax, rows, method, False, mixed_only=True)
     fig.suptitle(f"{args.sweep_id}: numerical vs. text held-out loss at "
                  "lowest held-out validation checkpoints", fontsize=10)

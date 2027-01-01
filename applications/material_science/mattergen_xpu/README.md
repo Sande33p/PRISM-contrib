@@ -49,11 +49,11 @@ the Aurora 26.26.0 oneAPI libraries and the matching HDF5 library on
 PYTEST_DISABLE_PLUGIN_AUTOLOAD=1 "$PYTHON" -m pytest -q \
   "$PRISM/applications/material_science/mattergen_xpu/test_operations.py"
 "$PYTHON" "$PRISM/applications/material_science/mattergen_xpu/csp_smoke.py" \
-  --full-size /flare/ModCon/pemami/data/webdataset/alm-complete/generation/csp/train/shard-000000.tar
+  --full-size "$PRISM_ALM_ROOT"/generation/csp/train/shard-000000.tar
 "$PYTHON" "$PRISM/applications/material_science/mattergen_xpu/csp_smoke.py" \
-  --compare-cpu /flare/ModCon/pemami/data/webdataset/alm-complete/generation/csp/train/shard-000000.tar
+  --compare-cpu "$PRISM_ALM_ROOT"/generation/csp/train/shard-000000.tar
 "$PYTHON" "$PRISM/applications/material_science/mattergen_xpu/csp_smoke.py" \
-  --full-size --train-init /flare/ModCon/pemami/data/webdataset/alm-complete/generation/csp/train/shard-000000.tar
+  --full-size --train-init "$PRISM_ALM_ROOT"/generation/csp/train/shard-000000.tar
 ```
 
 On Aurora frameworks 26.26.0 / torch `2.10.0a0+git449b176`, 22 operation
@@ -131,7 +131,7 @@ layout:
 "$PYTHON" "$PRISM/applications/material_science/mattergen_xpu/csp_smoke.py" \
   --full-size --compare-cpu --checkpoint-dir "$CSP_DIR" \
   --checkpoint-sha256 cfd81a894a7c0158bfe214d0edc0c82258be70c2642b587920ac525b77d89fe8 \
-  /flare/ModCon/pemami/data/webdataset/alm-complete/generation/csp/train/shard-000000.tar
+  "$PRISM_ALM_ROOT"/generation/csp/train/shard-000000.tar
 ```
 
 The trained ALM bridge, generation, mixed precision, and distributed training
@@ -149,7 +149,7 @@ upstream lattice symmetrization and chemical-system strings. It uses the same
 nonzero bridge and IPA mode C at 0.1 as the CSP smoke; this is a connectivity
 check, not a chosen initialization or trainable set. It needs both the PRISM
 and MatterGen import paths; on Aurora that environment was
-`/flare/ModCon/pemami/prism-envs/py3.12` (PyG 2.7, transformers 4.57.6):
+`$PRISM_ENV_DIR/py3.12` (your project environments folder) (PyG 2.7, transformers 4.57.6):
 
 ```bash
 PYTHONPATH="$PRISM:$DEPS:$MATTERGEN:$ALM/src/alm" "$PYTHON" \

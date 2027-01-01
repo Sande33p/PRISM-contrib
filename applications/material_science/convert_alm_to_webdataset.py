@@ -235,8 +235,11 @@ def convert_mascqa(root: Path, output: Path, shard_size: int):
     scores_path = root / "MaScQA" / "scoresheets" / "all_questions.xlsx"
     with questions_path.open(encoding="utf-8") as f:
         grouped = json.load(f)
-    questions = {qid: question for topic in grouped.values()
-                 for qid, question in zip(topic["qids"], topic["questions"])}
+    questions = {
+        qid: question
+        for topic in grouped.values()
+        for qid, question in zip(topic["qids"], topic["questions"], strict=False)
+    }
     book = openpyxl.load_workbook(scores_path, read_only=True, data_only=True)
     try:
         rows = book.active.iter_rows(values_only=True)

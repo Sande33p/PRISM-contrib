@@ -16,9 +16,9 @@ from src.modules.projector import ModalityProjector
 
 
 def test_per_modality_overrides_preserve_other_projector_defaults(monkeypatch):
-    from torch import nn
     import src.model as model_module
     from src.config import ModelConfig
+    from torch import nn
 
     class Encoder(nn.Module):
         def __init__(self, **kwargs):
@@ -41,9 +41,9 @@ def test_per_modality_overrides_preserve_other_projector_defaults(monkeypatch):
 
 
 def test_overrides_for_absent_or_unsupported_projectors_raise(monkeypatch):
-    from torch import nn
     import src.model as model_module
     from src.config import ModelConfig
+    from torch import nn
 
     monkeypatch.setattr(model_module, "TextEncoder", lambda **kwargs: nn.Identity())
     for overrides in ({"dna": {"norm_mode": "none"}}, {"graph": {"norm_mode": "none"}}):

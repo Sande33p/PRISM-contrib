@@ -5,13 +5,12 @@ import argparse
 
 import torch
 import torch.nn.functional as F
-from transformers import AutoTokenizer
-
 from src.config import ModelConfig
 from src.data.alm_cached_shard import iter_cached_shard
 from src.data.alm_tasks import format_alm_describe, format_alm_property
 from src.data.collate import MultimodalCollator
 from src.model import UnifiedTransformer
+from transformers import AutoTokenizer
 
 
 def main():

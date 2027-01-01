@@ -42,7 +42,7 @@ def test_collator_pads_and_truncates_explicit_text_labels(collator_class):
         {"text": torch.tensor([3, 4, 5, 6]), "text_labels": torch.tensor([-100, 4, -100, 6])},
     ]
     out = collator(samples)
-    pairs = sorted(zip(out["text"].tolist(), out["text_labels"].tolist()))
+    pairs = sorted(zip(out["text"].tolist(), out["text_labels"].tolist(), strict=False))
     assert pairs == [([1, 2, 0], [-100, 2, -100]), ([3, 4, 5], [-100, 4, -100])]
     assert samples[1]["text"].shape == samples[1]["text_labels"].shape == (4,)
 

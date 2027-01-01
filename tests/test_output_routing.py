@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 from src.config import ModelConfig
+from src.connectors import BackboneFeatures, build_readout
 from src.decoders import (
     DecoderCondition,
     GeometryDecoder,
@@ -14,7 +15,6 @@ from src.decoders import (
 )
 from src.decoders.base import OutputDecoder
 from src.decoders.types import masked_pool
-from src.connectors import BackboneFeatures, build_readout
 from src.model import UnifiedTransformer
 from torch import nn
 
@@ -158,10 +158,10 @@ def test_token_id_readout_uses_post_splice_positions():
 
 def test_alm_edit_prompt_to_post_splice_atom_readout():
     pytest.importorskip("transformers")
-    from transformers import AutoTokenizer
     from src.data.alm_tasks import format_alm_edit_prompt
     from src.encoders.orb import CachedOrbV3Encoder
     from tools.build_olmo_omnimodal_tokenizer import DESTINATION
+    from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(DESTINATION, local_files_only=True)
     sample = format_alm_edit_prompt(

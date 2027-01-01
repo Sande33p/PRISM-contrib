@@ -5,10 +5,9 @@ from types import ModuleType
 import pytest
 import torch
 from omegaconf import OmegaConf
-from torch import nn
-
 from src.train import _coerce_listconfig
 from src.utils.lora_utils import apply_lora_torchtune, save_lora_adapter
+from torch import nn
 
 
 class TinyBackbone(nn.Module):

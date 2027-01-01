@@ -93,5 +93,5 @@ def test_gemnet_triplets_with_periodic_duplicate_edges():
     edges = torch.tensor([[2, 1, 0, 1, 2, 1, 0], [0, 0, 1, 2, 1, 0, 2]])
     expected = GemNetT.get_triplets(None, edges, torch.tensor(3))
     result = GemNetT.get_triplets(None, edges.to("xpu"), torch.tensor(3, device="xpu"))
-    for actual, reference in zip(result, expected):
+    for actual, reference in zip(result, expected, strict=False):
         torch.testing.assert_close(actual.cpu(), reference)

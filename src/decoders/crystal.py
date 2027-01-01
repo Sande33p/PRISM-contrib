@@ -76,6 +76,7 @@ class CrystalDecoder(OutputDecoder):
         self.backend = backend
 
     def configure_training(self, *, train_diffusion: bool = False) -> CrystalDecoder:
+        """Pass the diffusion training scope to the backend, if it accepts one; return self."""
         configure = getattr(self.backend, "configure_training", None)
         if callable(configure):
             configure(train_diffusion=train_diffusion)
@@ -100,6 +101,7 @@ class CrystalDecoder(OutputDecoder):
         return self.readout(features).tokens
 
     def forward_condition(self, condition: DecoderCondition, targets=None, **kwargs):
+        """Run ``forward`` on the states, mask and token IDs of a ``DecoderCondition``."""
         return self.forward(
             condition.hidden_states,
             targets=targets,
@@ -109,6 +111,7 @@ class CrystalDecoder(OutputDecoder):
         )
 
     def generate_condition(self, condition: DecoderCondition, **kwargs):
+        """Run ``generate`` on the states, mask and token IDs of a ``DecoderCondition``."""
         return self.generate(
             condition.hidden_states,
             attention_mask=condition.attention_mask,
@@ -124,6 +127,12 @@ class CrystalDecoder(OutputDecoder):
         token_ids: torch.Tensor | None = None,
         **kwargs: Any,
     ) -> tuple[torch.Tensor, torch.Tensor | None]:
+        """Read the conditioning states and, given ``targets``, run the backend's training step.
+
+        Without targets this returns ``(conditioning, None)``; with them, what
+        ``backend.training_step`` returns (``(loss.detach(), loss)`` for MatterGen).
+        The conditioning is not detached, so the loss reaches the backbone states.
+        """
         conditioning = self._read_conditioning(hidden_states, attention_mask, token_ids)
         if targets is None:
             return conditioning, None
@@ -139,5 +148,6 @@ class CrystalDecoder(OutputDecoder):
         num_samples: int = 1,
         **kwargs: Any,
     ) -> Any:
+        """Sample crystal structures from the backend, conditioned on the read-out states."""
         conditioning = self._read_conditioning(hidden_states, attention_mask, token_ids)
         return self.backend.generate(conditioning, num_samples=num_samples, **kwargs)

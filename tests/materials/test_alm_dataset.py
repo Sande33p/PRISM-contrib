@@ -5,13 +5,10 @@ import tarfile
 
 import numpy as np
 import pytest
-import torch
-from torch.utils.data import DataLoader
-from transformers import AutoTokenizer
-
 from src.data.alm_dataset import CachedALMLLM4MatDataset
 from src.data.collate import MultimodalCollator
-
+from torch.utils.data import DataLoader
+from transformers import AutoTokenizer
 
 CHECKPOINT = "a" * 64
 
@@ -48,7 +45,10 @@ def shard_pairs(tmp_path):
         feature_path = cache / "features.tar"
         _tar(source, records)
         _tar(feature_path, features)
-        digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+
+        def digest(path):
+            return hashlib.sha256(path.read_bytes()).hexdigest()
+
         manifest = {
             "format": "alm-orbv3-node-features-v1", "complete": True,
             "model": "orb_v3_direct_20_omat", "checkpoint_sha256": CHECKPOINT,

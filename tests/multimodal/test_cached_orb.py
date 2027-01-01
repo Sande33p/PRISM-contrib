@@ -2,16 +2,15 @@
 
 import pytest
 import torch
-
 from src.encoders.orb import CachedOrbV3Encoder
 from src.modules.projector import ModalityProjector
 
 
 @pytest.fixture
 def crystal_model(monkeypatch):
-    from torch import nn
     import src.model as model_module
     from src.config import ModelConfig
+    from torch import nn
 
     class TextEncoder(nn.Module):
         def __init__(self, d_text):
@@ -111,6 +110,7 @@ def test_nonempty_crystal_requires_configured_markers(crystal_model):
 @pytest.mark.parametrize("kind", ["multimodal", "bucketed"])
 def test_collators_keep_ragged_crystals_and_reject_missing_samples(kind):
     from types import SimpleNamespace
+
     from src.data.collate import BucketedCollator, MultimodalCollator
 
     tokenizer = SimpleNamespace(pad_token_id=0)
@@ -121,7 +121,7 @@ def test_collators_keep_ragged_crystals_and_reject_missing_samples(kind):
     ]
     result = collator(samples)
     assert sorted(t.shape[0] for t in result["crystal"]) == [2, 4]
-    for text, crystal in zip(result["text"], result["crystal"]):
+    for text, crystal in zip(result["text"], result["crystal"], strict=False):
         assert (text != 0).sum().item() == {2: 1, 4: 2}[len(crystal)]
     with pytest.raises(ValueError, match="Every sample"):
         collator([samples[0], {"text": torch.tensor([2])}])
@@ -140,9 +140,9 @@ def test_crystal_rejects_missing_or_non_right_padded_mask(crystal_model, mask):
 
 
 def test_crystal_configuration_rejects_batch_dependent_normalization(monkeypatch):
-    from torch import nn
     import src.model as model_module
     from src.config import ModelConfig
+    from torch import nn
 
     monkeypatch.setattr(model_module, "TextEncoder", lambda **kwargs: nn.Identity())
     config = ModelConfig(

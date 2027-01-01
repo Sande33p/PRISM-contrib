@@ -4,9 +4,6 @@ import pytest
 import torch
 
 pytest.importorskip("transformers")
-from transformers import AutoTokenizer
-
-from src.data.chatml import encode_chatml
 from src.data.alm_tasks import (
     format_alm_arxiv,
     format_alm_camel,
@@ -14,6 +11,7 @@ from src.data.alm_tasks import (
     format_alm_edit_prompt,
     format_alm_property,
 )
+from src.data.chatml import encode_chatml
 from src.data.collate import MultimodalCollator
 from tools.build_olmo_omnimodal_tokenizer import (
     CHATML_TOKENS,
@@ -22,6 +20,7 @@ from tools.build_olmo_omnimodal_tokenizer import (
     SOURCE,
     vocab_fingerprint,
 )
+from transformers import AutoTokenizer
 
 
 def test_omnimodal_tokenizer_preserves_original_vocabulary_and_special_tokens():

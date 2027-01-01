@@ -7,11 +7,9 @@ import hashlib
 import pytest
 import torch
 import torch.nn as nn
-
 from src.config import ModelConfig
 from src.decoders import DECODERS, CrystalDecoder, DecoderCondition, MatterGenBackend
 from src.model import UnifiedTransformer
-from src.training.freeze_policy import resolve_omnimodal_freeze_policy
 
 pytestmark = pytest.mark.unit
 

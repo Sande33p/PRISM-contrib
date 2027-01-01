@@ -6,7 +6,7 @@ import hashlib
 import math
 import os
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import torch
 import torch.nn as nn
@@ -107,10 +107,12 @@ class MatterGenBackend(nn.Module):
 
     @property
     def train_diffusion(self) -> bool:
+        """Whether the pretrained CSP backbone trains along with the bridge and adapters."""
         return self._train_diffusion
 
     @property
     def diffusion_module(self) -> nn.Module | None:
+        """The loaded CSP diffusion module, or None until ``ensure_loaded()`` runs."""
         return self._diffusion_module
 
     def configure_training(self, *, train_diffusion: bool = False) -> MatterGenBackend:
@@ -131,6 +133,7 @@ class MatterGenBackend(nn.Module):
             param.requires_grad = name.startswith(ADAPTER_KEY_PREFIXES)
 
     def provenance(self) -> dict[str, Any]:
+        """Describe the configuration and load state for run records; reads no files."""
         return {
             "backend": "mattergen_csp_alm_edit",
             "checkpoint_dir": None if self.checkpoint_dir is None else str(self.checkpoint_dir),
@@ -195,6 +198,7 @@ class MatterGenBackend(nn.Module):
             raise RuntimeError("MatterGenBackend requires checkpoint_dir to load weights")
         self.checkpoint_manifest()
         import hydra
+        from hydra.core.global_hydra import GlobalHydra
         from hydra.utils import instantiate
         from mattergen.common.utils import globals as _mattergen_globals  # noqa: F401
         from omegaconf import open_dict
@@ -205,7 +209,7 @@ class MatterGenBackend(nn.Module):
         config_dir = self.checkpoint_dir.resolve()
         # src/train.py runs under @hydra.main, so GlobalHydra is already
         # initialized. Temporarily swap it out and restore after composing.
-        gh = hydra.core.global_hydra.GlobalHydra.instance()
+        gh = GlobalHydra.instance()
         saved_hydra = gh.hydra
         gh.clear()
         try:
@@ -276,6 +280,7 @@ class MatterGenBackend(nn.Module):
         self._apply_training_policy()
 
     def ensure_loaded(self) -> MatterGenBackend:
+        """Import MatterGen and load the verified checkpoint on the first call; return self."""
         if self._diffusion_module is None:
             self._load()
         return self
@@ -339,7 +344,9 @@ class MatterGenBackend(nn.Module):
         # Keep alm_embedding live so gradients flow through the bridge into the LLM.
         batch["alm_embedding"] = conditioning.float()
         assert self._diffusion_module is not None
-        loss, _metrics = self._diffusion_module.calc_loss(batch, **kwargs)
+        # calc_loss belongs to MatterGen's (untyped, optional) diffusion module; through
+        # nn.Module.__getattr__ the checker would read it as Tensor | Module.
+        loss, _metrics = cast(Any, self._diffusion_module).calc_loss(batch, **kwargs)
         if not torch.isfinite(loss):
             raise RuntimeError(f"Non-finite MatterGen diffusion loss: {loss}")
         return loss.detach(), loss
@@ -372,9 +379,11 @@ class MatterGenBackend(nn.Module):
                 "CSP MatterGen generation requires atomic_numbers (fixed composition)"
             )
         import io
+
         import hydra
         from ase import Atoms
         from ase.io import write as ase_write
+        from hydra.core.global_hydra import GlobalHydra
         from mattergen.common.data.chemgraph import ChemGraph
         from mattergen.common.data.collate import collate
         from mattergen.common.utils.globals import DEFAULT_SAMPLING_CONFIG_PATH
@@ -397,7 +406,7 @@ class MatterGenBackend(nn.Module):
                     self.device = conditioning.device
                     self.hparams = type("H", (), {"diffusion_module": diffusion_module})()
 
-            hydra.core.global_hydra.GlobalHydra.instance().clear()
+            GlobalHydra.instance().clear()
             with hydra.initialize_config_dir(
                 os.path.abspath(str(DEFAULT_SAMPLING_CONFIG_PATH)), version_base="1.1"
             ):

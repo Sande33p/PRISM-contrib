@@ -139,9 +139,9 @@ def build_task_validation_loader(
     stride: int = 1,
 ):
     """DataLoader over one source's val shards, collated as in training."""
+    from src.config import DYNAMIC_LENGTH_TS_PROJECTORS
     from src.data.collate import MultimodalCollator
     from src.data.multi_webdataset import ModalityAwareWebDatasetWrapper
-    from src.config import DYNAMIC_LENGTH_TS_PROJECTORS
 
     transform = ModalityAwareWebDatasetWrapper.sample_transform(
         tokenizer, "time_series", model_config=model_config, max_length=max_length

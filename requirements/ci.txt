@@ -77,6 +77,18 @@ python-dotenv
 nltk
 matplotlib
 
+# webdataset is the guarded TAR-shard path (HAS_WEBDATASET in src/data/multimodal.py
+# and src/data/multi_webdataset.py). tests/test_scits_task_mixture.py imports it at
+# module scope, so without it `unit` and `coverage_gate` again stop at COLLECTION
+# (ModuleNotFoundError for webdataset). Three more modules importorskip it whole
+# (test_modality_decoders, test_multi_webdataset_local_shards and
+# test_multi_webdataset_parity), and the U2 stream tests in
+# test_modality_u2_streams.py skip without it, so CI never ran any of them.
+# Pinned, with its braceexpand dependency, to what requirements/aurora-py3.12.lock.txt
+# ships, the versions the Aurora runs use.
+webdataset==1.0.2
+braceexpand==0.1.7
+
 # The shipped console script. `typer` is a real runtime dependency
 # (pyproject.toml:11) -- every `src/cli/*.py` module imports it at module scope --
 # but nothing else in this file pulls it transitively, so without this line

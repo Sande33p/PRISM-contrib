@@ -10,6 +10,7 @@ from here, keeping behavior bit-identical.
 from __future__ import annotations
 
 import math
+from typing import cast
 
 import torch
 import torch.nn as nn
@@ -187,6 +188,7 @@ class RegressionDecoder(OutputDecoder):
         return torch.stack(pooled, dim=0)
 
     def forward_condition(self, condition: DecoderCondition, targets=None, **kwargs):
+        """Run ``forward`` on the states, mask and modality spans of a ``DecoderCondition``."""
         return self.forward(
             condition.hidden_states,
             targets=targets,
@@ -196,6 +198,7 @@ class RegressionDecoder(OutputDecoder):
         )
 
     def generate_condition(self, condition: DecoderCondition, **kwargs):
+        """Run ``generate`` on the states, mask and modality spans of a ``DecoderCondition``."""
         return self.generate(
             condition.hidden_states,
             attention_mask=condition.attention_mask,
@@ -225,7 +228,8 @@ class RegressionDecoder(OutputDecoder):
             if hidden_states.ndim == 3
             else hidden_states
         )
-        weight = self.head[0].weight
+        # Indexing nn.Sequential is typed as Module; head[0] is the nn.Linear built in __init__.
+        weight = cast(nn.Linear, self.head[0]).weight
         if features.dtype != weight.dtype or features.device != weight.device:
             features = features.to(device=weight.device, dtype=weight.dtype)
         prediction = self.predict(features)

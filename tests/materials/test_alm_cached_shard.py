@@ -6,9 +6,7 @@ import tarfile
 import numpy as np
 import pytest
 import torch
-
 from src.data.alm_cached_shard import iter_cached_shard
-
 
 CHECKPOINT = "a" * 64
 

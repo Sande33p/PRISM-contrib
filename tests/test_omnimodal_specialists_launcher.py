@@ -7,7 +7,6 @@ from pathlib import Path
 
 import pytest
 import yaml
-
 from applications.omnimodal.launch_specialists import (
     SINGLE_TASK_PRESETS,
     TWO_TASK_PRESETS,
