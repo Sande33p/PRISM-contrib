@@ -245,10 +245,10 @@ def test_scits_skips_and_counters():
     ]
     dataset = _scits(samples, max_steps=16, max_chars=50)
     rows = list(dataset)
-    # The long series is cut to its most recent steps (as PR #21 does), not skipped.
+    # The long series is cut to its most recent steps, not skipped; the cut steps are counted.
     assert [r["answer"] for r in rows] == ["up 0", "up 1", "up 5"]
     assert dict(dataset.skipped) == {"no_answer": 1, "marker": 1, "too_long_text": 1}
-    assert dict(dataset.adjusted) == {"truncated": 1}
+    assert dict(dataset.adjusted) == {"truncated": 1, "truncated_steps": 40 - 16}
 
 
 def test_scits_long_series_keep_the_most_recent_steps():
@@ -259,8 +259,10 @@ def test_scits_long_series_keep_the_most_recent_steps():
     series = _input(row)[0]
     assert series.shape == (16, scits.DEFAULT_TS_VARIATES)
     assert torch.equal(series[:, :2], torch.from_numpy(long["time_series"][-16:]))
-    (whole,) = list(_scits([long], max_steps=None))
-    assert _input(whole).shape[1] == 40
+    assert dataset.adjusted["truncated_steps"] == 24
+    uncapped = _scits([long], max_steps=None)
+    (whole,) = list(uncapped)
+    assert _input(whole).shape[1] == 40 and not uncapped.adjusted
 
 
 def test_scits_channels_fit_the_encoder_width():
@@ -314,6 +316,34 @@ def test_scits_rows_fit_the_u2_linear_encoder():
         assert instance_rows_for(series.shape[1], encoder.tokens_per_instance()) == series.shape[1]
         steps.append(series.shape[1])
     assert steps == [8, scits.DEFAULT_MAX_STEPS]
+
+
+def test_scits_default_cap_fits_u2_and_the_dropped_steps_are_logged(tmp_path):
+    """One U2 position per kept step: the default keeps 128 and leaves 640 for the text.
+
+    PR #21's encoder pools up to 300,000 steps; this cap drops the rest of a long series, so
+    the dropped steps are counted and logged in each fingerprint entry for monitoring.
+    """
+    assert scits.DEFAULT_MAX_STEPS == 128
+    samples = [_sample(0, steps=300), _sample(1, steps=8), _sample(2, steps=200)]
+    stream = ms.ModalityU2Stream(
+        task="scits_qa",
+        label=scits.LABEL,
+        factories={0: lambda: _scits(samples)},
+        ranks=1,
+        trace_dir=tmp_path / "trace",
+    )
+    rows = [stream.load(_record(window, 0, "scits_qa")) for window in range(3)]
+    assert [_input(r).shape[1] for r in rows] == [128, 8, 128]
+    assert stream.adjusted_counts() == {"truncated": 2, "truncated_steps": 172 + 72}
+    path = tmp_path / "trace" / "u2_stream_scits_qa_rank0.jsonl"
+    logged = [json.loads(line).get("adjusted") for line in path.read_text().splitlines()]
+    assert logged == [
+        {"truncated": 1, "truncated_steps": 172},
+        {"truncated": 1, "truncated_steps": 172},
+        {"truncated": 2, "truncated_steps": 244},
+    ]
+    assert ms.CombinedStream([stream]).adjusted_counts() == stream.adjusted_counts()
 
 
 def test_scits_starvation_raises_instead_of_reading_forever():
@@ -420,7 +450,7 @@ def test_scits_shards_of_long_multichannel_rows_feed_their_rank(tmp_path):
     assert all(series.shape == (1, 16, scits.DEFAULT_TS_VARIATES) for series in rows.values())
     stored = shards[1][3][1]  # c1: 300 steps, 12 channels
     assert torch.equal(rows["a c1"][0], torch.from_numpy(stored[-16:, :10]))
-    assert dataset.adjusted == Counter(truncated=4, channels_cut=2)
+    assert dataset.adjusted == Counter(truncated=4, truncated_steps=4 * (300 - 16), channels_cut=2)
     assert not dataset.skipped
 
 
@@ -736,3 +766,169 @@ def test_adapter_binds_dna_roles_in_order(monkeypatch):
     assert [o.name for o in out] == ["dna_reference", "dna_variant"]
     assert [b.modality for b in calls["bindings"]] == ["dna_reference", "dna_variant"]
     assert list(calls["inputs"]["dna"]) == ["dna_reference", "dna_variant"]
+
+
+# --- fresh run or resume follows the run's start window; replaced rows -------------------
+
+
+def _plan_of(layout, ranks=2):
+    """A real schedule plan: window ``w`` is one microbatch of task ``layout[w]``, ``ranks`` lanes."""
+    from src.data import replay_trace as rt
+
+    tasks = sorted(set(layout))
+    regime = rt.RegimeSpec(
+        "synthetic",
+        0,
+        tuple((task, 1 / len(tasks)) for task in tasks),
+        windows=len(layout),
+        reference_ranks=ranks,
+    )
+    records = [
+        rt.ScheduleRecord(
+            order=window * ranks + lane,
+            window=window,
+            microbatch=0,
+            lane=lane,
+            source=task,
+            bucket=None,
+            example_id=f"{task}-{window}-{lane}",
+            occurrence=0,
+            augmentation_seed=window * ranks + lane,
+        )
+        for window, task in enumerate(layout)
+        for lane in range(ranks)
+    ]
+    return rt.SchedulePlan(regime, records)
+
+
+def _memory_rows(task, rank, count=40):
+    return [
+        {"system": None, "user": f"{task} r{rank} q{i}", "answer": f"a{i}", "observations": []}
+        for i in range(count)
+    ]
+
+
+def _memory_stream(task, trace_dir, ranks=2):
+    return ms.ModalityU2Stream(
+        task=task,
+        label=task,
+        factories={r: (lambda r=r: _memory_rows(task, r)) for r in range(ranks)},
+        ranks=ranks,
+        trace_dir=trace_dir,
+    )
+
+
+def _two_tasks(trace_dir, ranks=2):
+    return ms.CombinedStream(
+        [_memory_stream(t, trace_dir, ranks) for t in ("alm_core", "scits_qa")]
+    )
+
+
+def _feed(stream, plan, start=0):
+    """Load every planned record from window ``start`` on, in plan order; slot -> answer."""
+    return {r.slot: stream.load(r)["answer"] for r in plan.records if r.window >= start}
+
+
+def _windows(path):
+    return [json.loads(line)["window"] for line in path.read_text().splitlines()]
+
+
+def test_a_fresh_run_starts_every_stream_whatever_window_its_first_record_has(tmp_path):
+    plan = _plan_of(["alm_core", "scits_qa", "alm_core", "scits_qa"])
+    # Without the start window (no begin) a rank's first record stands in for it, so a task
+    # that first appears at window 1 looks like a resume without its trace.
+    legacy = _two_tasks(tmp_path / "legacy")
+    with pytest.raises(ValueError, match="rank 0 at window 1: u2_stream_scits_qa_rank0.jsonl"):
+        _feed(legacy, plan)
+    stream = _two_tasks(tmp_path / "trace")
+    stream.begin(0, plan)  # what the trainer does before the first load of a fresh run
+    answers = _feed(stream, plan)
+    assert answers[(1, 0, 0)] == "a0" and answers[(3, 0, 1)] == "a1"
+    late = tmp_path / "trace" / "u2_stream_scits_qa_rank0.jsonl"
+    assert _windows(late) == [1, 3]
+    # A second fresh run in the same directory truncates the old files: same rows, same traces.
+    before = {path.name: path.read_text() for path in (tmp_path / "trace").iterdir()}
+    again = _two_tasks(tmp_path / "trace")
+    again.begin(0, plan)
+    assert _feed(again, plan) == answers
+    assert {path.name: path.read_text() for path in (tmp_path / "trace").iterdir()} == before
+
+
+def test_a_resume_allows_a_missing_trace_only_before_the_task_first_appears(tmp_path):
+    plan = _plan_of(["alm_core", "alm_core", "scits_qa", "alm_core", "scits_qa"])
+    straight = _two_tasks(tmp_path / "trace")
+    straight.begin(0, plan)
+    answers = _feed(straight, plan)
+    # Resume at 2: scits_qa has no record before window 2, so its traces may be missing.
+    for path in (tmp_path / "trace").glob("u2_stream_scits_qa_rank*.jsonl"):
+        path.unlink()
+    resumed = _two_tasks(tmp_path / "trace")
+    resumed.begin(2, plan)
+    assert _feed(resumed, plan, start=2) == {s: a for s, a in answers.items() if s[0] >= 2}
+    # Resume at 3: the plan gave scits_qa rank 1 a record at window 2, so its trace is needed.
+    (tmp_path / "trace" / "u2_stream_scits_qa_rank1.jsonl").unlink()
+    refused = _two_tasks(tmp_path / "trace")
+    refused.begin(3, plan)
+    assert refused.load(plan.record_at(3, 0, 1))["answer"] == answers[(3, 0, 1)]
+    with pytest.raises(
+        ValueError,
+        match="cannot resume rank 1 at window 3: u2_stream_scits_qa_rank1.jsonl is missing",
+    ):
+        refused.load(plan.record_at(4, 0, 1))
+
+
+def test_a_resume_checks_the_kept_entries_against_the_plan(tmp_path):
+    plan = _plan_of(["alm_core", "alm_core", "scits_qa", "alm_core"])
+    straight = _two_tasks(tmp_path / "trace")
+    straight.begin(0, plan)
+    later = {s: a for s, a in _feed(straight, plan).items() if s[0] >= 2}
+    # A trace left by another run for a rank with no record before the start window is replaced.
+    stale = tmp_path / "trace" / "u2_stream_scits_qa_rank0.jsonl"
+    stale.write_text(json.dumps({"window": 0, "chain": "x"}) + "\n")
+    resumed = _two_tasks(tmp_path / "trace")
+    resumed.begin(2, plan)
+    assert _feed(resumed, plan, start=2) == later
+    assert _windows(stale) == [2]
+    # A trace that lost an entry the plan needs is refused rather than replayed out of step.
+    alm = tmp_path / "trace" / "u2_stream_alm_core_rank0.jsonl"
+    assert _windows(alm) == [0, 1, 3]
+    alm.write_text("".join(alm.read_text().splitlines(keepends=True)[1:]))
+    refused = _two_tasks(tmp_path / "trace")
+    refused.begin(2, plan)
+    with pytest.raises(
+        ValueError,
+        match="window 2: u2_stream_alm_core_rank0.jsonl lacks 1 of the plan's 2 records of "
+        "this stream and rank before that window and holds 0 others",
+    ):
+        _feed(refused, plan, start=2)
+
+
+def test_a_rejected_row_is_replaced_by_the_next_row_and_replayed(tmp_path):
+    plan = _plan_of(["alm_core"] * 3, ranks=1)
+    stream = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    stream.begin(0, plan)
+    first = plan.record_at(0, 0, 0)
+    assert stream.load(first)["answer"] == "a0"
+    replacement = stream.replace(first, "over_positions")
+    assert replacement["answer"] == "a1" and replacement["example_id"] == first.example_id
+    assert stream.load(plan.record_at(1, 0, 0))["answer"] == "a2"
+    assert stream.skip_counts() == {"over_positions": 1}
+    path = tmp_path / "trace" / "u2_stream_alm_core_rank0.jsonl"
+    entries = [json.loads(line) for line in path.read_text().splitlines()]
+    assert [(e["window"], e["position"]) for e in entries] == [(0, 1), (0, 2), (1, 3)]
+    assert entries[1]["replaces"] == entries[0]["fingerprint"] and "replaces" not in entries[2]
+    assert "rejected" not in entries[0]
+    assert entries[1]["rejected"] == entries[2]["rejected"] == {"over_positions": 1}
+    # A resume replays both rows of window 0 (one per entry) and keeps the count.
+    resumed = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    resumed.begin(1, plan)
+    assert resumed.load(plan.record_at(1, 0, 0))["answer"] == "a2"
+    assert resumed.skip_counts() == {"over_positions": 1}
+    # Only the row a rank served last can be replaced, and the reason must be a tag.
+    with pytest.raises(ValueError, match="served no row at window 0 microbatch 0 lane 0"):
+        resumed.replace(first, "over_positions")
+    with pytest.raises(ValueError, match="reason"):
+        resumed.replace(plan.record_at(1, 0, 0), " ")
+    combined = ms.CombinedStream([resumed])
+    assert combined.replace(plan.record_at(1, 0, 0), "over_positions")["answer"] == "a3"
+    assert combined.skip_counts() == {"over_positions": 2}

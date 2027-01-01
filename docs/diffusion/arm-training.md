@@ -51,6 +51,13 @@ the manifest path and its digest. The adapter implements `ModelAdapter`: it coll
 homogeneous microbatch, fixes its corruption plan and counts, and returns component terms
 (numerator and count; a batch-mean loss times its count gives the numerator).
 
+A provider may also define `begin(start_window, plan)`, which `train()` calls before the first
+load (0 for a fresh run, the resume window otherwise; the U2 data streams decide from it whether
+to start or replay their files), and `replace(record, reason)`. An adapter that cannot use one
+example raises `ExampleRejected` (the U2 adapters do for an example over 768 positions); the
+trainer then asks `replace` for another row for the same planned record, and stops when the
+provider has none or a microbatch rejects 64 rows.
+
 ## Using the trainer
 
 ```python

@@ -23,7 +23,8 @@ crystal marker (the check is ``encode_tulu3_sft`` itself, run with a tokenizer t
 returns no IDs). It is also skipped when no user text is left, when the text holds a
 reserved U2 marker (U2's codec refuses those), or when it is longer than ``max_chars``
 characters (an optional, conservative stand-in for U2's 768-position cap, which the
-autoregressive ``max_length`` cannot express; the exact check stays in U2's compile step).
+autoregressive ``max_length`` cannot express; the exact check stays in U2's compile step, and
+the trainer replaces a row that fails it by the stream's next row, see ``replace``).
 
 ``Tulu3U2Stream`` serves one example per planned record for the arm workflow, without
 looking at the record's example ID, and logs a content fingerprint per example in a
@@ -35,6 +36,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+from collections import Counter
 from collections.abc import Iterator, Mapping
 from pathlib import Path
 from typing import Any
@@ -160,12 +162,29 @@ class Tulu3U2Stream:
     its window, microbatch, lane, stream position, epoch and content fingerprint, plus a
     chained hash of the fingerprints so far.
 
-    Resume: the first load of a rank reads that file, drops entries from the resume window
-    on, and skips as many rows as the kept entries consumed. Without the file a run cannot
-    resume at a window above 0. A stream that runs out starts again (epoch + 1).
+    Fresh run or resume follows the run's start window, which the trainer gives to
+    :meth:`begin` with the plan before the first load (``0`` for a fresh run, the checkpoint's
+    window for a resume), not the window of a rank's first record: in a multi-task plan a task
+    may first appear after window 0. On a fresh run the first load of a rank starts a new file
+    (an older one is truncated). On a resume at window ``W`` the first load of a rank reads the
+    file, drops the entries from ``W`` on, checks that the kept entries serve exactly the plan's
+    records of this stream and rank before ``W``, and skips as many rows as they consumed. A
+    missing file is refused unless the plan gives that rank no record of this stream before
+    ``W``. Without :meth:`begin` (a caller other than the trainer) the window of a rank's first
+    record stands in for the start window. A stream that runs out starts again (epoch + 1).
+
+    A row the caller cannot use (for example a compiled example over U2's 768 positions) is
+    replaced through :meth:`replace` by the next row of the same rank stream. Both rows keep
+    their entry, the second one holds the first one's fingerprint in ``replaces``, and every
+    later entry carries the running ``rejected`` counts by reason, so a replay consumes the
+    same rows (one per entry) and :meth:`skip_counts` reports the rejections.
     """
 
     label = "Tulu 3"
+    # Set by ``begin``: the run's start window and, per rank, the plan's slots of this stream
+    # before it (None without a plan).
+    _start_window: int | None = None
+    _planned: dict[int, set[tuple[int, int, int]]] | None = None
 
     def __init__(
         self,
@@ -200,7 +219,33 @@ class Tulu3U2Stream:
     def _path(self, rank: int) -> Path:
         return self.trace_dir / FINGERPRINT_FILE.format(rank=rank)
 
-    def _next(self, rank: int) -> dict[str, str | None]:
+    def begin(self, start_window: int, plan: Any = None) -> None:
+        """Start the run at ``start_window`` (0: fresh, else a resume); see the class docstring.
+
+        ``plan`` is the run's schedule plan (anything with ``records``). Each rank re-reads its
+        file at its next load, so a later call (another segment of the same run) replays from
+        the file instead of trusting rows a stopped segment may have consumed.
+        """
+        if type(start_window) is not int or start_window < 0:
+            raise ValueError(f"start_window must be a nonnegative integer, got {start_window!r}")
+        self._reset()
+        self._start_window = start_window
+        self._planned = None if plan is None else self._slots_before(plan, start_window)
+
+    def _slots_before(self, plan: Any, window: int) -> dict[int, set[tuple[int, int, int]]]:
+        """Return per rank the ``(window, microbatch, lane)`` of this stream's records before."""
+        slots: dict[int, set[tuple[int, int, int]]] = {rank: set() for rank in range(self.ranks)}
+        for record in plan.records:
+            if record.window < window and record.source in self.tasks:
+                slots[record.lane % self.ranks].add((record.window, record.microbatch, record.lane))
+        return slots
+
+    def _reset(self) -> None:
+        """Forget every rank's position; the next load of a rank re-reads its file."""
+        self._iters.clear()
+        self._state.clear()
+
+    def _next(self, rank: int) -> dict[str, Any]:
         state = self._state[rank]
         for attempt in range(2):
             if rank not in self._iters:
@@ -223,37 +268,95 @@ class Tulu3U2Stream:
 
     def _start(self, rank: int, window: int) -> None:
         self.trace_dir.mkdir(parents=True, exist_ok=True)
-        self._state[rank] = {"epoch": 0, "position": 0, "yielded_this_epoch": 0, "chain": ""}
+        self._state[rank] = {
+            "epoch": 0,
+            "position": 0,
+            "yielded_this_epoch": 0,
+            "chain": "",
+            "rejected": Counter(),
+            "last": None,
+        }
         path = self._path(rank)
-        kept: list[dict[str, Any]] = []
-        if path.exists():
-            for line in path.read_text(encoding="utf-8").splitlines():
-                entry = json.loads(line)
-                if entry["window"] < window:
-                    kept.append(entry)
-        elif window > 0:
-            raise ValueError(
-                f"cannot resume rank {rank} at window {window}: {path.name} is missing"
-            )
+        start = window if self._start_window is None else self._start_window
+        kept = self._kept(rank, start, path)
         for _ in kept:
             self._next(rank)
         if kept:
             self._state[rank]["chain"] = kept[-1]["chain"]
+            self._state[rank]["rejected"].update(kept[-1].get("rejected", {}))
         text = "".join(json.dumps(entry, sort_keys=True) + "\n" for entry in kept)
         path.write_text(text, encoding="utf-8")
 
-    def load(self, record: Any) -> dict[str, Any]:
-        """Return the next row of the record's rank stream, in the loader's row shape."""
+    def _kept(self, rank: int, start: int, path: Path) -> list[dict[str, Any]]:
+        """Return the entries of ``path`` a run that starts at window ``start`` keeps."""
+        planned = None if self._planned is None else self._planned[rank]
+        if start == 0 or planned == set():
+            # A fresh run, or a resume before this rank's first record of this stream: a new
+            # file (an older one cannot belong to this run).
+            return []
+        if not path.exists():
+            raise ValueError(f"cannot resume rank {rank} at window {start}: {path.name} is missing")
+        kept: list[dict[str, Any]] = []
+        for line in path.read_text(encoding="utf-8").splitlines():
+            entry = json.loads(line)
+            if entry["window"] < start:
+                kept.append(entry)
+        if planned is not None:
+            served = {(entry["window"], entry["microbatch"], entry["lane"]) for entry in kept}
+            if served != planned:
+                raise ValueError(
+                    f"cannot resume rank {rank} at window {start}: {path.name} lacks "
+                    f"{len(planned - served)} of the plan's {len(planned)} records of this "
+                    f"stream and rank before that window and holds {len(served - planned)} others"
+                )
+        return kept
+
+    def _rank_of(self, record: Any) -> int:
         if record.source not in self.tasks:
             raise ValueError(
                 f"task {record.source!r} is not served by the {self.label} stream {list(self.tasks)}"
             )
-        rank = record.lane % self.ranks
+        return int(record.lane) % self.ranks
+
+    def load(self, record: Any) -> dict[str, Any]:
+        """Return the next row of the record's rank stream, in the loader's row shape."""
+        rank = self._rank_of(record)
         if rank not in self._state:
             self._start(rank, record.window)
+        return self._serve(record, rank, None)
+
+    def replace(self, record: Any, reason: str) -> dict[str, Any]:
+        """Serve the next row of the same rank stream for ``record``, whose row was rejected.
+
+        ``reason`` is the rejection's tag (``over_positions``: the compiled example is over
+        the backend's position budget) and is counted like a skip; see the class docstring.
+        The rejected row must be the last one this rank served.
+        """
+        if not isinstance(reason, str) or not reason or reason != reason.strip():
+            raise ValueError(f"reason must be a trimmed nonempty string, got {reason!r}")
+        rank = self._rank_of(record)
+        state = self._state.get(rank)
+        slot = (record.window, record.microbatch, record.lane)
+        if state is None or state["last"] is None or state["last"][0] != slot:
+            raise ValueError(
+                f"the {self.label} stream of rank {rank} served no row at window {slot[0]} "
+                f"microbatch {slot[1]} lane {slot[2]} to replace"
+            )
+        state["rejected"][reason] += 1
+        return self._serve(record, rank, state["last"][1])
+
+    def skip_counts(self) -> dict[str, int]:
+        """Return the rows replaced so far (``replace``), by reason, summed over ranks."""
+        total: Counter[str] = Counter()
+        for state in self._state.values():
+            total.update(state["rejected"])
+        return dict(total)
+
+    def _serve(self, record: Any, rank: int, replaces: str | None) -> dict[str, Any]:
+        """Take the rank's next row, log its entry and return it in the loader's row shape."""
         row = self._next(rank)
         state = self._state[rank]
-        digest = fingerprint(row)
+        digest = self._fingerprint(row)
         state["chain"] = hashlib.sha256((state["chain"] + digest).encode()).hexdigest()[:32]
         entry = {
             "window": record.window,
@@ -263,11 +366,29 @@ class Tulu3U2Stream:
             "epoch": state["epoch"],
             "fingerprint": digest,
             "chain": state["chain"],
+            **self._entry_counts(rank),
         }
+        if state["rejected"]:
+            entry["rejected"] = dict(sorted(state["rejected"].items()))
+        if replaces is not None:
+            entry["replaces"] = replaces
         with self._path(rank).open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(entry, sort_keys=True) + "\n")
             handle.flush()
             os.fsync(handle.fileno())
+        state["last"] = ((record.window, record.microbatch, record.lane), digest)
+        return self._shape(record, row)
+
+    @staticmethod
+    def _fingerprint(row: Mapping[str, Any]) -> str:
+        return fingerprint(row)
+
+    def _entry_counts(self, rank: int) -> dict[str, Any]:
+        """Return the counters a subclass logs with each entry (none here)."""
+        return {}
+
+    @staticmethod
+    def _shape(record: Any, row: Mapping[str, Any]) -> dict[str, Any]:
         return {
             "example_id": record.example_id,
             "system": row["system"],

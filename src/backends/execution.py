@@ -444,6 +444,16 @@ class ContextStates:
             raise ValueError("index_map must be -1 exactly on invalid rows")
 
 
+class PositionBudgetError(ValueError):
+    """An example does not fit the backend's position budget.
+
+    ``LanguageBackend.compile`` raises it (a ``ValueError`` with the backend's usual message)
+    when an example's compiled length, its text and observation rows together, is over the
+    positions the backend admits. The example may be valid otherwise, so a training loop can
+    skip it and take the next row of its data stream instead of failing the run.
+    """
+
+
 @runtime_checkable
 class LanguageBackend(Protocol):
     """Execution interface of an adapter-built language backend.
@@ -465,7 +475,10 @@ class LanguageBackend(Protocol):
     def compile(
         self, examples: Sequence[Example], *, mode: CompileMode, rng: torch.Generator
     ) -> BackendBatch:
-        """Render, tokenize and lay out examples (drawing corruption from ``rng``)."""
+        """Render, tokenize and lay out examples (drawing corruption from ``rng``).
+
+        An example over the position budget raises :class:`PositionBudgetError`.
+        """
         ...
 
     def training_terms(self, batch: BackendBatch, *, rng: torch.Generator) -> Sequence[LossTerm]:
@@ -496,6 +509,7 @@ __all__ = (
     "LanguageBackend",
     "LossTerm",
     "Observation",
+    "PositionBudgetError",
     "Prompt",
     "Role",
     "Turn",

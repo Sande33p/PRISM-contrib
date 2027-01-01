@@ -45,10 +45,17 @@ U2_PLAIN_ENV = (
 U2_OPTIONAL_ASSETS = ("PRISM_U2_TOKENIZER_DIGEST",)
 # Opt-in job settings of a U2 run. Like every PRISM_U2_* variable they are forwarded to the
 # job; each rank then applies them after the launcher's shared Hugging Face cache exports,
-# which would otherwise win (transformers 4.x reads TRANSFORMERS_CACHE first).
+# which would otherwise win (transformers 4.x reads TRANSFORMERS_CACHE first). The PYTHONPATH
+# overlay is also applied at job level and in each rank before its webdataset check.
 U2_HUB_CACHE_ENV = "PRISM_U2_HF_HUB_CACHE"  # becomes HF_HUB_CACHE and TRANSFORMERS_CACHE
 U2_PYTHONPATH_ENV = "PRISM_U2_PYTHONPATH"  # goes in front of PYTHONPATH (an overlay)
 U2_OPT_IN_ENV = (U2_HUB_CACHE_ENV, U2_PYTHONPATH_ENV)
+# Puts the overlay in front of PYTHONPATH unless it is already there, so the job-level and
+# per-rank applications leave one copy. No apostrophe: the rank block is single-quoted.
+U2_PYTHONPATH_LINE = (
+    f'case "${{PYTHONPATH:-}}" in "${U2_PYTHONPATH_ENV}"|"${U2_PYTHONPATH_ENV}":*) ;; '
+    f'*) export PYTHONPATH="${U2_PYTHONPATH_ENV}${{PYTHONPATH:+:$PYTHONPATH}}" ;; esac'
+)
 
 _SAFE_ENV_VALUE = re.compile(r"[^\s\"'`$\\;&|<>(){}*?!#]+")
 
@@ -123,7 +130,11 @@ def u2_forwarded_env(environ: dict[str, str], env_config: dict[str, str]) -> lis
 
 
 def u2_env_block(pairs: list[tuple[str, str]]) -> str:
-    """Return the bash lines that export ``pairs`` and force the offline flags."""
+    """Return the bash lines that export ``pairs`` and force the offline flags.
+
+    With ``PRISM_U2_PYTHONPATH`` set, the overlay also goes in front of PYTHONPATH here, at
+    job level, so everything the job runs imports from it (the ranks apply it again).
+    """
     lines = [
         "",
         "# --- U2 asset and data variables (PBS does not propagate the submitting shell) ---",
@@ -137,6 +148,10 @@ def u2_env_block(pairs: list[tuple[str, str]]) -> str:
             "export HF_DATASETS_OFFLINE=1",
         ]
     )
+    if U2_PYTHONPATH_ENV in {key for key, _ in pairs}:
+        lines.extend(
+            [f"# {U2_PYTHONPATH_ENV}: the package overlay, for the whole job", U2_PYTHONPATH_LINE]
+        )
     return "\n".join(lines) + "\n"
 
 
@@ -145,9 +160,10 @@ def u2_rank_env_block(pairs: list[tuple[str, str]]) -> str:
 
     The launcher puts this right after the rank's shared Hugging Face cache exports, so a set
     ``PRISM_U2_HF_HUB_CACHE`` wins for HF_HUB_CACHE and TRANSFORMERS_CACHE, and a set
-    ``PRISM_U2_PYTHONPATH`` goes in front of PYTHONPATH. The lines refer to the variables the
-    job already exports (values checked by :func:`u2_forwarded_env`) and hold no apostrophe,
-    because the rank block is one single-quoted string.
+    ``PRISM_U2_PYTHONPATH`` is in front of PYTHONPATH (added unless it is there already). The
+    lines refer to the variables the job already exports (values checked by
+    :func:`u2_forwarded_env`) and hold no apostrophe, because the rank block is one
+    single-quoted string.
     """
     present = {key for key, _ in pairs}
     lines = []
@@ -155,11 +171,35 @@ def u2_rank_env_block(pairs: list[tuple[str, str]]) -> str:
         lines.append(f'export HF_HUB_CACHE="${U2_HUB_CACHE_ENV}"')
         lines.append(f'export TRANSFORMERS_CACHE="${U2_HUB_CACHE_ENV}"')
     if U2_PYTHONPATH_ENV in present:
-        lines.append(f'export PYTHONPATH="${U2_PYTHONPATH_ENV}${{PYTHONPATH:+:$PYTHONPATH}}"')
+        lines.append(U2_PYTHONPATH_LINE)
     if not lines:
         return ""
     used = ", ".join(key for key in U2_OPT_IN_ENV if key in present)
     return "\n" + "\n".join([f"# --- U2 opt-in settings ({used}) ---", *lines])
+
+
+def u2_webdataset_block(pairs: list[tuple[str, str]]) -> str:
+    """Return the rank lines that stand in for the webdataset install step in a U2 job.
+
+    A U2 run uses a shared venv and never pip-installs into it. A set ``PRISM_U2_PYTHONPATH``
+    goes in front of PYTHONPATH first (as at job level), so a webdataset in that overlay is
+    found; when webdataset is still missing, every rank stops with a message instead of
+    installing it. The lines hold no apostrophe (the rank block is single-quoted).
+    """
+    lines = ["# --- U2: webdataset must be importable; a U2 run never pip-installs it ---"]
+    if U2_PYTHONPATH_ENV in {key for key, _ in pairs}:
+        lines.extend([f"# {U2_PYTHONPATH_ENV} first, so its overlay counts", U2_PYTHONPATH_LINE])
+    lines.extend(
+        [
+            'python -c "import webdataset" >/dev/null 2>&1 || {',
+            '    echo "ERROR: rank $RANK cannot import webdataset (PYTHONPATH=${PYTHONPATH:-})."',
+            '    echo "A U2 run does not pip-install into the shared venv: add webdataset to the"',
+            f'    echo "venv or to the {U2_PYTHONPATH_ENV} overlay, then resubmit."',
+            "    exit 1",
+            "}",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def u2_data_overrides(pairs: list[tuple[str, str]], existing_keys: set[str]) -> list[str]:

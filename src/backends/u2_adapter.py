@@ -73,6 +73,7 @@ from .execution import (
     GenerationOptions,
     LossTerm,
     Observation,
+    PositionBudgetError,
     Prompt,
     Turn,
 )
@@ -111,6 +112,10 @@ _INPUT_MARKERS = (*EXPECTED_SPECIAL_TOKEN_IDS, "<think>", "</think>")
 _MANIFEST_LIMIT = 64 * 1024 * 1024  # the bound verify_manifest applies
 _CACHE_LIMIT = 4096  # accepted encodings kept per codec; later ones are not cached
 _NATIVE_GENERATION = ("block_size", "steps_per_block", "max_model_calls")
+# The phrase of every length refusal of v1's ``compile_text_batch`` and v2's
+# ``insert_observations`` (and of no other refusal of theirs): ``compile`` raises those as
+# ``PositionBudgetError``.
+_OVER_POSITIONS = "exceeds max_positions"
 
 
 class U2AssetError(ValueError):
@@ -790,7 +795,9 @@ class U2Backend:
         it is a v2 ``ObservationBatch`` whose rows precede the text, keep their
         autograd graph and count against the context capacity.
         ``target_tokens`` counts the supervised (masked) answer rows;
-        observation rows are never supervised.
+        observation rows are never supervised. A pack over ``max_positions`` or
+        the bound context capacity raises ``PositionBudgetError`` (a
+        ``ValueError``), so a training loop can replace that example.
         """
         if not isinstance(rng, torch.Generator):
             raise TypeError("rng must be a torch.Generator")
@@ -843,10 +850,11 @@ class U2Backend:
                 observations = {index: examples[index].observations}
                 pack = u2_observations.prepare_pack(text, observations, self._config)
             except ValueError as exc:
-                raise ValueError(f"{label}: {exc}") from exc
+                error = PositionBudgetError if _OVER_POSITIONS in str(exc) else ValueError
+                raise error(f"{label}: {exc}") from exc
             # ``length`` counts every pack row, the observation rows included.
             if pack.length > self._forward.capacity:
-                raise ValueError(
+                raise PositionBudgetError(
                     f"{label}: the compiled pack has {pack.length} positions; the bound "
                     f"context capacity is {self._forward.capacity}"
                 )

@@ -28,7 +28,9 @@ Everything is configured by a ``u2_train`` mapping in the Hydra config (see
 
 from __future__ import annotations
 
+import dataclasses
 import hashlib
+import logging
 import os
 from collections.abc import Callable, Mapping, Sequence
 from dataclasses import dataclass
@@ -39,7 +41,7 @@ import torch
 import torch.distributed as dist
 from torch import Tensor, nn
 
-from src.backends.execution import BackendBatch, Example, Observation, Turn
+from src.backends.execution import BackendBatch, Example, Observation, PositionBudgetError, Turn
 from src.benchmark import plan as bplan
 from src.data import replay_trace as rt
 from src.data.diffusion_batch import IGNORE_INDEX
@@ -47,8 +49,10 @@ from src.training import arm_workflow as aw
 from src.training.reduction import ComponentTerm
 from src.training.trainer_zone_a_new import (
     BackendTrainError,
+    ExampleRejected,
     GradientSync,
     ModelTrainer,
+    _accelerator_all_reduce,
     accelerator_runtime,
 )
 
@@ -57,6 +61,8 @@ CONNECTOR = aw.CONNECTOR_GROUP
 ENCODER = "encoder"
 SECTION = "u2_train"
 IMPLEMENTATION = "backend-train-v1"
+# Why a compiled row is replaced by the next row of its stream (``ExampleRejected.reason``).
+OVER_POSITIONS = "over_positions"
 ADAPTER_TRAINING_BACKENDS: dict[str, str] = {"u2_native": bplan.U2_ARM}
 OBSERVATION_MODALITIES = ("image", "time_series", "crystal", "dna")
 ALLOWED_OPTIONS = frozenset(
@@ -72,6 +78,8 @@ ALLOWED_OPTIONS = frozenset(
     }
 )
 _SECTION_KEYS = frozenset({"config", "resume", "until_window", "use_accelerate"})
+# The longest output directory the ranks exchange (bytes of its UTF-8 form; PATH_MAX).
+_PATH_BYTES = 4096
 
 
 # --------------------------------------------------------------------------------------------
@@ -170,6 +178,13 @@ class _StreamRoutedProvider:
         self._stream = stream
         self._fallback = fallback
 
+    def begin(self, start_window: int, plan: rt.SchedulePlan) -> None:
+        """Tell the streams the run's start window: fresh at 0, a resume otherwise."""
+        try:
+            self._stream.begin(start_window, plan)
+        except ValueError as exc:
+            raise BackendTrainError(str(exc)) from exc
+
     def load(self, record: rt.ScheduleRecord) -> Mapping[str, Any]:
         if record.source in self._stream.tasks:
             return check_row(self._stream.load(record))
@@ -179,6 +194,15 @@ class _StreamRoutedProvider:
                 "options.example_loader is set"
             )
         return self._fallback.load(record)
+
+    def replace(self, record: rt.ScheduleRecord, reason: str) -> Mapping[str, Any]:
+        """Return the next row of the record's stream in place of a rejected one."""
+        if record.source not in self._stream.tasks:
+            raise BackendTrainError(
+                f"task {record.source!r} is looked up by example ID, so its rejected example "
+                f"({reason}) has no next row to take its place"
+            )
+        return check_row(self._stream.replace(record, reason))
 
 
 def build_provider(config: aw.WorkflowConfig) -> BackendExampleProvider | _StreamRoutedProvider:
@@ -366,13 +390,22 @@ class ModelArmAdapter:
     def prepare(
         self, records: Sequence[rt.ScheduleRecord], examples: Sequence[Mapping[str, Any]]
     ) -> _Prepared:
-        """Compile each example with its record's seed and count the supervised weight."""
+        """Compile each example with its record's seed and count the supervised weight.
+
+        An example over the backend's position budget (for U2, text plus observation rows
+        above 768) raises ``ExampleRejected`` with reason ``over_positions``; the trainer then
+        takes the next row of the same stream for that record.
+        """
         if len(records) != len(examples):
             raise BackendTrainError("one example per record is required")
         batches: list[BackendBatch] = []
         total = 0.0
-        for record, raw in zip(records, examples, strict=True):
-            batch = self._compile(record, check_row(raw))
+        for index, (record, raw) in enumerate(zip(records, examples, strict=True)):
+            row = check_row(raw)
+            try:
+                batch = self._compile(record, row)
+            except PositionBudgetError as exc:
+                raise ExampleRejected(str(exc), index=index, reason=OVER_POSITIONS) from exc
             batches.append(batch)
             total += float(self.count_fn(batch).get(TEXT, 0.0))
         return _Prepared(
@@ -491,6 +524,51 @@ def run_output_dir(configured: Any, run_dir: str | os.PathLike[str]) -> str:
         raise BackendTrainError(f"{SECTION}.output_dir must be a nonempty path, got {configured!r}")
     path = Path(configured)
     return str(path if path.is_absolute() else root / path)
+
+
+def shared_output_dir(
+    path: str, *, rank: int, all_reduce: Callable[[Tensor], Any] | None = None
+) -> str:
+    """Return rank 0's output directory on every rank of a multi-process run.
+
+    Without a pinned ``hydra.run.dir`` each rank's Hydra makes its own time-stamped run
+    directory (``src/conf/config.yaml``), so ranks that start in different seconds would split
+    one run's checkpoints, logs and stream traces. Rank 0's directory is authoritative: its
+    path bytes reach every rank in one float64 sum all-reduce (the other ranks add zeros), the
+    collective the trainer already uses. A rank whose own directory differs logs a warning.
+    The Aurora launchers pin ``hydra.run.dir``, so their ranks already agree.
+    """
+    data = os.fsencode(path)
+    if not data or len(data) > _PATH_BYTES:
+        raise BackendTrainError(
+            f"the output directory must be 1 to {_PATH_BYTES} bytes long, got {len(data)}"
+        )
+    buffer = torch.zeros(_PATH_BYTES + 1, dtype=torch.float64)
+    if rank == 0:
+        buffer[0] = len(data)
+        buffer[1 : len(data) + 1] = torch.tensor(list(data), dtype=torch.float64)
+    returned = (all_reduce or _accelerator_all_reduce)(buffer)
+    if returned is not None:
+        buffer = returned
+    # A sum of integers is exact in float64; anything else means the reduction was not a sum.
+    length = buffer[0].item()
+    values = buffer[1 : int(length) + 1].tolist() if 1 <= length <= _PATH_BYTES else []
+    if (
+        not values
+        or length != len(values)
+        or not all(0 <= value <= 255 and value == int(value) for value in values)
+    ):
+        raise BackendTrainError("the ranks did not receive rank 0's output directory intact")
+    agreed = os.fsdecode(bytes(int(value) for value in values))
+    if agreed != path:
+        logging.getLogger(__name__).warning(
+            "rank %d writes to rank 0's output directory %s instead of its own %s; pin "
+            "hydra.run.dir to give every rank one run directory",
+            rank,
+            agreed,
+            path,
+        )
+    return agreed
 
 
 def workflow_config(
@@ -623,6 +701,10 @@ def train_adapter_backend(
             raise BackendTrainError(
                 "world size > 1 needs an initialized process group (launch with USE_NATIVE_DDP=1)"
             )
+        if world_size > 1:
+            # Every rank writes where rank 0 does (checkpoints, traces, stream traces).
+            agreed = shared_output_dir(config.output_dir, rank=dist.get_rank())
+            config = dataclasses.replace(config, output_dir=agreed)
         torch_device = torch.device(device)
         manifest = aw.load_manifest(config)
         plan = aw.build_plan(config, manifest, mixture=aw._text_route_mixture(config))
@@ -660,6 +742,7 @@ __all__ = [
     "check_row",
     "require_backend",
     "run_output_dir",
+    "shared_output_dir",
     "train_adapter_backend",
     "u2_counts",
     "workflow_config",

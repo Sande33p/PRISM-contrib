@@ -10,6 +10,7 @@ RunResult = _trainer.RunResult
 WorkflowConfig = _trainer.WorkflowConfig
 WorkflowError = _trainer.WorkflowError
 CheckpointMismatchError = _trainer.CheckpointMismatchError
+ExampleRejected = _trainer.ExampleRejected
 Interrupted = _trainer.Interrupted
 NothingToTrainError = _trainer.NothingToTrainError
 

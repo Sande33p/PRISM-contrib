@@ -203,18 +203,25 @@ def test_text_route_preset_matches_restriction():
 OPT_IN = {"PRISM_U2_HF_HUB_CACHE": "/caches/u2-hub", "PRISM_U2_PYTHONPATH": "/overlay/a:/overlay/b"}
 
 
+OVERLAY_LINE = (
+    'case "${PYTHONPATH:-}" in "$PRISM_U2_PYTHONPATH"|"$PRISM_U2_PYTHONPATH":*) ;; '
+    '*) export PYTHONPATH="$PRISM_U2_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}" ;; esac'
+)
+
+
 def test_u2_rank_env_block_is_empty_unless_opted_in():
-    from tools._launch_u2 import u2_rank_env_block
+    from tools._launch_u2 import U2_PYTHONPATH_LINE, u2_rank_env_block
 
     assert u2_rank_env_block([]) == ""
     assert u2_rank_env_block([("PRISM_U2_CHECKPOINT_ROOT", "/ckpt")]) == ""
     block = u2_rank_env_block(sorted(OPT_IN.items()))
     assert "'" not in block  # the rank block is one single-quoted string
+    assert U2_PYTHONPATH_LINE == OVERLAY_LINE
     assert block.splitlines()[1:] == [
         "# --- U2 opt-in settings (PRISM_U2_HF_HUB_CACHE, PRISM_U2_PYTHONPATH) ---",
         'export HF_HUB_CACHE="$PRISM_U2_HF_HUB_CACHE"',
         'export TRANSFORMERS_CACHE="$PRISM_U2_HF_HUB_CACHE"',
-        'export PYTHONPATH="$PRISM_U2_PYTHONPATH${PYTHONPATH:+:$PYTHONPATH}"',
+        OVERLAY_LINE,
     ]
     only_path = u2_rank_env_block([("PRISM_U2_PYTHONPATH", "/overlay")])
     assert "PYTHONPATH" in only_path and "CACHE" not in only_path
@@ -287,6 +294,122 @@ def test_daos_launcher_applies_the_u2_opt_in_settings_too(tmp_path: Path):
     res = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
     assert res.returncode == 0, res.stderr + res.stdout
     _check_opt_in_order(_rank_block(next((tmp_path / "jobs").glob("*")).read_text()))
+
+
+# ------------------------------------------------- webdataset: overlay first, never pip-installed
+
+
+def _fake_python(tmp_path: Path) -> Path:
+    """A ``python`` that imports webdataset only when ``/overlay/b`` is on PYTHONPATH."""
+    bin_dir = tmp_path / "fake-bin"
+    bin_dir.mkdir()
+    fake = bin_dir / "python"
+    fake.write_text('#!/bin/sh\ncase ":$PYTHONPATH:" in *:/overlay/b:*) exit 0 ;; esac\nexit 1\n')
+    fake.chmod(0o755)
+    return bin_dir
+
+
+def _bash(lines: str, env: dict[str, str]) -> subprocess.CompletedProcess:
+    script = lines + '\necho "PYTHONPATH=$PYTHONPATH"'
+    return subprocess.run(
+        ["/bin/bash", "-c", script], env=env, capture_output=True, text=True, timeout=30
+    )
+
+
+def test_u2_web_job_puts_the_overlay_before_the_webdataset_check_and_never_pip_installs(
+    tmp_path: Path,
+):
+    env = {**_asset_env(tmp_path), **OPT_IN}
+    res = _run("launch_aurora_unified.py", tmp_path, _u2_args(), env)
+    assert res.returncode == 0, res.stderr + res.stdout
+    script = next((tmp_path / "jobs").glob("*")).read_text()
+    assert "pip install" not in script
+    rank = _rank_block(script)
+    job = script[: script.index("bash -lc '")]
+    assert OVERLAY_LINE in job  # job level, before mpiexec starts the ranks
+    check = rank.index('python -c "import webdataset"')
+    assert rank.index("bin/activate") < rank.index(OVERLAY_LINE) < check
+    start = rank.index("# --- U2: webdataset must be importable")
+    block = rank[start : rank.index("\n}", check) + 2]
+    assert "'" not in block and "exit 1" in block
+    # Job level, then the rank check, then the opt-in settings: the overlay is first, once,
+    # and the check finds the webdataset that only the overlay holds.
+    after = rank[rank.index("# --- U2 opt-in") : rank.index("# CRITICAL: Force offline")]
+    path = f"{_fake_python(tmp_path)}:/usr/bin:/bin"
+    run_env = {"PATH": path, "PYTHONPATH": "/site", "RANK": "3", **OPT_IN}
+    ok = _bash("\n".join([OVERLAY_LINE, block, after]), run_env)
+    assert ok.returncode == 0, ok.stderr + ok.stdout
+    assert ok.stdout.splitlines()[-1] == "PYTHONPATH=/overlay/a:/overlay/b:/site"
+    # The overlay is applied before the check even when the rank lost the job-level export.
+    alone = _bash(block, run_env)
+    assert alone.returncode == 0 and alone.stdout.splitlines()[-1].startswith("PYTHONPATH=/ov")
+    # Without webdataset in the venv or the overlay every rank stops; nothing is installed.
+    missing = _bash(block, {**run_env, "PRISM_U2_PYTHONPATH": "/overlay/a"})
+    assert missing.returncode == 1
+    assert "rank 3 cannot import webdataset" in missing.stdout
+    assert "does not pip-install into the shared venv" in missing.stdout
+
+
+def test_u2_web_job_without_the_overlay_still_refuses_to_install(tmp_path: Path):
+    res = _run("launch_aurora_unified.py", tmp_path, _u2_args(), _asset_env(tmp_path))
+    assert res.returncode == 0, res.stderr + res.stdout
+    script = next((tmp_path / "jobs").glob("*")).read_text()
+    assert "pip install" not in script and "case " not in script  # no overlay line either
+    assert 'python -c "import webdataset" >/dev/null 2>&1 || {' in _rank_block(script)
+
+
+# The non-U2 job script of the web launcher before the U2 webdataset rules (normalized: the
+# temporary directory and the repository path replaced). Update only for a deliberate change
+# to non-U2 scripts.
+NON_U2_SCRIPT_SHA256 = "686ded7a9baad81505f09c3d4eed5e673743028776a2566eaffca35754890fcc"
+
+
+def _non_u2_script(tmp_path: Path, env: dict[str, str] | None = None) -> str:
+    args = ["--file", str(DESIGNS), "--design", "PRISM-IMAGE-ONLY-2N"]
+    res = _run(
+        "launch_aurora_web.py", tmp_path, [*args, "--output-dir", str(tmp_path / "out")], env
+    )
+    assert res.returncode == 0, res.stderr + res.stdout
+    (path,) = (tmp_path / "jobs").glob("*")
+    text = path.read_text()
+    path.unlink()
+    return text.replace(str(tmp_path), "<tmp>").replace(str(REPO_ROOT), "<repo>")
+
+
+def test_non_u2_web_scripts_are_byte_identical(tmp_path: Path):
+    script = _non_u2_script(tmp_path)
+    assert "pip install --quiet webdataset" in script and "U2: webdataset" not in script
+    assert hashlib.sha256(script.encode()).hexdigest() == NON_U2_SCRIPT_SHA256
+    # U2 variables in the submitting shell change nothing for a non-U2 design.
+    assert _non_u2_script(tmp_path, {**OPT_IN, "PRISM_ALM_ROOT": "/data/alm"}) == script
+
+
+def test_daos_u2_job_checks_webdataset_after_the_overlay_and_never_pip_installs(tmp_path: Path):
+    env = {
+        "PATH": "/usr/bin:/bin",
+        "HOME": str(tmp_path),
+        "USER": "tester",
+        "VENV_PATH": "/venvs/pr21",
+        **_asset_env(tmp_path),
+        **OPT_IN,
+    }
+    cmd = [
+        sys.executable,
+        "-I",
+        "-B",
+        str(TOOLS / "launch_aurora_daos.py"),
+        *("--nodes", "1", "--id", "T-u2", "--batch", "--dry-run"),
+        *("--prism-dir", str(REPO_ROOT), "--file", str(DESIGNS)),
+        *("--design", "PRISM-U2-PRODUCTION-KEGG-SMOKE", "--use-shared-venv"),
+        *("--cpus-per-task", "8", "--output-dir", str(tmp_path / "out")),
+    ]
+    res = subprocess.run(cmd, cwd=tmp_path, env=env, capture_output=True, text=True, timeout=120)
+    assert res.returncode == 0, res.stderr + res.stdout
+    script = next((tmp_path / "jobs").glob("*")).read_text()
+    assert "pip install" not in script
+    assert OVERLAY_LINE in script[: script.index("bash -lc '")]
+    rank = _rank_block(script)
+    assert rank.index(OVERLAY_LINE) < rank.index("import webdataset")
 
 
 # --------------------------------------------------------------------------- readiness tool

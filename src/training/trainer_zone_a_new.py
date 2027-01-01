@@ -60,6 +60,9 @@ PLAN_FILE: Final = "schedule_plan.json"
 RUN_FILE: Final = "run_manifest.json"
 LOG_FILE: Final = "train_log.jsonl"
 CONNECTOR_GROUP: Final = "connector"
+# Rows a microbatch may reject (ExampleRejected) before the run stops: a stream whose rows
+# keep failing (every row over the backend's position budget) is misconfigured.
+MAX_REJECTED_ROWS: Final = 64
 MATCHED_FIELDS: Final = (
     "regime",
     "seed",
@@ -95,6 +98,22 @@ class CheckpointMismatchError(WorkflowError):
 
 class NothingToTrainError(WorkflowError):
     """The adapter exposes no trainable parameter, so no optimizer is created."""
+
+
+class ExampleRejected(WorkflowError):
+    """The adapter cannot use one example of a microbatch; the trainer takes another row.
+
+    ``index`` is the example's position in the microbatch and ``reason`` a short tag (for
+    example ``over_positions``: the compiled example is over the backend's position budget).
+    ``ModelTrainer`` replaces the example with ``provider.replace(record, reason)``, the next
+    row of the same data stream for the same planned record, and fails when the provider has
+    no ``replace``.
+    """
+
+    def __init__(self, message: str, *, index: int, reason: str) -> None:
+        super().__init__(message)
+        self.index = index
+        self.reason = reason
 
 
 class Interrupted(RuntimeError):
@@ -449,7 +468,13 @@ class ModelAdapter(Protocol):
 
 
 class ExampleProvider(Protocol):
-    """Loads the example a plan record points to."""
+    """Loads the example a plan record points to.
+
+    Optional methods, used when present: ``begin(start_window, plan)``, called by
+    :meth:`ModelTrainer.train` before the first load (``start_window`` is 0 for a fresh run and
+    the resume window otherwise), and ``replace(record, reason)``, which returns another
+    example for a record whose example the adapter rejected (:class:`ExampleRejected`).
+    """
 
     def load(self, record: rt.ScheduleRecord) -> Mapping[str, Any]:
         """Return the example for ``record`` (it must carry its own ``example_id``)."""
@@ -845,7 +870,31 @@ class ModelTrainer:
                 f"window {view.window} microbatch {view.microbatch} mixes streams {sorted(map(str, keys))}"
             )
         examples = [self.provider.load(record) for record in records]
-        return self.adapter.prepare(records, examples)
+        rejected = 0
+        while True:
+            try:
+                return self.adapter.prepare(records, examples)
+            except ExampleRejected as exc:
+                index = exc.index
+                where = f"window {view.window} microbatch {view.microbatch}"
+                replace = getattr(self.provider, "replace", None)
+                if type(index) is not int or not 0 <= index < len(records):
+                    raise WorkflowError(
+                        f"{where}: the adapter rejected example {index!r} of {len(records)}"
+                    ) from exc
+                if not callable(replace):
+                    raise WorkflowError(
+                        f"{where}: {exc} ({exc.reason}); the example provider has no replace"
+                    ) from exc
+                rejected += 1
+                if rejected >= MAX_REJECTED_ROWS:
+                    raise WorkflowError(
+                        f"{where}: {rejected} rows were rejected in one microbatch, the last "
+                        f"for {exc.reason} ({exc}); the stream's caps let through rows the "
+                        "backend cannot take"
+                    ) from exc
+                # The next row of the same stream takes the slot; the plan record is unchanged.
+                examples[index] = replace(records[index], exc.reason)
 
     def _record_trace(
         self, view: rt.RankView, records: tuple[rt.ScheduleRecord, ...], prepared: Prepared | None
@@ -968,7 +1017,10 @@ class ModelTrainer:
 
         ``stop(window, microbatch)`` is called before each microbatch's data is consumed;
         returning True raises :class:`Interrupted`, leaving the run at its last saved
-        checkpoint (a partially consumed window is replayed whole after a resume).
+        checkpoint (a partially consumed window is replayed whole after a resume). A provider
+        with ``begin`` learns the start window first, so its data streams start fresh at
+        window 0 and resume from their traces otherwise, whichever window a task first
+        appears in.
         """
         end = self.config.windows if until_window is None else until_window
         self.out.mkdir(parents=True, exist_ok=True)
@@ -976,6 +1028,9 @@ class ModelTrainer:
             _write_json(self.out / RUN_FILE, self.describe())
             _write_json(self.out / PLAN_FILE, json.loads(self.plan.to_json()))
         self.adapter_train_mode()
+        begin = getattr(self.provider, "begin", None)
+        if callable(begin):
+            begin(self.next_window, self.plan)
         order = []
         for batch in self.feed.logical_batches(start_window=self.next_window):
             if batch.window >= end:

@@ -356,3 +356,37 @@ def test_mutant_dropping_the_projector_group_is_caught(adapter, monkeypatch):
     monkeypatch.setattr(adapter, "trainable_groups", lambda: {"connector": []})
     with pytest.raises(AssertionError):
         test_the_projector_is_the_only_trainable_group_and_gets_gradients(adapter)
+
+
+def test_an_example_over_the_position_budget_is_rejected_for_replacement(adapter):
+    good = make_example("alm_core:" + "1" * 24)
+    long = {**make_example("alm_core:" + "2" * 24), "answer": " ".join(["7"] * 400)}
+    records = [record(good["example_id"], 1, order=0), record(long["example_id"], 2, order=1)]
+    with pytest.raises(aw.ExampleRejected, match="exceeds max_positions=768") as caught:
+        adapter.prepare(records, [good, long])
+    assert caught.value.index == 1 and caught.value.reason == ua.OVER_POSITIONS
+
+
+def test_the_stream_provider_passes_begin_and_replace_to_its_stream(tmp_path):
+    from src.data import modality_u2_streams as ms
+
+    rows = [{"user": "1 2", "answer": f"{i} 3", "observations": []} for i in range(1, 9)]
+    stream = ms.ModalityU2Stream(
+        task="alm_core",
+        label="ALM core",
+        factories={0: lambda: rows},
+        ranks=1,
+        trace_dir=tmp_path / "trace",
+    )
+    provider = ua._StreamRoutedProvider(stream, ua.U2ExampleProvider(loader))
+    plan = rt.SchedulePlan(
+        rt.RegimeSpec("synthetic", 0, (("alm_core", 0.5), ("scits_qa", 0.5)), windows=2),
+        [record("a", 1), dataclasses.replace(record("b", 2, task="scits_qa"), order=1, window=1)],
+    )
+    provider.begin(0, plan)
+    first = plan.records[0]
+    assert provider.load(first)["answer"] == "1 3"
+    assert provider.replace(first, "over_positions")["answer"] == "2 3"
+    assert stream.skip_counts() == {"over_positions": 1}
+    with pytest.raises(ua.U2ArmError, match="looked up by example ID"):
+        provider.replace(plan.records[1], "over_positions")

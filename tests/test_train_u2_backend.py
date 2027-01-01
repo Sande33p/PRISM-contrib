@@ -401,6 +401,7 @@ def _free_port() -> int:
 
 
 def _worker(rank, world, port, out, extra, queue, same_start=False):
+    out = out[rank] if isinstance(out, list) else out
     os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
     for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
         os.environ[name] = "1"
@@ -434,8 +435,9 @@ def _launch(out, *, logs=None, same_start=False, **extra):
     ctx = mp.get_context("spawn")
     queue = ctx.Queue()
     port = _free_port()
+    out = [str(item) for item in out] if isinstance(out, list) else str(out)
     procs = [
-        ctx.Process(target=_worker, args=(r, 2, port, str(out), extra, queue, same_start))
+        ctx.Process(target=_worker, args=(r, 2, port, out, extra, queue, same_start))
         for r in range(2)
     ]
     for proc in procs:
@@ -655,3 +657,179 @@ def test_a_failed_adapter_run_reports_the_error_and_skips_the_barrier(monkeypatc
     monkeypatch.setattr(bt, "train_adapter_backend", lambda *a, **k: "ok")
     assert train_module._train_adapter_backend(None, None, 0, 6, "cpu", "out", 0) == "ok"
     assert calls == ["barrier", "destroy"]
+
+
+# ---- streamed rows: the run's start window and rows over U2's position budget ---------------
+
+TEXT_ROUTE_TASKS = ("text_lm", "alm_core", "scits_qa", "kegg_qa")
+OVERLONG = " ".join(["7"] * 400)  # compiles to 809 positions, over U2's 768
+
+
+def make_overlong_loader(config):
+    return lambda example_id, task: {**make_row(example_id, task), "answer": OVERLONG}
+
+
+def _stream_row(example_id, task, overlong=False):
+    row = make_row(example_id, task)
+    row.setdefault("observations", [])
+    if overlong:
+        row["answer"] = OVERLONG
+    return row
+
+
+def use_streams(
+    monkeypatch, trace_dir, tasks=TEXT_ROUTE_TASKS, ranks=2, overlong=None, dropped=None
+):
+    """Serve ``tasks`` from in-memory streams through the stream-routed provider.
+
+    Each run builds fresh streams that log to ``trace_dir``. Row ``i`` of a rank's stream is
+    ``<task>-r<rank>-<i>``; ``overlong[(task, rank)]`` lists the rows that compile over U2's
+    768 positions and ``dropped[(task, rank)]`` the rows the stream leaves out.
+    """
+    from src.data import modality_u2_streams as ms
+
+    overlong, dropped = overlong or {}, dropped or {}
+
+    def rows(task, rank):
+        bad, gone = set(overlong.get((task, rank), ())), set(dropped.get((task, rank), ()))
+        count = max([40, *bad, *gone]) + 1
+        return lambda: [
+            _stream_row(f"{task}-r{rank}-{i}", task, i in bad)
+            for i in range(count)
+            if i not in gone
+        ]
+
+    def build(config):
+        streams = [
+            ms.ModalityU2Stream(
+                task=task,
+                label=task,
+                factories={rank: rows(task, rank) for rank in range(ranks)},
+                ranks=ranks,
+                trace_dir=trace_dir,
+            )
+            for task in tasks
+        ]
+        return bt._StreamRoutedProvider(ms.CombinedStream(streams), None)
+
+    monkeypatch.setattr(bt, "build_provider", build)
+
+
+def _state(root, step):
+    path = root / "checkpoints" / f"step-{step:06d}" / "state.pt"
+    return torch.load(path, map_location="cpu", weights_only=False)
+
+
+def _entries(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_a_fresh_multi_task_run_starts_a_task_that_first_appears_after_window_0(
+    tmp_path, toy, monkeypatch
+):
+    cfg = section(regime="joint_6task_tulu3", windows=4, options={"text_route_only": True})
+    use_streams(monkeypatch, tmp_path / "trace")
+    result = run(cfg, tmp_path / "run")  # kegg_qa first appears at window 1 of this plan
+    assert result.next_window == 4 and result.stepped_windows == 4
+    plan = rt.SchedulePlan.from_json((tmp_path / "run" / aw.PLAN_FILE).read_text())
+    first = {}
+    for record in plan.records:
+        first.setdefault(record.source, record.window)
+    assert first == {"alm_core": 0, "kegg_qa": 1}
+    for rank in (0, 1):
+        kegg = _entries(tmp_path / "trace" / f"u2_stream_kegg_qa_rank{rank}.jsonl")
+        assert [e["window"] for e in kegg] == [1, 2]
+
+
+def test_a_resume_starts_a_stream_whose_first_record_is_after_the_checkpoint(
+    tmp_path, toy, monkeypatch
+):
+    cfg = section(regime="joint_6task_tulu3", windows=4, options={"text_route_only": True})
+    use_streams(monkeypatch, tmp_path / "whole-trace")
+    run(cfg, tmp_path / "whole")
+    use_streams(monkeypatch, tmp_path / "trace")
+    run({bt.SECTION: {**cfg[bt.SECTION], "until_window": 1}}, tmp_path / "split")
+    assert not list((tmp_path / "trace").glob("u2_stream_kegg_qa_*"))  # kegg_qa starts at 1
+    resume = str(tmp_path / "split" / "checkpoints" / "step-000001")
+    done = run({bt.SECTION: {**cfg[bt.SECTION], "resume": resume}}, tmp_path / "split2")
+    assert done.next_window == 4
+    _same(_state(tmp_path / "whole", 4), _state(tmp_path / "split2", 4))
+    # kegg_qa rank 1 had a record at window 1 and has one at 2: a resume at 2 needs its trace.
+    (tmp_path / "trace" / "u2_stream_kegg_qa_rank1.jsonl").unlink()
+    resume = str(tmp_path / "split2" / "checkpoints" / "step-000002")
+    with pytest.raises(ValueError, match="rank 1 at window 2: u2_stream_kegg_qa_rank1.jsonl is"):
+        run({bt.SECTION: {**cfg[bt.SECTION], "resume": resume}}, tmp_path / "split3")
+
+
+def test_a_row_over_the_position_budget_is_replaced_by_the_next_row_of_its_stream(
+    tmp_path, toy, monkeypatch
+):
+    # Rank 1's second alm_core row compiles to 809 positions. The run takes the next row of the
+    # same stream for that record, so it trains exactly as a stream without that row would.
+    use_streams(monkeypatch, tmp_path / "trace", overlong={("alm_core", 1): [1]})
+    result = run(section(), tmp_path / "run")
+    assert result.next_window == 3 and result.stepped_windows == 3
+    use_streams(monkeypatch, tmp_path / "plain-trace", dropped={("alm_core", 1): [1]})
+    run(section(), tmp_path / "plain")
+    want = _state(tmp_path / "plain", 3)
+    _same(want, _state(tmp_path / "run", 3))
+    entries = _entries(tmp_path / "trace" / "u2_stream_alm_core_rank1.jsonl")
+    assert [(e["window"], e["position"]) for e in entries] == [(0, 1), (1, 2), (1, 3), (2, 4)]
+    assert entries[2]["replaces"] == entries[1]["fingerprint"]
+    assert [e.get("rejected") for e in entries] == [None, None, *[{"over_positions": 1}] * 2]
+    assert "rejected" not in _entries(tmp_path / "trace" / "u2_stream_alm_core_rank0.jsonl")[-1]
+    # The replay trace still matches the plan: the record keeps its slot and example ID.
+    plan = rt.SchedulePlan.from_json((tmp_path / "run" / aw.PLAN_FILE).read_text())
+    assert aw.verify_trace_dir(tmp_path / "run" / "checkpoints" / "step-000003", plan).ok
+    # A resume after the rejection replays both rows (one per entry) and trains the same.
+    use_streams(monkeypatch, tmp_path / "split-trace", overlong={("alm_core", 1): [1]})
+    run(section(until_window=2), tmp_path / "split")
+    resume = str(tmp_path / "split" / "checkpoints" / "step-000002")
+    run(section(resume=resume), tmp_path / "split2")
+    _same(want, _state(tmp_path / "split2", 3))
+
+
+def test_a_rejected_row_without_a_replacement_stops_the_run_clearly(tmp_path, toy, monkeypatch):
+    # Looked up by example ID: there is no next row to take the record's place.
+    cfg = section(options={"example_loader": "test_train_u2_backend:make_overlong_loader"})
+    with pytest.raises(aw.WorkflowError, match="exceeds max_positions=768 \\(over_positions\\)"):
+        run(cfg, tmp_path / "by-id")
+    # A stream whose rows all fail stops after a bounded number of replacements.
+    from src.training import trainer_zone_a_new as tz
+
+    monkeypatch.setattr(tz, "MAX_REJECTED_ROWS", 3)
+    use_streams(monkeypatch, tmp_path / "trace", overlong={("alm_core", 0): range(60)})
+    with pytest.raises(aw.WorkflowError, match="3 rows were rejected in one microbatch"):
+        run(section(), tmp_path / "all-long")
+
+
+# ---- the ranks of a run agree on its output directory -------------------------------------
+
+
+def test_every_rank_takes_rank_0s_output_dir(tmp_path, caplog):
+    sent = {}
+
+    def rank0(buffer):
+        sent["buffer"] = buffer.clone()  # one rank: the sum is its own buffer
+
+    assert bt.shared_output_dir(str(tmp_path / "zero"), rank=0, all_reduce=rank0) == str(
+        tmp_path / "zero"
+    )
+    # Rank 1's Hydra made another time-stamped directory: it takes rank 0's and says so.
+    got = bt.shared_output_dir(
+        str(tmp_path / "one"), rank=1, all_reduce=lambda b: b.add_(sent["buffer"])
+    )
+    assert got == str(tmp_path / "zero")
+    assert "pin hydra.run.dir" in caplog.text
+    with pytest.raises(bt.BackendTrainError, match="intact"):  # a mean, not a sum
+        bt.shared_output_dir("out", rank=1, all_reduce=lambda b: b.add_(sent["buffer"] / 2))
+    with pytest.raises(bt.BackendTrainError, match="1 to 4096 bytes"):
+        bt.shared_output_dir("x" * 4097, rank=0, all_reduce=lambda b: None)
+
+
+def test_two_gloo_ranks_with_different_run_dirs_write_one_run(tmp_path):
+    # As if hydra.run.dir were not pinned: each rank got its own time-stamped directory.
+    assert _launch([tmp_path / "rank0-dir", tmp_path / "rank1-dir"]) == {0: 3, 1: 3}
+    step = tmp_path / "rank0-dir" / "checkpoints" / "step-000003"
+    assert {"state.pt", "trace_rank0.json", "trace_rank1.json"} <= {p.name for p in step.iterdir()}
+    assert not (tmp_path / "rank1-dir").exists()

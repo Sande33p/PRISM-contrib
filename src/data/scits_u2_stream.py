@@ -1,4 +1,4 @@
-"""SciTS QA rows as raw question/answer text plus the series, shaped as the PR #21 path shapes it.
+"""SciTS QA rows as raw question/answer text plus the series, fitted to U2's position budget.
 
 ``ScitsU2Dataset`` subclasses ``ModalityAwareWebDatasetWrapper`` (``src.data.multi_webdataset``)
 and keeps its shard discovery, rank partition, sampling and its ``transform_sample`` (the
@@ -9,12 +9,16 @@ as a raw modality input, float32 ``[1, T, C]`` (a one-element batch) that
 ``UnifiedTransformer.observation_records`` encodes and projects. The history mean and scale
 the autoregressive transform emits are not part of a text-route row and are dropped.
 
-A series is never skipped for its shape; it is fitted the way the PR #21 SciTS path fits it:
+A series is never skipped for its shape; it is fitted to the linear time-series encoder of
+``u2_native_omnimodal``, which emits one observation row per step:
 
-* steps: the wrapper's history cap keeps the most recent ``max_steps`` steps, as PR #21 keeps
-  the most recent ``ts_max_history`` steps for its Intern-S2-397B encoder. The linear encoder
-  of ``u2_native_omnimodal`` emits one row per step, so ``max_steps`` stands in for U2's
-  768-position limit and must not exceed the model's ``max_ts_length``;
+* steps: the wrapper's history cap keeps only the most recent ``max_steps`` steps. Each kept
+  step takes one of U2's 768 positions, which the observation rows and the text tokens share,
+  so the cap is small (default 128, leaving 640 positions for the text) and must not exceed
+  the model's ``max_ts_length``. This is not what PR #21 does: its Intern-S2-397B encoder reads
+  up to ``ts_max_history`` (300,000) steps and pools them into patches, so it sees a long
+  series whole, while this cap drops all but the last ``max_steps`` steps of it. The dropped
+  steps are counted (``truncated_steps``) so a run can be checked for how much it lost;
 * channels: that linear encoder reads exactly ``ts_variates`` channels (10, PR #21's value). A
   narrower series gets zero channels, as PR #21's encoder pads a batch to its widest series; a
   wider one keeps its first ``ts_variates`` channels, as PRISM's variate cap does
@@ -23,10 +27,13 @@ A series is never skipped for its shape; it is fitted the way the PR #21 SciTS p
 * NaN and infinite values become zero, as PR #21's encoder makes them.
 
 ``adjusted`` counts the yielded rows whose series changed (``truncated``, ``channels_cut``,
-``nonfinite``). A row is skipped, and counted in ``skipped``, when the caption has no
-``Answer:`` delimiter or no answer text (``no_answer``), when the text is longer than
-``max_chars`` characters (``too_long_text``), when the text holds a reserved U2 marker
-(``marker``), or when the wrapper cannot decode the sample (``invalid``). A rank that reads
+``nonfinite``) and the total of steps the history cap dropped (``truncated_steps``); the U2
+stream logs these counters in each fingerprint entry. A row is skipped, and counted in
+``skipped``, when the caption has no ``Answer:`` delimiter or no answer text (``no_answer``),
+when the text is longer than ``max_chars`` characters (``too_long_text``), when the text holds
+a reserved U2 marker (``marker``), or when the wrapper cannot decode the sample (``invalid``).
+A row that still compiles over 768 positions is replaced in training by the next row of the
+stream (``Tulu3U2Stream.replace``, counted as ``over_positions``). A rank that reads
 ``max_consecutive_skips`` candidates in a row without a usable row, or ends a pass without one,
 raises ``ScitsStarvationError`` with its rank and skip counts instead of reading on forever.
 
@@ -72,7 +79,8 @@ OPTION_KEYS = frozenset(
         "max_consecutive_skips",
     }
 )
-DEFAULT_MAX_STEPS = 512
+# One U2 position per kept step: 128 leaves 640 of the 768 positions for the text tokens.
+DEFAULT_MAX_STEPS = 128
 DEFAULT_MAX_CHARS = 1200
 # model.ts_variates of u2_native_omnimodal (PR #21's 10): the linear encoder's input channels.
 DEFAULT_TS_VARIATES = 10
@@ -239,8 +247,10 @@ class ScitsU2Dataset(ModalityAwareWebDatasetWrapper):
                     resampled=resampled,
                     shuffle_buffer=shuffle_buffer,
                 )
-        # The wrapper's own history cap (PR #21 sets it to ts_max_history for Intern-S2-397B):
-        # transform_sample keeps the most recent max_steps steps.
+        # The wrapper's history cap: transform_sample keeps the most recent max_steps steps.
+        # PR #21 sets this cap to ts_max_history (300,000) for an encoder that pools a long
+        # history into patches; here every kept step is a U2 position, so the cap is far lower
+        # and drops most of a long series (counted as truncated_steps).
         self._ts_history_cap = max_steps
 
     def transform_sample(self, sample: dict[str, Any]) -> dict[str, Any] | None:
@@ -283,6 +293,7 @@ class ScitsU2Dataset(ModalityAwareWebDatasetWrapper):
         series, changes = fit_series(series, self.ts_variates)
         if stored_steps is not None and stored_steps > series.shape[0]:
             changes.append("truncated")
+            self.adjusted["truncated_steps"] += stored_steps - int(series.shape[0])
         self.adjusted.update(changes)
         return {
             "system": None,

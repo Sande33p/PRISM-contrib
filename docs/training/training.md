@@ -111,7 +111,10 @@ process must run alone, in which case it simulates the reference ranks in turn o
 The arm outputs go under the run's own output directory (`hydra.run.dir`, which the Aurora
 launchers set to `--output-dir`), never under the working directory: with no `output_dir`
 they go there directly, a relative `output_dir` is placed under it and an absolute one is
-used as is. Checkpoints go to `<output_dir>/checkpoints/step-NNNNNN` on a shared filesystem:
+used as is. In a multi-process run rank 0's directory is used by every rank: without a pinned
+`hydra.run.dir` each rank's Hydra makes its own time-stamped directory, so the others take rank
+0's (and log a warning) rather than splitting one run's files. Checkpoints go to
+`<output_dir>/checkpoints/step-NNNNNN` on a shared filesystem:
 rank 0 writes `state.pt` and `meta.json`, every rank writes its own `trace_rank<r>.json`, and
 a resume verifies the identity, config, plan and manifest digests and every rank's trace.
 

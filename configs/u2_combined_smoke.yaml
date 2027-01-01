@@ -11,8 +11,12 @@
 # file holds no path. The manifest digest is a placeholder that makes the run refuse to start
 # until the frozen split manifest is pinned.
 #
-# max_dna_length 128: the two DNA spans take 256 of U2's 768 positions (the KEGG stream
-# refuses 2 * max_dna_length >= 768). The caps below are small so that one row fits.
+# Position budget: U2 compiles each example into at most 768 positions, shared by the
+# observation rows and the text tokens. max_dna_length 128: the two DNA spans take 256 (the KEGG
+# stream refuses 2 * max_dna_length >= 768); SciTS max_steps 128 keeps 128 steps, one position
+# each; ALM max_atoms 64. The character caps keep most rows within the rest; a row that still
+# compiles over 768 is replaced by the next row of its stream and counted as rejected
+# (over_positions) in its stream trace.
 # KEGG uses answer_only, as in u2_kegg_smoke.yaml: with the reasoning every KEGG row read on
 # Aurora (1,159 rows, 2,023 to 5,249 characters) is over max_chars 1200, so the stream would
 # skip them all.
@@ -55,7 +59,7 @@ options:
     scits_qa:
       root: ${PRISM_SCITS_ROOT}
       subdir: text
-      max_steps: 128            # keeps the most recent 128 steps
+      max_steps: 128            # the most recent 128 steps (drops the rest of a long series)
       ts_variates: 10           # must equal model.ts_variates of u2_native_omnimodal
       max_chars: 1200
       resampled: false          # true draws shards without a fixed seed: no replay

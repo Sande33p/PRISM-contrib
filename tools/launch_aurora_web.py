@@ -45,6 +45,7 @@ from _launch_u2 import (  # noqa: E402
     u2_missing_assets,
     u2_rank_env_block,
     u2_required_asset_vars,
+    u2_webdataset_block,
 )
 
 
@@ -694,6 +695,21 @@ fi
               f"{ngpus} ranks per node")
     # Opt-in U2 settings each rank applies after the shared HF cache exports ("" if none).
     u2_rank_env = u2_rank_env_block(u2_pairs)
+    # Each node's rank 0 installs webdataset when the env lacks it. A U2 run never pip-installs
+    # into its shared venv: it applies its PYTHONPATH overlay and stops if webdataset is missing.
+    if is_u2:
+        webdataset_block = u2_webdataset_block(u2_pairs)
+    else:
+        webdataset_block = """# --- Install webdataset if missing (Rank 0 per node only, with sync) ---
+export WDS_MARKER="/tmp/webdataset_ready_${NODE_RANK}"
+if [ "$LOCAL_RANK" == "0" ]; then
+    python -c "import webdataset" >/dev/null 2>&1 || {
+        echo "Rank $RANK: Installing webdataset..."
+        pip install --quiet webdataset 2>/dev/null
+    }
+    touch "$WDS_MARKER"
+fi
+while [ ! -f "$WDS_MARKER" ]; do sleep 1; done"""
 
     # Resolve HF paths: --hf-home CLI > HF_HOME from .env > $HOME/.cache/huggingface
     if args.hf_home is not None:
@@ -1244,16 +1260,7 @@ if [ -f "$BUILD_INFO" ]; then
     fi
 fi
 
-# --- Install webdataset if missing (Rank 0 per node only, with sync) ---
-export WDS_MARKER="/tmp/webdataset_ready_${{NODE_RANK}}"
-if [ "$LOCAL_RANK" == "0" ]; then
-    python -c "import webdataset" >/dev/null 2>&1 || {{
-        echo "Rank $RANK: Installing webdataset..."
-        pip install --quiet webdataset 2>/dev/null
-    }}
-    touch "$WDS_MARKER"
-fi
-while [ ! -f "$WDS_MARKER" ]; do sleep 1; done
+{webdataset_block}
 
 export MASTER_ADDR="$MASTER_ADDR"
 export MASTER_PORT="$MASTER_PORT"

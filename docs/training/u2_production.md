@@ -92,8 +92,9 @@ system text, earlier turns are folded into the user text as `User:` / `Assistant
 and U2's own codec renders and tokenizes them. Rows are skipped when the autoregressive
 reader skips them for a reason other than OLMo token count (no or empty assistant turn,
 malformed message, crystal marker), and also when no user text is left, a reserved U2
-marker appears, or `max_chars` is exceeded. Overlong rows within `max_chars` still fail
-in U2's compile step.
+marker appears, or `max_chars` is exceeded. A row within `max_chars` that still compiles over
+U2's 768 positions does not stop the run: the trainer takes the next row of the same stream
+for that record (see "Position budget" below).
 
 The schedule plan still fixes windows, microbatches, lanes and augmentation seeds; the
 content of each planned `text_lm` slot is the next row of that reference rank's stream
@@ -101,9 +102,12 @@ content of each planned `text_lm` slot is the next row of that reference rank's 
 about content. Per rank, `u2_stream_rank<r>.jsonl` logs window, microbatch, lane, stream
 position, epoch, a content fingerprint and a running chain hash, so two arms can be
 compared by content. Lost compared with ID lookup: replay by ID and a check that two arms
-saw the same IDs. Resume restarts each stream deterministically from the logged count and
-needs that file from the same `trace_dir`. A stream that runs out starts a new epoch. The
-other text-route tasks still need `options.example_loader`.
+saw the same IDs. A fresh run starts every stream's file anew, whatever window a task first
+appears in (in a multi-task plan most tasks first appear after window 0). A resume at window
+W restarts each stream deterministically from its file in the same `trace_dir`: the entries
+before W must serve exactly the plan's records of that stream and rank before W, and a missing
+file is accepted only when the plan gives that rank no such record. A stream that runs out
+starts a new epoch. The other text-route tasks still need `options.example_loader`.
 
 ### Modality rows (ALM core, SciTS QA, KEGG QA) for the arm trainer
 
@@ -132,7 +136,7 @@ options:
     scits_qa:
       root: <dir>                  # holds <subdir>/ with the .tar shards (or a shards/ dir)
       subdir: text
-      max_steps: 512               # keeps the most recent steps; at most model.max_ts_length
+      max_steps: 128               # default; the most recent 128 steps, one U2 position each
       ts_variates: 10              # = model.ts_variates: pads narrower series with zero channels,
                                    # keeps the first 10 of wider ones; null keeps the stored ones
       max_chars: 1200
@@ -156,11 +160,16 @@ SciTS that matches where the autoregressive path puts them (before the user text
 both DNA spans (reference, then variant) first. Skipped rows (over a cap, a reserved U2
 marker, malformed, no answer) are counted per reason; the counts are in each fingerprint entry
 (`skipped`) and in `stream.skip_counts()`. The caps are heuristics standing in for U2's
-768-position limit, which counts the observation rows too; the exact check stays in U2's
-compile step. SciTS skips no row for its length or channel count, as PR #21 does: it keeps
-the most recent `max_steps` steps and pads or cuts channels to `ts_variates`, and counts each
-change as `adjusted`. A SciTS rank that finds no usable row stops with `ScitsStarvationError`
-instead of looping. KEGG reasoning is long: with it, every KEGG row read on Aurora (1,159 rows) was
+768-position limit (see "Position budget" below). SciTS skips no row for its length or channel
+count: it keeps only the most recent `max_steps` steps and pads or cuts channels to
+`ts_variates`. That is not what PR #21 does for a long series: its Intern-S2-397B encoder
+reads up to `ts_max_history` (300,000) steps and pools them into patches, while here every
+kept step is one of U2's 768 positions, so `max_steps` (default 128) drops most of a long
+series. Each change is counted in `adjusted` (`truncated`, `channels_cut`, `nonfinite`), with
+the total of dropped steps as `truncated_steps`; the counts are in each fingerprint entry
+(`adjusted`) and in `stream.adjusted_counts()`, so a run shows how much of its series it lost.
+A SciTS rank that finds no usable row stops with `ScitsStarvationError` instead of looping.
+KEGG reasoning is long: with it, every KEGG row read on Aurora (1,159 rows) was
 2,023 to 5,249 characters, so `reasoning_answer` skips them all under the 1,200-character cap
 the smokes use (and under 2,000). Both smokes use `answer_only`; check the skip counts.
 
@@ -170,7 +179,22 @@ generates them), so the row is `<reasoning>`, a blank line and `Answer: X`, with
 
 Fingerprints: per rank and task, `u2_stream_<task>_rank<r>.jsonl` logs window, microbatch,
 lane, position, epoch, a hash of the text plus the bytes of every modality tensor, a running
-chain hash and the skip count. Two arms can be compared by content, not by ID.
+chain hash and the skip count (plus the `adjusted` counters of SciTS and the running
+`rejected` counts once a row was replaced). Two arms can be compared by content, not by ID.
+
+Position budget: U2 compiles one example into at most 768 positions, and the observation rows
+and the text tokens share them. The observation rows are one per kept SciTS step (at most
+`max_steps`), `2 * max_dna_length` for KEGG and the crystal's rows for ALM (at most
+`max_atoms`); the text is the rendered prompt plus about twice the answer (U2 lays the answer
+out as a noisy copy, padded to its block size, and a clean copy). The character caps only
+bound the text roughly. A row whose compiled example is still over 768 positions is not an
+error: the adapter rejects it, the trainer takes the next row of the same stream for the same
+planned record (its slot, example ID and augmentation seed are unchanged), and the stream
+counts it as `rejected` `over_positions`. Both rows keep an entry in the stream's file (the
+second one's `replaces` holds the first one's fingerprint), so a resume replays the same rows,
+and `stream.skip_counts()` includes the rejections. A microbatch that rejects 64 rows stops
+the run: the caps let through rows that do not fit. Rows looked up by example ID have no next
+row, so an overlong one stops the run with the compile error.
 
 Lost compared with ID lookup: replay by ID and a check that two arms saw the same IDs. ALM
 keeps the native shard order, so its rank streams are rank-ordered and repeatable. SciTS repeats
@@ -243,7 +267,10 @@ the launcher sets to `--output-dir`), not under the job's working directory:
 `run_manifest.json`, `schedule_plan.json`, `train_log.jsonl`, `perf.jsonl`,
 `checkpoints/step-NNNNNN/` and `stream_trace/`. A relative `output_dir` in the run config is
 placed under that directory; an absolute one is used as is. A stream resume reads
-`stream_trace/` from the same place, so resubmit with the same `--output-dir`.
+`stream_trace/` from the same place, so resubmit with the same `--output-dir`. Every rank
+writes to rank 0's directory: the launchers pin `hydra.run.dir` for every design (U2 included),
+and a run started without that pin, where each rank's Hydra would make its own time-stamped
+directory, still keeps one directory (ranks whose own one differs log a warning).
 
 Each window of `train_log.jsonl` carries `objective`, `grad_norm` (the total norm before
 clipping, of the cross-rank mean gradient of that objective), `clip_coef` (the factor clipping
@@ -290,7 +317,12 @@ DAOS launchers both do this; runs of other backends get no such lines.
 | Variable | Effect in each rank |
 |---|---|
 | `PRISM_U2_HF_HUB_CACHE` | sets `HF_HUB_CACHE` and `TRANSFORMERS_CACHE` (transformers 4.x reads `TRANSFORMERS_CACHE` first) to that hub cache |
-| `PRISM_U2_PYTHONPATH` | goes in front of `PYTHONPATH`, after the venv activation and module loads, for a package overlay on top of the shared venv |
+| `PRISM_U2_PYTHONPATH` | goes in front of `PYTHONPATH` (once, unless it is already first) for a package overlay on top of the shared venv: at job level, then in each rank after the venv activation and before its webdataset check, and again after the cache exports |
+
+A U2 run never pip-installs into its shared venv. Where the web launcher installs a missing
+webdataset for other runs, every rank of a U2 run checks that webdataset imports (from the venv
+or the overlay) and stops with an error naming the rank otherwise. The DAOS launcher installs
+nothing; its dependency check runs after the overlay. Scripts of other backends are unchanged.
 
 Without `PRISM_U2_HF_HUB_CACHE`, every rank sets `TRANSFORMERS_CACHE` and `HF_HUB_CACHE`,
 whatever the job exported before: to `--shared-hf-home` (or `SHARED_HF_HOME` from `.env`)
