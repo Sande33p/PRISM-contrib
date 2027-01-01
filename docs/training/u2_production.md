@@ -73,18 +73,64 @@ partition. Build that manifest once with `tools/build_split_manifest.py` (see
 
 ### Tulu 3 text rows for the arm trainer
 
-The `text_lm` task can read the same parquet rows as the autoregressive path, with no new
-on-disk format and no per-example IDs. Set, in the `u2_train` options:
+**Role (decided).** On the U2 runs Tulu 3 (`text_lm`) is a training task, and it is the
+language-only part of the mixture: its rows are text with no observation and no features. Both
+run configs train on it: regime `joint_6task_tulu3` with `text_route_only` plans the preset
+`u2_text_route_tulu3`, text 0.10 (`text_lm`) and 0.30 each for `alm_core`, `scits_qa` and
+`kegg_qa`, which is the Tulu share of PR #21's main regime. The split manifest holds `text_lm` as
+a training-only task, and the U2 path runs no validation pass (`eval_every` is a matched budget
+field that the shared trainer does not act on), so nothing on it reads the Tulu rows the eval
+hash keeps out of training (1%).
+
+This differs from the OLMo single-task and two-task runs, where Tulu 3 is not in the training
+mixture and is staged only for a periodic text-loss validation. The U2 runs train on it, one
+planned microbatch in ten, as the PR #21 reference does.
+
+**What a Tulu row trains: nothing, while the U2 backbone is frozen.** Only the projectors (and
+any unfrozen encoder) train, and they act on observation rows only. A Tulu row has none, so no
+trainable tensor is in the graph of its loss. U2's v1 forward still builds a graph for it through
+a throwaway zero head (`_unused_head` in `src/backends/u2_adapter.py`), so a Tulu microbatch
+costs a full U2 forward and backward like any other, and its gradient ends in that unregistered
+head. `tests/test_u2_text_lm_role.py` pins this: two runs whose Tulu rows differ in every token
+train identical tensors. What Tulu does change:
+
+- All four tasks share one reduction component, `text`, so a Tulu microbatch adds its supervised
+  weight to the window's denominator. The modality gradient of that window is scaled by
+  `C_mod / (C_mod + C_tulu)`, the supervised weights of its modality and Tulu microbatches. A
+  window clipped at `grad_clip` 1.0 loses that scale again; an unclipped one gets less weight in
+  AdamW's running averages.
+- Its loss is part of the logged `objective` (the log has no per-task loss). With nothing
+  trainable on its path, that part does not move in expectation during the run.
+- A window whose every microbatch is Tulu would step AdamW on zero gradients (momentum and weight
+  decay only). In the production plans (seeds 42, 43 and 44; 5000 windows of 4 microbatches) no
+  window is all Tulu, about 10% of the microbatches are Tulu, and 34.5% to 34.7% of the windows
+  hold at least one. The combined smoke (seed 42) had 5 Tulu microbatches out of 20 (30 rows),
+  one each in windows 0, 3, 4, 6 and 9.
+
+So with a frozen backbone Tulu keeps the U2 schedule matched to the other arms and adds a fixed
+text term to the objective, but it cannot teach U2 anything or guard against forgetting: U2's
+answer to a language-only prompt cannot change during training. For the same reason the OLMo
+runs' periodic Tulu text loss has no U2 counterpart (it would read the same value at every
+step). For Tulu to train anything, the run needs a trainable tensor on the text path, and none
+exists today.
+
+The `text_lm` task reads the same parquet rows as the autoregressive path, with no new on-disk
+format and no per-example IDs. Set, in the `u2_train` options:
 
 ```yaml
 options:
   text_stream:
     root: <PRISM_TULU3_ROOT>     # optional; defaults to the PRISM_TULU3_ROOT variable
-    tasks: [text_lm]             # default
-    eval_fraction: 0.01          # same hash split as the autoregressive reader
-    max_chars: 2500              # optional, conservative stand-in for the 768-position cap
+    tasks: [text_lm]             # the only value: this stream serves the text task alone
+    eval_fraction: 0.01          # must be the split manifest's (TULU3_EVAL_FRACTION)
+    max_chars: 1500              # optional, conservative stand-in for the 768-position cap
     trace_dir: <dir>             # optional; default <output_dir>/stream_trace
 ```
+
+The stream serves only the manifest's training rows of `text_lm`. It refuses other `tasks`, a
+`split` other than `train` and another `eval_fraction` at startup: with another fraction its rows
+would differ from the manifest's training rows, and a smaller one, or the `eval` side, would train
+on rows the manifest keeps out of training.
 
 `src/data/tulu3_u2_stream.py` subclasses `Tulu3ParquetDataset`: same shard selection, same
 rank and worker striding, same eval split, same row order. It yields `{system, user,
@@ -108,7 +154,18 @@ appears in (in a multi-task plan most tasks first appear after window 0). A resu
 W restarts each stream deterministically from its file in the same `trace_dir`: the entries
 before W must serve exactly the plan's records of that stream and rank before W, and a missing
 file is accepted only when the plan gives that rank no such record. A stream that runs out
-starts a new epoch. The other text-route tasks still need `options.example_loader`.
+starts a new epoch. The other text-route tasks come from `options.native_streams` (below) or
+`options.example_loader`.
+
+**Known and decided: ALM core and KEGG train on rows the manifest moved out of train.** The
+ALM core and KEGG streams read their native train files, not the manifest's IDs, so they also
+serve the training rows that the split manifest moved out of train because they share a group
+with a held-out row (correction `parent_overlap_with_heldout`: the same crystal for ALM core,
+the same variant for KEGG). In the manifest built for the combined smoke that is 4,550 ALM core
+and 460 KEGG training rows. This is deliberate for now: those rows stay in training, so held-out
+scores on the overlapping groups are not clean. The SciTS stream reads its train shards the
+same way (84 rows moved for `fingerprint_overlap_with_heldout`); that case is not part of this
+decision.
 
 ### Modality rows (ALM core, SciTS QA, KEGG QA) for the arm trainer
 

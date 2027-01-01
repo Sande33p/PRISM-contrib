@@ -29,6 +29,12 @@ the trainer replaces a row that fails it by the stream's next row, see ``replace
 ``Tulu3U2Stream`` serves one example per planned record for the arm workflow, without
 looking at the record's example ID, and logs a content fingerprint per example in a
 per-rank file so two arms can be compared by content.
+
+On the U2 path Tulu 3 is a training task and the language-only part of the mixture: its rows
+carry no observation and no features. ``stream_from_options``, which builds the stream the
+trainers use, therefore serves only ``text_lm`` records and only rows the frozen split manifest
+holds as training rows: the ``train`` side of the eval hash, at the manifest's fraction
+(``TULU3_EVAL_FRACTION``).
 """
 
 from __future__ import annotations
@@ -37,11 +43,12 @@ import hashlib
 import json
 import os
 from collections import Counter
-from collections.abc import Iterator, Mapping
+from collections.abc import Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 from src.data.omnimodal_builder import Tulu3ParquetDataset, _worker_partition
+from src.data.split_resolvers import TULU3_EVAL_FRACTION
 from src.data.tulu3 import assign_tulu3_split, encode_tulu3_sft
 
 TEXT_TASK = "text_lm"
@@ -400,7 +407,15 @@ class Tulu3U2Stream:
 
 
 def stream_from_options(options: Mapping[str, Any], config: Any) -> Tulu3U2Stream:
-    """Build the stream from ``options.text_stream`` and the workflow config."""
+    """Build the trainer's stream from ``options.text_stream`` and the workflow config.
+
+    The stream serves the language-only training task ``text_lm`` and only rows the split
+    manifest holds as training rows, so ``tasks`` must be ``[text_lm]``, ``split`` must be
+    ``train`` and ``eval_fraction`` must be the manifest's ``TULU3_EVAL_FRACTION``; each may be
+    left out. Another value is refused: it would put Tulu rows in a modality task's slots, or
+    serve rows other than the manifest's training rows (a smaller fraction, or the ``eval``
+    side, serves rows the manifest keeps out of training).
+    """
     if not isinstance(options, Mapping):
         raise ValueError("options['text_stream'] must be a mapping")
     unknown = sorted(set(options) - _OPTION_KEYS)
@@ -410,12 +425,30 @@ def stream_from_options(options: Mapping[str, Any], config: Any) -> Tulu3U2Strea
     if not root:
         raise ValueError("text_stream.root (or PRISM_TULU3_ROOT) is required")
     tasks = options.get("tasks", [TEXT_TASK])
+    if not isinstance(tasks, Sequence) or isinstance(tasks, str) or list(tasks) != [TEXT_TASK]:
+        raise ValueError(
+            f"text_stream.tasks must be [{TEXT_TASK!r}], got {tasks!r}: Tulu 3 rows are language "
+            "only, so this stream serves the text task and no modality task"
+        )
+    split = options.get("split", "train")
+    if split != "train":
+        raise ValueError(
+            f"text_stream.split must be 'train', got {split!r}: Tulu 3 is a training task on "
+            "this path, and its held-out rows stay out of training"
+        )
+    eval_fraction = options.get("eval_fraction", TULU3_EVAL_FRACTION)
+    if eval_fraction != TULU3_EVAL_FRACTION:
+        raise ValueError(
+            f"text_stream.eval_fraction must be {TULU3_EVAL_FRACTION} (the split manifest's "
+            f"fraction), got {eval_fraction!r}: with another fraction the stream's rows differ "
+            "from the manifest's training rows"
+        )
     return Tulu3U2Stream(
         root=root,
         ranks=config.ranks,
         trace_dir=options.get("trace_dir") or Path(config.output_dir) / "stream_trace",
-        tasks=tuple(tasks),
-        split=options.get("split", "train"),
-        eval_fraction=options.get("eval_fraction", 0.01),
+        tasks=(TEXT_TASK,),
+        split="train",
+        eval_fraction=TULU3_EVAL_FRACTION,
         max_chars=options.get("max_chars"),
     )
