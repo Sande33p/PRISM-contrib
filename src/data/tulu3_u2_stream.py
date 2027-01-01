@@ -98,6 +98,50 @@ def fingerprint(example: Mapping[str, Any]) -> str:
     return hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
 
 
+_ENTRY_INTS = ("window", "microbatch", "lane", "position")
+_ENTRY_TEXTS = ("fingerprint", "chain")
+
+
+def _read_entries(path: Path, where: str) -> list[dict[str, Any]]:
+    """Return the entries of a stream file; ``where`` starts the error message.
+
+    A last line with no newline that is not an entry is a write a crash cut short, so it is
+    dropped. Any other line that is not an entry raises ``ValueError``.
+    """
+    text = path.read_text(encoding="utf-8")
+    lines = text.splitlines()
+    entries = []
+    for number, line in enumerate(lines, start=1):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            entry = None
+        if not (
+            isinstance(entry, dict)
+            and all(type(entry.get(key)) is int for key in _ENTRY_INTS)
+            and all(isinstance(entry.get(key), str) for key in _ENTRY_TEXTS)
+        ):
+            if number == len(lines) and not text.endswith("\n"):
+                break
+            raise ValueError(f"{where} line {number} is not a stream entry")
+        entries.append(entry)
+    return entries
+
+
+def _write_whole(path: Path, text: str) -> None:
+    """Replace ``path`` by ``text`` in one step: a crash or a reader sees the old or new file."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
 class Tulu3U2Dataset(Tulu3ParquetDataset):
     """The native Tulu 3 reader, yielding U2 strings in the same row order."""
 
@@ -156,22 +200,27 @@ class Tulu3U2Stream:
 
     The plan still fixes the schedule (windows, microbatches, lanes, augmentation seeds);
     the content comes from the stream, in order, one stream per reference rank (the rank
-    of a record is ``lane % ranks``). The record's example ID is carried through unchanged
-    so the plan and the trace still line up, and it says nothing about the content: the
-    per-rank file ``u2_stream_rank<r>.jsonl`` in ``trace_dir`` holds, per consumed example,
-    its window, microbatch, lane, stream position, epoch and content fingerprint, plus a
-    chained hash of the fingerprints so far.
+    of a record is ``lane % ranks``, which needs one lane per rank: see :func:`check_layout`).
+    The record's example ID is carried through unchanged so the plan and the trace still line
+    up, and it says nothing about the content: the per-rank file ``u2_stream_rank<r>.jsonl``
+    in ``trace_dir`` holds, per consumed example, its window, microbatch, lane, stream
+    position, epoch and content fingerprint, plus a chained hash of the fingerprints so far.
 
     Fresh run or resume follows the run's start window, which the trainer gives to
     :meth:`begin` with the plan before the first load (``0`` for a fresh run, the checkpoint's
     window for a resume), not the window of a rank's first record: in a multi-task plan a task
     may first appear after window 0. On a fresh run the first load of a rank starts a new file
-    (an older one is truncated). On a resume at window ``W`` the first load of a rank reads the
-    file, drops the entries from ``W`` on, checks that the kept entries serve exactly the plan's
-    records of this stream and rank before ``W``, and skips as many rows as they consumed. A
-    missing file is refused unless the plan gives that rank no record of this stream before
-    ``W``. Without :meth:`begin` (a caller other than the trainer) the window of a rank's first
-    record stands in for the start window. A stream that runs out starts again (epoch + 1).
+    (an older one is truncated). On a resume at window ``W``, :meth:`begin` checks the file of
+    every rank that the plan gives a record of this stream before ``W``, before any row is read:
+    also a rank this process never loads and a rank with no record from ``W`` on. The entries
+    before ``W`` must come first, at stream positions 1, 2, ... with an unbroken chain hash, and
+    serve exactly the plan's records of this stream and rank before ``W``; a missing file is
+    refused. A last line cut short by a crash is dropped (it was written after the checkpoint
+    the run resumes from). The first load of a rank then reads its file again, rewrites it with
+    the kept entries (in one step: a crash leaves the old file or the new one) and skips as
+    many rows as they consumed. Without :meth:`begin` (a caller other than the trainer) the
+    window of a rank's first record stands in for the start window and the rank's file is
+    checked at that load. A stream that runs out starts again (epoch + 1).
 
     A row the caller cannot use (for example a compiled example over U2's 768 positions) is
     replaced through :meth:`replace` by the next row of the same rank stream. Both rows keep
@@ -222,15 +271,28 @@ class Tulu3U2Stream:
     def begin(self, start_window: int, plan: Any = None) -> None:
         """Start the run at ``start_window`` (0: fresh, else a resume); see the class docstring.
 
-        ``plan`` is the run's schedule plan (anything with ``records``). Each rank re-reads its
-        file at its next load, so a later call (another segment of the same run) replays from
-        the file instead of trusting rows a stopped segment may have consumed.
+        ``plan`` is the run's schedule plan (anything with ``records``). With a plan, a resume
+        checks every rank's file now and raises one ``ValueError`` that lists each rank whose
+        file cannot resume. Every process of a run reads the same files, so every rank reaches
+        the same verdict. Each rank re-reads its file at its next load, so a later call (another
+        segment of the same run) replays from the file instead of trusting rows a stopped
+        segment may have consumed.
         """
         if type(start_window) is not int or start_window < 0:
             raise ValueError(f"start_window must be a nonnegative integer, got {start_window!r}")
         self._reset()
         self._start_window = start_window
         self._planned = None if plan is None else self._slots_before(plan, start_window)
+        if self._planned is None:
+            return
+        problems = []
+        for rank in range(self.ranks):
+            try:
+                self._kept(rank, start_window, self._path(rank))
+            except ValueError as exc:
+                problems.append(str(exc))
+        if problems:
+            raise ValueError("; ".join(problems))
 
     def _slots_before(self, plan: Any, window: int) -> dict[int, set[tuple[int, int, int]]]:
         """Return per rank the ``(window, microbatch, lane)`` of this stream's records before."""
@@ -285,29 +347,40 @@ class Tulu3U2Stream:
             self._state[rank]["chain"] = kept[-1]["chain"]
             self._state[rank]["rejected"].update(kept[-1].get("rejected", {}))
         text = "".join(json.dumps(entry, sort_keys=True) + "\n" for entry in kept)
-        path.write_text(text, encoding="utf-8")
+        _write_whole(path, text)
 
     def _kept(self, rank: int, start: int, path: Path) -> list[dict[str, Any]]:
-        """Return the entries of ``path`` a run that starts at window ``start`` keeps."""
+        """Return the entries of ``path`` a run that starts at window ``start`` keeps.
+
+        Raises ``ValueError`` when the file cannot resume the rank: it is missing, a line other
+        than a cut-short last one is not an entry, the entries before ``start`` do not come
+        first at positions 1, 2, ... with an unbroken chain hash, or (with a plan) they do not
+        serve exactly the plan's records of this stream and rank before ``start``.
+        """
         planned = None if self._planned is None else self._planned[rank]
         if start == 0 or planned == set():
             # A fresh run, or a resume before this rank's first record of this stream: a new
             # file (an older one cannot belong to this run).
             return []
+        where = f"cannot resume rank {rank} at window {start}: {path.name}"
         if not path.exists():
-            raise ValueError(f"cannot resume rank {rank} at window {start}: {path.name} is missing")
-        kept: list[dict[str, Any]] = []
-        for line in path.read_text(encoding="utf-8").splitlines():
-            entry = json.loads(line)
-            if entry["window"] < start:
-                kept.append(entry)
+            raise ValueError(f"{where} is missing")
+        kept = [entry for entry in _read_entries(path, where) if entry["window"] < start]
+        chain = ""
+        for position, entry in enumerate(kept, start=1):
+            chain = hashlib.sha256((chain + entry["fingerprint"]).encode()).hexdigest()[:32]
+            if entry["position"] != position or entry["chain"] != chain:
+                raise ValueError(
+                    f"{where} breaks at stream position {position}: an entry before that "
+                    "window is missing, out of order or changed"
+                )
         if planned is not None:
             served = {(entry["window"], entry["microbatch"], entry["lane"]) for entry in kept}
             if served != planned:
                 raise ValueError(
-                    f"cannot resume rank {rank} at window {start}: {path.name} lacks "
-                    f"{len(planned - served)} of the plan's {len(planned)} records of this "
-                    f"stream and rank before that window and holds {len(served - planned)} others"
+                    f"{where} lacks {len(planned - served)} of the plan's {len(planned)} records "
+                    f"of this stream and rank before that window and holds "
+                    f"{len(served - planned)} others"
                 )
         return kept
 
@@ -330,7 +403,8 @@ class Tulu3U2Stream:
 
         ``reason`` is the rejection's tag (``over_positions``: the compiled example is over
         the backend's position budget) and is counted like a skip; see the class docstring.
-        The rejected row must be the last one this rank served.
+        The rejected row must be the last one this rank served: with one lane per rank (see
+        :func:`check_layout`) a rank stream serves one lane per microbatch, so it always is.
         """
         if not isinstance(reason, str) or not reason or reason != reason.strip():
             raise ValueError(f"reason must be a trimmed nonempty string, got {reason!r}")
@@ -399,10 +473,32 @@ class Tulu3U2Stream:
         }
 
 
+def check_layout(config: Any) -> None:
+    """Refuse a ``per_rank_batch`` other than 1: the rank streams need one lane per rank.
+
+    A stream serves lane ``L`` of a microbatch from the rank stream ``L % ranks``, which is the
+    rank that trains the lane only when every rank holds one lane. With more, a rank holds a run
+    of lanes (``contiguous_reshard``), so lanes of one rank stream sit on two processes, which
+    would read the same rows and write one trace file (``per_rank_batch`` 2 on six ranks puts
+    lanes 0 and 6, both of rank stream 0, on ranks 0 and 3). Above ``ranks`` lanes per rank, one
+    rank also holds two lanes of one rank stream, and ``replace`` cannot take back the earlier
+    row.
+    """
+    batch = getattr(config, "per_rank_batch", 1)
+    if batch != 1:
+        raise ValueError(
+            f"per_rank_batch is {batch!r}, but the U2 data streams (text_stream, native_streams) "
+            "need per_rank_batch 1: they serve lane L from the rank stream L % ranks, which is "
+            "the rank that trains it only with one lane per rank; with more, two processes "
+            "would read the same rows and write one trace file"
+        )
+
+
 def stream_from_options(options: Mapping[str, Any], config: Any) -> Tulu3U2Stream:
     """Build the stream from ``options.text_stream`` and the workflow config."""
     if not isinstance(options, Mapping):
         raise ValueError("options['text_stream'] must be a mapping")
+    check_layout(config)
     unknown = sorted(set(options) - _OPTION_KEYS)
     if unknown:
         raise ValueError(f"unknown text_stream options: {unknown}")

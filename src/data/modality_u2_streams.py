@@ -26,7 +26,7 @@ from pathlib import Path
 from typing import Any
 
 import torch
-from src.data.tulu3_u2_stream import Tulu3U2Stream
+from src.data.tulu3_u2_stream import Tulu3U2Stream, check_layout
 
 FINGERPRINT_FILE = "u2_stream_{task}_rank{rank}.jsonl"
 NATIVE_TASKS = ("alm_core", "scits_qa", "kegg_qa")
@@ -212,9 +212,19 @@ class CombinedStream:
         return list({id(s): s for s in self._by_task.values()}.values())
 
     def begin(self, start_window: int, plan: Any = None) -> None:
-        """Pass the run's start window and plan to every stream (see ``Tulu3U2Stream``)."""
+        """Pass the run's start window and plan to every stream (see ``Tulu3U2Stream``).
+
+        Every stream checks its files even when an earlier one fails; one ``ValueError`` lists
+        the problems of all of them.
+        """
+        problems = []
         for stream in self._streams():
-            stream.begin(start_window, plan)
+            try:
+                stream.begin(start_window, plan)
+            except ValueError as exc:
+                problems.append(str(exc))
+        if problems:
+            raise ValueError("; ".join(problems))
 
     def load(self, record: Any) -> dict[str, Any]:
         return self._by_task[record.source].load(record)  # type: ignore[no-any-return]
@@ -280,5 +290,6 @@ def stream_from_options(options: Mapping[str, Any], config: Any) -> CombinedStre
     """Build the streams from ``options.native_streams`` (a mapping task -> its options)."""
     if not isinstance(options, Mapping) or not options:
         raise ValueError("options['native_streams'] must be a nonempty mapping")
+    check_layout(config)
     streams = [build_task_stream(str(task), entry, config) for task, entry in options.items()]
     return CombinedStream(streams)

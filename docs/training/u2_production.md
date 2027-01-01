@@ -195,7 +195,13 @@ counts it as `rejected` `over_positions`. Both rows keep an entry in the stream'
 second one's `replaces` holds the first one's fingerprint), so a resume replays the same rows,
 and `stream.skip_counts()` includes the rejections. A microbatch that rejects 64 rows stops
 the run: the caps let through rows that do not fit. Rows looked up by example ID have no next
-row, so an overlong one stops the run with the compile error.
+row, so an overlong one stops the run with the compile error. The streams serve lane L from
+the rank stream `L % ranks`, which is the rank that trains the lane only with one lane per rank,
+so a run with `text_stream` or `native_streams` and `per_rank_batch` other than 1 is refused at
+startup. With `per_rank_batch` 2 on six ranks, lanes 0 and 6 share rank stream 0 but train on
+ranks 0 and 3, so two processes would read the same rows and write one stream file; with more
+lanes per rank than ranks, one rank would hold two lanes of one rank stream and could not
+replace the earlier row.
 
 Lost compared with ID lookup: replay by ID and a check that two arms saw the same IDs. ALM
 keeps the native shard order, so its rank streams are rank-ordered and repeatable. SciTS repeats
@@ -244,9 +250,10 @@ needs the approvals listed at the end of this document.
 ### Run config for every production design
 
 The Route A trainer needs `+u2_train.config=<yaml>`. The family's `common_overrides` pass
-`configs/u2_production_train.yaml` to the text-route, Intern-S2, six-task and smoke designs; the
-KEGG and combined smokes override it with their own file. A test composes each design's dry-run
-train command and builds its run config, so a design that the trainer would refuse fails there.
+`configs/u2_production_train.yaml` to the text-route, six-task and smoke designs; the Intern-S2
+variant and the KEGG and combined smokes override it with their own file. A test composes each
+design's dry-run train command and builds its run config, so a design that the trainer would
+refuse fails there.
 `configs/u2_production.yaml` is the `tools/train_arm.py` form of the same budget: `src/train.py`
 refuses its `options.device` and `options.backend_options` (the device comes from the launch, the
 backend options from `model.backend_options`).
@@ -255,6 +262,19 @@ backend options from `model.backend_options`).
 `joint_6task_tulu3` with `text_route_only`, the stream options of the combined smoke (the same caps,
 SciTS `ts_variates` 10 and `resampled: false`, and KEGG `answer_only`; a test keeps the two files
 equal) and the manifest placeholder that refuses to start. It sets no seed.
+
+`configs/u2_production_train_intern_s2.yaml`, the run config of
+`PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2`, is that file with two SciTS settings changed, as PR #21
+feeds the Intern-S2-397B encoder: `ts_variates: null` (each series keeps its stored channels; the
+encoder takes any count, and `model.ts_variates` 10 only sizes its token-count probe) and
+`max_steps: 300000` (PR #21's `ts_max_history`, the encoder's own history cap). A test keeps every
+other field equal to the production file, so the matched budget is the same. The longer history
+costs no extra U2 positions: the encoder's patch stride grows with the series (a 250th of its
+length above 500 steps), so it emits about 250 rows for any longer series and about half the
+steps for a shorter one, and PRISM keeps at most `min(tokens_per_instance(), max_ts_length)`,
+249 with `max_ts_length` 512. That count comes from replaying the encoder's chunk and patch
+arithmetic, not from a run; check `tokens_per_instance()` in the intern-s2 venv before the
+first run.
 
 The Hydra settings of the run and the run config meet in one rule
 (`HYDRA_FIELDS` in `src/training/backend_train.py`): a field the run config leaves out takes the
@@ -286,7 +306,7 @@ encoder's slot size matches it.
 
 ### Combined smoke run
 
-`PRISM-U2-PRODUCTION-COMBINED-SMOKE` (1 node, six ranks, 30 minutes, 10 steps, save 5, eval
+`PRISM-U2-PRODUCTION-COMBINED-SMOKE` (1 node, six ranks, one hour, 10 steps, save 5, eval
 10) runs the four text-route tasks of the preset `u2_text_route_tulu3` together: `text_lm`
 (Tulu text), `alm_core` (with the Orb cache), `scits_qa` and `kegg_qa`. Its stream options are
 in `configs/u2_combined_smoke.yaml`, with small caps, `max_dna_length` 128 and KEGG
@@ -295,7 +315,12 @@ in `configs/u2_combined_smoke.yaml`, with small caps, `max_dna_length` 128 and K
 `PRISM_U2_*` variables it reads `PRISM_TULU3_ROOT`, `PRISM_ALM_ROOT`, `PRISM_ALM_ORB_CACHE`,
 `PRISM_SCITS_ROOT`, `PRISM_KEGG_ROOT` and `PRISM_KEGG_DNA_TOKENIZER` from the job environment
 (the ALM and SciTS streams expand `${VAR}` in their paths like the KEGG stream does). The
-manifest digest in the config is a placeholder until the frozen split manifest is pinned.
+manifest digest in the config is a placeholder until the frozen split manifest is pinned. The
+first combined smoke on Aurora spent about 19 minutes before its first window (model, manifest
+and plan load) and about 15 seconds per window, 22 to 27 minutes in all, so the design asks for
+one hour rather than 30 minutes. Launch it through the design: `configs/u2_combined_smoke.yaml`
+with the model group alone is refused at startup, as the default training group disagrees with
+its budget (the same holds for `configs/u2_kegg_smoke.yaml`).
 
 ### Where a run writes, and what to watch
 
@@ -444,6 +469,16 @@ roots: the streams resume from `stream_trace/` in that directory. `--resume-weig
 (`training.resume_weights_only`) is refused on this path, and `training.u2.resume_verify` must stay
 true.
 
+Before any row is read, each rank checks every stream file the resume needs: one per task and
+rank that the plan gives a record before the resume window, also a task with no record after it
+(which the run would never read again). Each file must exist, its entries before that window
+must come first, at stream positions 1, 2, ... with an unbroken chain hash, and they must serve
+exactly the plan's records of that task and rank before the window; a last line cut short by a
+crash is dropped. One error lists every file that fails. The ranks then agree in one all-reduce,
+so a refusal on any rank stops them all before the first window instead of leaving the others
+waiting in a collective. A stream file is rewritten with its kept entries in one step, so a
+crash during the resume leaves the old file or the new one.
+
 ## Steps that need approval
 
 Each of these needs the user's explicit go-ahead; none is done by the launcher
@@ -465,14 +500,12 @@ in dry-run mode:
   that most rows fit U2's 768 positions (a row that does not is replaced by the next row of its
   stream). Revisit them (both files together) from the smoke's skip and `rejected` counts and the
   SciTS `adjusted` counts.
-- The Intern-S2 variant uses the same run config, so its SciTS rows also carry 10 channels
-  (`ts_variates` 10), while the model group's comment asks for `ts_variates: null` with that
-  encoder (PR #21 passes it the stored channels). It needs its own run config before it runs.
 - The rows and features store of the `tools/train_arm.py` path (`options.example_store`) has no
   builder in the repository yet; the `training.u2.example_store.*` keys are not read and must
   stay null.
 - With `model.freeze_encoders=false` the library encoders train at `learning_rate`, the shared
-  trainer's rate for every group but the connector, not at `training.lr_vit` as the model
-  group's comment says. No production design unfreezes them.
+  trainer's rate for every group but the connector: this path does not read `training.lr_vit`
+  (the training group's value is unused), so the encoders have no rate of their own. No
+  production design unfreezes them.
 - `--tile-stride` is untested on Aurora; the default of 1 matches every other
   launcher.

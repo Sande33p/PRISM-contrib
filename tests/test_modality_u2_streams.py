@@ -854,6 +854,10 @@ def test_a_fresh_run_starts_every_stream_whatever_window_its_first_record_has(tm
     assert {path.name: path.read_text() for path in (tmp_path / "trace").iterdir()} == before
 
 
+def _texts(trace_dir):
+    return {path.name: path.read_text() for path in sorted(Path(trace_dir).iterdir())}
+
+
 def test_a_resume_allows_a_missing_trace_only_before_the_task_first_appears(tmp_path):
     plan = _plan_of(["alm_core", "alm_core", "scits_qa", "alm_core", "scits_qa"])
     straight = _two_tasks(tmp_path / "trace")
@@ -866,15 +870,16 @@ def test_a_resume_allows_a_missing_trace_only_before_the_task_first_appears(tmp_
     resumed.begin(2, plan)
     assert _feed(resumed, plan, start=2) == {s: a for s, a in answers.items() if s[0] >= 2}
     # Resume at 3: the plan gave scits_qa rank 1 a record at window 2, so its trace is needed.
+    # begin refuses it before any row is read, although scits_qa next loads at window 4.
     (tmp_path / "trace" / "u2_stream_scits_qa_rank1.jsonl").unlink()
+    before = _texts(tmp_path / "trace")
     refused = _two_tasks(tmp_path / "trace")
-    refused.begin(3, plan)
-    assert refused.load(plan.record_at(3, 0, 1))["answer"] == answers[(3, 0, 1)]
     with pytest.raises(
         ValueError,
         match="cannot resume rank 1 at window 3: u2_stream_scits_qa_rank1.jsonl is missing",
     ):
-        refused.load(plan.record_at(4, 0, 1))
+        refused.begin(3, plan)
+    assert _texts(tmp_path / "trace") == before
 
 
 def test_a_resume_checks_the_kept_entries_against_the_plan(tmp_path):
@@ -889,18 +894,134 @@ def test_a_resume_checks_the_kept_entries_against_the_plan(tmp_path):
     resumed.begin(2, plan)
     assert _feed(resumed, plan, start=2) == later
     assert _windows(stale) == [2]
-    # A trace that lost an entry the plan needs is refused rather than replayed out of step.
+    # A trace cut short before the start window is refused rather than replayed out of step.
     alm = tmp_path / "trace" / "u2_stream_alm_core_rank0.jsonl"
     assert _windows(alm) == [0, 1, 3]
-    alm.write_text("".join(alm.read_text().splitlines(keepends=True)[1:]))
-    refused = _two_tasks(tmp_path / "trace")
-    refused.begin(2, plan)
+    lines = alm.read_text().splitlines(keepends=True)
+    alm.write_text(lines[0])
     with pytest.raises(
         ValueError,
         match="window 2: u2_stream_alm_core_rank0.jsonl lacks 1 of the plan's 2 records of "
         "this stream and rank before that window and holds 0 others",
     ):
-        _feed(refused, plan, start=2)
+        _two_tasks(tmp_path / "trace").begin(2, plan)
+    # So is one that lost its first entry: the kept entries must start at position 1.
+    alm.write_text("".join(lines[1:]))
+    with pytest.raises(
+        ValueError, match="u2_stream_alm_core_rank0.jsonl breaks at stream position 1"
+    ):
+        _two_tasks(tmp_path / "trace").begin(2, plan)
+
+
+def test_begin_checks_every_rank_of_every_task_and_lists_each_problem(tmp_path):
+    # scits_qa appears only in window 0, so a resume at 3 never loads it again: until begin
+    # checked every rank, its bad traces went unnoticed.
+    plan = _plan_of(["scits_qa", "alm_core", "alm_core", "alm_core"])
+    straight = _two_tasks(tmp_path / "trace")
+    straight.begin(0, plan)
+    _feed(straight, plan)
+    trace = tmp_path / "trace"
+    (trace / "u2_stream_scits_qa_rank0.jsonl").unlink()
+    alm = trace / "u2_stream_alm_core_rank1.jsonl"
+    alm.write_text(alm.read_text().splitlines(keepends=True)[0])
+    before = _texts(trace)
+    with pytest.raises(ValueError) as refused:
+        _two_tasks(trace).begin(3, plan)
+    message = str(refused.value)
+    assert "rank 0 at window 3: u2_stream_scits_qa_rank0.jsonl is missing" in message
+    assert "rank 1 at window 3: u2_stream_alm_core_rank1.jsonl lacks 1 of the plan's 2" in message
+    assert message.count("cannot resume") == 2
+    assert _texts(trace) == before  # nothing was read or rewritten
+    # One stream object checks the files of every rank, not only the ranks it will load, so
+    # every process of a run reaches the same verdict.
+    single = _memory_stream("scits_qa", trace)
+    with pytest.raises(ValueError, match="scits_qa_rank0.jsonl is missing"):
+        single.begin(1, plan)
+
+
+def test_a_resume_refuses_a_trace_that_lost_a_replaced_row(tmp_path):
+    plan = _plan_of(["alm_core"] * 3, ranks=1)
+    stream = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    stream.begin(0, plan)
+    stream.load(plan.record_at(0, 0, 0))
+    stream.replace(plan.record_at(0, 0, 0), "over_positions")
+    stream.load(plan.record_at(1, 0, 0))
+    path = tmp_path / "trace" / "u2_stream_alm_core_rank0.jsonl"
+    lines = path.read_text().splitlines(keepends=True)
+    # Without the replacement entry the plan's slots are still all there, but a replay would
+    # skip one row too few and serve window 1 the wrong row.
+    path.write_text(lines[0] + lines[2])
+    with pytest.raises(ValueError, match="rank0.jsonl breaks at stream position 2"):
+        _memory_stream("alm_core", tmp_path / "trace", ranks=1).begin(2, plan)
+    # An edited fingerprint breaks the chain hash.
+    first = json.loads(lines[0])
+    path.write_text(json.dumps({**first, "fingerprint": "0" * 32}) + "\n" + "".join(lines[1:]))
+    with pytest.raises(ValueError, match="rank0.jsonl breaks at stream position 1"):
+        _memory_stream("alm_core", tmp_path / "trace", ranks=1).begin(2, plan)
+
+
+def test_a_resume_drops_a_last_line_cut_short_and_refuses_other_damage(tmp_path):
+    plan = _plan_of(["alm_core"] * 4, ranks=1)
+    straight = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    straight.begin(0, plan)
+    answers = _feed(straight, plan)
+    path = tmp_path / "trace" / "u2_stream_alm_core_rank0.jsonl"
+    whole = path.read_text()
+    # A crash while the entry of window 3 was written: a last line with no newline.
+    path.write_text(whole + '{"window": 3, "micro')
+    resumed = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    resumed.begin(3, plan)
+    assert resumed.load(plan.record_at(3, 0, 0))["answer"] == answers[(3, 0, 0)]
+    assert _windows(path) == [0, 1, 2, 3]
+    assert [item.name for item in path.parent.iterdir()] == [path.name]  # no temporary file
+    # A damaged line elsewhere is not a crash's last write: refused.
+    lines = whole.splitlines(keepends=True)
+    path.write_text(lines[0] + "not json\n" + "".join(lines[1:]))
+    with pytest.raises(ValueError, match="rank0.jsonl line 2 is not a stream entry"):
+        _memory_stream("alm_core", tmp_path / "trace", ranks=1).begin(3, plan)
+
+
+def test_a_failed_rewrite_leaves_the_trace_whole(tmp_path, monkeypatch):
+    from src.data import tulu3_u2_stream as ts
+
+    plan = _plan_of(["alm_core"] * 3, ranks=1)
+    straight = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    straight.begin(0, plan)
+    _feed(straight, plan)
+    path = tmp_path / "trace" / "u2_stream_alm_core_rank0.jsonl"
+    whole = path.read_text()
+
+    def crash(*args, **kwargs):
+        raise OSError("node lost")
+
+    monkeypatch.setattr(ts.os, "replace", crash)
+    resumed = _memory_stream("alm_core", tmp_path / "trace", ranks=1)
+    resumed.begin(1, plan)
+    with pytest.raises(OSError, match="node lost"):
+        resumed.load(plan.record_at(1, 0, 0))
+    assert path.read_text() == whole  # the resume can be tried again
+    assert [item.name for item in path.parent.iterdir()] == [path.name]
+
+
+def test_the_streams_need_one_lane_per_rank(tmp_path):
+    from src.data import replay_trace as rt
+    from src.data import tulu3_u2_stream as ts
+
+    # per_rank_batch 2 on two ranks: a microbatch of four lanes, two per rank. Lanes 0 and 2
+    # share rank stream 0 but train on ranks 0 and 1, so two processes would read the same
+    # rows and write one trace file.
+    records = _plan_of(["alm_core"], ranks=4).records
+    stream = _memory_stream("alm_core", tmp_path / "trace", ranks=2)
+    views = rt.contiguous_reshard(records, 2)
+    assert [[stream._rank_of(record) for record in view] for view in views] == [[0, 1], [0, 1]]
+    config = SimpleNamespace(ranks=2, per_rank_batch=2, output_dir=str(tmp_path), options={})
+    with pytest.raises(ValueError, match="per_rank_batch is 2, but the U2 data streams"):
+        ms.stream_from_options({"alm_core": {}}, config)
+    with pytest.raises(ValueError, match="per_rank_batch is 2, but the U2 data streams"):
+        ts.stream_from_options({"root": str(tmp_path)}, config)
+    config.options = {"native_streams": {"alm_core": {}}}
+    with pytest.raises(bt.BackendTrainError, match="need per_rank_batch 1"):
+        bt.build_provider(config)
 
 
 def test_a_rejected_row_is_replaced_by_the_next_row_and_replayed(tmp_path):

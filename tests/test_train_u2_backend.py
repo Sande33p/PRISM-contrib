@@ -9,6 +9,7 @@ gloo backend on CPU. Results are wiring evidence, not checkpoint parity.
 from __future__ import annotations
 
 import dataclasses
+import datetime
 import hashlib
 import json
 import multiprocessing as mp
@@ -491,7 +492,10 @@ def test_the_train_arm_production_config_is_refused_with_the_reason(tmp_path):
         )
 
 
-@pytest.mark.parametrize("name", ["u2_kegg_smoke", "u2_combined_smoke", "u2_production_train"])
+@pytest.mark.parametrize(
+    "name",
+    ["u2_kegg_smoke", "u2_combined_smoke", "u2_production_train", "u2_production_train_intern_s2"],
+)
 def test_the_shipped_smoke_configs_write_under_the_run_dir(tmp_path, name):
     path = Path(__file__).resolve().parents[1] / "configs" / f"{name}.yaml"
     config, _ = bt.workflow_config(
@@ -669,6 +673,73 @@ def test_two_gloo_ranks_clip_the_cross_rank_mean_gradient(tmp_path, toy):
         assert [entry["objective"] for entry in logs[rank]] == pytest.approx(
             [entry["objective"] for entry in simulated.log], rel=1e-9
         )
+
+
+class _BeginFailsOnRankOne:
+    """The configured provider, with a ``begin`` that refuses to start on rank 1 only."""
+
+    def __init__(self, inner):
+        self.inner = inner
+
+    def begin(self, start_window, plan):
+        if dist.get_rank() == 1:
+            raise bt.BackendTrainError("rank 1 cannot resume its stream")
+
+    def load(self, record):
+        return self.inner.load(record)
+
+
+def _begin_worker(rank, world, port, out, queue):
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+        os.environ[name] = "1"
+    torch.set_num_threads(1)
+    # A short timeout: without the agreement rank 0 would wait in the first window's collective.
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=world, timeout=datetime.timedelta(seconds=60)
+    )
+    patch = pytest.MonkeyPatch()
+    try:
+        install(patch)
+        real = bt.build_provider
+        patch.setattr(bt, "build_provider", lambda config: _BeginFailsOnRankOne(real(config)))
+        bt.train_adapter_backend(
+            section(),
+            model_config(),
+            rank=rank,
+            world_size=world,
+            device="cpu",
+            output_dir=out,
+            seed=1,
+        )
+        queue.put((rank, None))
+    except BaseException as error:  # noqa: BLE001
+        queue.put((rank, f"{type(error).__name__}: {error}"))
+    finally:
+        patch.undo()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def test_a_begin_refused_on_one_gloo_rank_stops_every_rank(tmp_path):
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    port = _free_port()
+    procs = [
+        ctx.Process(target=_begin_worker, args=(r, 2, port, str(tmp_path / "run"), queue))
+        for r in range(2)
+    ]
+    for proc in procs:
+        proc.start()
+    errors = dict(queue.get(timeout=240) for _ in procs)
+    for proc in procs:
+        proc.join(timeout=60)
+    assert errors[1] == "BackendTrainError: rank 1 cannot resume its stream"
+    assert errors[0] == (
+        "WorkflowError: the data streams of 1 other rank(s) refused to start at window 0; "
+        "their own error says why"
+    )
+    assert not (tmp_path / "run" / aw.LOG_FILE).exists()  # no window ran
 
 
 # ---- a non-finite gradient never reaches the weights -----------------------------------------

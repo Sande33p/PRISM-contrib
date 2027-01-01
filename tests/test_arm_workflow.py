@@ -927,3 +927,84 @@ def test_the_streak_is_saved_with_the_checkpoint_and_restored(tmp_path, manifest
     torch.save({**state, "nonfinite_streak": -1}, legacy / aw.STATE_FILE)
     with pytest.raises(aw.CheckpointMismatchError, match="nonfinite_streak"):
         _trainer(make_config(tmp_path / "d"), manifest, plan).resume(legacy)
+
+
+# --------------------------------------------------------------------------------------------
+# The ranks agree on the provider's start before any row is read
+# --------------------------------------------------------------------------------------------
+
+
+class StartingProvider:
+    """The synthetic provider with a ``begin`` that passes or raises; it counts the loads."""
+
+    def __init__(self, inner, error=None):
+        self.inner = inner
+        self.error = error
+        self.begun = []
+        self.loads = 0
+
+    def begin(self, start_window, plan):
+        self.begun.append(start_window)
+        if self.error is not None:
+            raise self.error
+
+    def load(self, record):
+        self.loads += 1
+        return self.inner.load(record)
+
+
+def _rank_zero_of_two(config, manifest, plan, provider, other_failed):
+    """Rank 0 of a two-rank run; the all-reduce adds the other rank's failure flag."""
+    sent = []
+
+    def all_reduce(buffer):
+        sent.append(buffer.tolist())
+        buffer.add_(float(other_failed))
+
+    trainer = aw.ArmTrainer(
+        config,
+        arm_toy.toy_adapter(config),
+        provider,
+        plan,
+        manifest_digest=manifest.digest,
+        local_ranks=[0],
+        all_reduce=all_reduce,
+        grad_sync=lambda: None,
+    )
+    return trainer, sent
+
+
+def test_a_begin_refused_on_another_rank_stops_this_rank_too(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    provider = StartingProvider(arm_toy.toy_provider(config))
+    trainer, sent = _rank_zero_of_two(config, manifest, plan, provider, other_failed=1)
+    with pytest.raises(aw.WorkflowError, match="data streams of 1 other rank"):
+        trainer.train()
+    assert provider.begun == [0] and provider.loads == 0 and sent == [[0.0]]
+
+
+def test_a_rank_whose_begin_fails_tells_the_others_before_raising(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    provider = StartingProvider(arm_toy.toy_provider(config), error=ValueError("bad trace"))
+    trainer, sent = _rank_zero_of_two(config, manifest, plan, provider, other_failed=0)
+    with pytest.raises(ValueError, match="bad trace"):
+        trainer.train()
+    assert sent == [[1.0]] and provider.loads == 0
+
+
+def test_one_process_raises_a_failed_begin_and_runs_a_passing_one(tmp_path, manifest, plan):
+    config = make_config(tmp_path / "failed")
+    provider = StartingProvider(arm_toy.toy_provider(config), error=ValueError("bad trace"))
+    with pytest.raises(ValueError, match="bad trace"):
+        _trainer_with(config, manifest, plan, provider).train()
+    assert provider.loads == 0
+    config = make_config(tmp_path / "passed")
+    provider = StartingProvider(arm_toy.toy_provider(config))
+    result = _trainer_with(config, manifest, plan, provider).train(until_window=1)
+    assert result.next_window == 1 and provider.begun == [0] and provider.loads > 0
+
+
+def _trainer_with(config, manifest, plan, provider):
+    return aw.ArmTrainer(
+        config, arm_toy.toy_adapter(config), provider, plan, manifest_digest=manifest.digest
+    )

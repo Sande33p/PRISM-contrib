@@ -1049,7 +1049,7 @@ class ModelTrainer:
         checkpoint (a partially consumed window is replayed whole after a resume). A provider
         with ``begin`` learns the start window first, so its data streams start fresh at
         window 0 and resume from their traces otherwise, whichever window a task first
-        appears in.
+        appears in; see :meth:`_begin` for how the ranks agree on that start.
         """
         end = self.config.windows if until_window is None else until_window
         self.out.mkdir(parents=True, exist_ok=True)
@@ -1059,7 +1059,7 @@ class ModelTrainer:
         self.adapter_train_mode()
         begin = getattr(self.provider, "begin", None)
         if callable(begin):
-            begin(self.next_window, self.plan)
+            self._begin(begin)
         order = []
         for batch in self.feed.logical_batches(start_window=self.next_window):
             if batch.window >= end:
@@ -1092,6 +1092,32 @@ class ModelTrainer:
         model = getattr(self.adapter, "model", None)
         if isinstance(model, nn.Module):
             model.train()
+
+    def _begin(self, begin: Callable[[int, rt.SchedulePlan], Any]) -> None:
+        """Call the provider's ``begin`` on every rank; if it fails on any rank, stop every rank.
+
+        ``begin`` checks the data streams' traces for a resume. With more than one process,
+        every rank then reports in one sum all-reduce whether its ``begin`` failed, before it
+        raises and before any rank reads a row. So a refusal on one rank stops all of them
+        instead of leaving the others waiting in the first window's collective, and no rank
+        rewrites a trace file while another one is still checking it. A rank whose own
+        ``begin`` passed raises a ``WorkflowError`` that counts the ranks that failed.
+        """
+        failure: Exception | None = None
+        try:
+            begin(self.next_window, self.plan)
+        except Exception as exc:  # raised below, once every rank knows
+            failure = exc
+        if not self.simulated:
+            flag = torch.tensor([0.0 if failure is None else 1.0], dtype=torch.float64)
+            failed = int(red.global_sums(flag, self.world, self.all_reduce)[0])
+            if failure is None and failed:
+                raise WorkflowError(
+                    f"the data streams of {failed} other rank(s) refused to start at window "
+                    f"{self.next_window}; their own error says why"
+                )
+        if failure is not None:
+            raise failure
 
     def _finish_window(
         self, window: int, pending: list[list[tuple[rt.RankView, Prepared | None]]]

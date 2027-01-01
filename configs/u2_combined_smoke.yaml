@@ -1,5 +1,11 @@
-# Combined U2 smoke run for src/train.py (Route A trainer), loaded with
-#   model=u2_native_omnimodal +u2_train.config=configs/u2_combined_smoke.yaml
+# Combined U2 smoke run for src/train.py (Route A trainer). The design
+# PRISM-U2-PRODUCTION-COMBINED-SMOKE (experiments/prism_designs.yaml) loads it with
+#   model=u2_native_omnimodal training=u2_production +u2_train.config=configs/u2_combined_smoke.yaml
+# plus data.mixture_preset=u2_text_route_tulu3, +training.max_dna_length=128 and the training.*
+# keys of the budget below (10 steps, save 5, eval 10, accumulation 2, warm-up 2). Launch it
+# through that design: with the model group and this file alone, the default training group
+# disagrees with that budget and src/train.py refuses the run at startup.
+#
 # One short run over the four text-route tasks of the mixture preset u2_text_route_tulu3:
 # Tulu text (text_lm), ALM core with the Orb cache (alm_core), SciTS QA (scits_qa) and KEGG
 # (kegg_qa). Frozen backbone and encoders; only the projectors train. The regime
