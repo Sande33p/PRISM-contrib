@@ -22,6 +22,7 @@ planned microbatches each; Tulu 3 (`text_lm`) is left out by decision (see
 | Mixture preset of the designs, `u2_text_route_no_tulu3` (`u2_text_route_tulu3` is the earlier one, with Tulu 3) | `src/conf/data/omnimodal_u2.yaml` |
 | Design `PRISM-U2-PRODUCTION` and its variants | `experiments/prism_designs.yaml` |
 | Separate LoRA experiment (Tulu 3 back, adapters on U2's backbone; not matched) | `configs/u2_lora_combined_smoke.yaml`, design `PRISM-U2-LORA-COMBINED-SMOKE`, `src/backends/u2_lora.py` |
+| Export of that experiment's adapters to PRISM's torchtune LoRA format | `tools/export_u2_lora.py`, `src/backends/u2_lora_export.py` |
 | Launcher | `tools/launch_aurora_unified.py --storage u2` (dispatches to `tools/launch_aurora_web.py`; `tools/launch_aurora_daos.py` takes the same flags) |
 | Data readiness check (login node, read-only) | `tools/u2_data_readiness.py` |
 
@@ -652,6 +653,46 @@ Acceptance of the smoke (from its output directory; every item must hold):
   `state.pt` holds the `backbone_lora.*` tensors (200: `lora_a` and `lora_b` of the 100 adapted
   linears, 11,255,808 values) next to the projectors', with a `backbone_lora` entry in the
   identity of its `meta.json`.
+
+#### Exporting the adapters for PRISM's LoRA tooling
+
+The adapters exist only in a checkpoint's `state.pt`. `tools/export_u2_lora.py` writes them in the
+format of `src/utils/lora_utils.py` (`save_lora_adapter`), so the OLMo runs' LoRA tooling can load
+them into, or merge them with, a module-calling U2 (the HF modeling code of `LLaDA2MoeModelLM`)
+for evaluation:
+
+```bash
+python tools/export_u2_lora.py <run-dir>/checkpoints/step-000010 --out <dir>/lora_adapter.pt
+```
+
+`lora_adapter.pt` maps `<path>.lora_a.weight` (`[rank, in]`) and `<path>.lora_b.weight`
+(`[out, rank]`) to the trained float32 tensors, `<path>` being the linear's path in
+`LLaDA2MoeModelLM` (`model.layers.<i>.attention.query_key_value`, `model.layers.0.mlp.gate_proj`,
+`model.layers.<i>.mlp.shared_experts.down_proj`, ...; 200 tensors for the smoke). Its sidecar
+`lora_adapter.pt.meta.json` holds `rank`, `alpha` and `target_modules` (`load_lora_adapter` checks
+the rank when given `expected_rank`, `merge_lora_into_base` checks alpha; neither reads
+`target_modules`), and the provenance: dropout, scale, dtype, module paths, the
+SHA-256 of the adapter file and of `state.pt`, the checkpoint's recorded identity and the
+`u2_lora.py` digest. The settings are read from the run's `run_manifest.json` (two levels above
+the step directory) unless `--rank` and `--alpha` are given, and must reproduce the adapter
+identity the checkpoint records, which is where alpha is kept: another rank, alpha or target list,
+a dropout other than 0 and a checkpoint without `backbone_lora` tensors are refused (a
+`u2_lora.py` other than this tree's needs `--lora-code-digest`).
+
+Then either `merge_lora_into_base(model, path, alpha=meta["alpha"])` on plain linears, or
+`apply_lora_torchtune(model, rank=..., alpha=..., dropout=0.0, target_modules=...)` with the
+sidecar's values and `load_lora_adapter(model, path, expected_rank=...)`. Run
+`src.backends.u2_lora_export.check_fits(model, path, route="merge")` (or `route="load"`) first:
+both functions use only the keys a model has and drop the rest with a warning, so `check_fits`
+checks the paths, the shapes, that the modules suit the route (plain linears for a merge,
+`LoRALinear` layers for a load) and each `LoRALinear`'s alpha / rank. On the real U2 the
+leaf-label selection of `apply_lora_torchtune` also wraps every routed
+expert (14,592 more `LoRALinear` layers, about 1.2 billion extra adapter values at rank 32, with
+`lora_b` left at zero, and base weights rebuilt in the default dtype), so the merge is the lighter
+route. In bfloat16 the routes round differently (U2 adds a float32 low-rank result to a bfloat16
+output; a bfloat16 merge rounds the weight change to the weight's grid, which can absorb much of a
+short run's change), so only a float32 or float64 evaluation reproduces the trained outputs to
+rounding; `tests/test_u2_lora_export.py` checks that on the toy U2.
 
 ### Where a run writes, and what to watch
 
