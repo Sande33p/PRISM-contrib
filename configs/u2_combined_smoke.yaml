@@ -50,6 +50,10 @@ adapter: src.training.u2_arm_adapter:build_adapter
 provider: src.training.u2_arm_adapter:build_provider
 options:
   text_route_only: true
+  # Tulu 3 (text_lm) is a training task, the language-only part of the mixture (text share
+  # 0.10). Its rows carry no observation, so with the U2 backbone frozen no trainable tensor is
+  # on their path (docs/training/u2_production.md). The stream refuses other tasks, a split
+  # other than train and another eval_fraction.
   text_stream:
     tasks: [text_lm]
     eval_fraction: 0.01
