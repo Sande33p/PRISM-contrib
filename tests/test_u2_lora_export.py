@@ -1292,8 +1292,12 @@ def test_a_toy_training_runs_checkpoint_exports_to_its_adapted_outputs(tmp_path,
     merged = copy.deepcopy(toy.oracle)
     assert check_fits(merged, adapter_path, route="merge") == len(TOY_LABELS)
     merge_lora_into_base(merged, str(adapter_path), alpha=meta["alpha"])
+    # Merging folds B @ A into the weights, so the hidden states differ from the adapted path by
+    # float64 rounding; the MoE gate runs in FP32 (as the reference gate does), and x86 vector
+    # kernels turn that into ~1e-7 relative on the logits (seen on the Python 3.12 CI runner; see
+    # tests/test_u2_clean_context.py). The load route below adds the same terms and stays exact.
     torch.testing.assert_close(
-        oracle_logits(merged, text, torch.float64), adapted, rtol=1e-10, atol=1e-10
+        oracle_logits(merged, text, torch.float64), adapted, rtol=1e-6, atol=1e-6
     )
     loaded = _torchtune_model(toy.oracle, meta, adapter_path)
     torch.testing.assert_close(
