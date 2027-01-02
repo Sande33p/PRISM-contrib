@@ -1035,7 +1035,7 @@ def main(cfg: DictConfig):
             world_size=world_size,
             num_workers=0,
             ts_tokens_per_instance=(
-                model.encoders["time_series"].tokens_per_instance()
+                model.encoders["time_series"].tokens_per_instance()  # type: ignore[operator]
                 if "time_series" in model.encoders else None
             ),
         )

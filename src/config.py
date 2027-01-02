@@ -71,6 +71,9 @@ class TrainingConfig:
     # scits_numerical), validation_batches batches each, as
     # loss_source=held_out_validation_task perf records.
     validation_per_source: bool = False
+    # Pair validation on PR #21's omnimodal path: src/train.py copies
+    # training.omnimodal_validation into it, and ZoneATrainer reads it.
+    omnimodal_validation: bool = False
     viz_every_n_steps: int = 500  # Run batch visualization every 500 steps
     warmup_steps: int = 10
     weight_decay: float = 0.01
