@@ -21,6 +21,8 @@ planned microbatches each; Tulu 3 (`text_lm`) is left out by decision (see
 | Run config of the Route A trainer (streams, regime, excluded tasks, manifest pin) | `configs/u2_production_train.yaml` |
 | Mixture preset of the designs, `u2_text_route_no_tulu3` (`u2_text_route_tulu3` is the earlier one, with Tulu 3) | `src/conf/data/omnimodal_u2.yaml` |
 | Design `PRISM-U2-PRODUCTION` and its variants | `experiments/prism_designs.yaml` |
+| Separate LoRA experiment (Tulu 3 back, adapters on U2's backbone; not matched) | `configs/u2_lora_combined_smoke.yaml`, design `PRISM-U2-LORA-COMBINED-SMOKE`, `src/backends/u2_lora.py` |
+| Export of that experiment's adapters to PRISM's torchtune LoRA format | `tools/export_u2_lora.py`, `src/backends/u2_lora_export.py` |
 | Launcher | `tools/launch_aurora_unified.py --storage u2` (dispatches to `tools/launch_aurora_web.py`; `tools/launch_aurora_daos.py` takes the same flags) |
 | Data readiness check (login node, read-only) | `tools/u2_data_readiness.py` |
 
@@ -119,7 +121,8 @@ So with a frozen backbone Tulu cannot teach U2 anything or guard against forgett
 a language-only prompt cannot change during training), while it costs about a tenth of the compute
 and dilutes the modality gradient. For the same reason the OLMo runs' periodic Tulu text loss has
 no U2 counterpart (it would read the same value at every step). Tulu is worth training only once a
-run has a trainable tensor on the text path, and none exists today.
+run has a trainable tensor on the text path. The production runs have none; the separate LoRA
+experiment ([below](#lora-experiment-with-tulu-3-separate-not-matched)) adds one and keeps Tulu.
 
 **The U2 schedule now differs from the OLMo arm's.** PR #21's main regime `joint_6task_tulu3`,
 which the OLMo arm's plan samples, draws Tulu 3 in one microbatch in ten (0.10) and each modality in
@@ -135,10 +138,11 @@ text-loss validation.
 #### The Tulu 3 stream, for a run that trains a text path
 
 A run that trains `text_lm` reads it through `options.text_stream`: the same parquet rows as the
-autoregressive path, with no new on-disk format and no per-example IDs. No U2 run config sets it
-now, and a run that excludes `text_lm` refuses a `text_stream` block at startup, before the manifest
-and the model load, instead of ignoring it: the stream would open and check the Tulu 3 files for
-rows no record asks for. Its options, in the `u2_train` options:
+autoregressive path, with no new on-disk format and no per-example IDs. No production U2 run config
+sets it (the separate LoRA experiment's does), and a run that excludes `text_lm` refuses a
+`text_stream` block at startup, before the manifest and the model load, instead of ignoring it: the
+stream would open and check the Tulu 3 files for rows no record asks for. Its options, in the
+`u2_train` options:
 
 ```yaml
 options:
@@ -157,7 +161,10 @@ the eval hash keeps out of training (1%). The stream refuses other `tasks`, a `s
 `train` and another `eval_fraction` when it is built, with the run's provider (after the manifest,
 the plan and the model load), not at startup: with another fraction its rows would differ from the
 manifest's training rows, and a smaller one, or the `eval` side, would train on rows the manifest
-keeps out of training.
+keeps out of training. Its root is checked earlier: when the plan draws `text_lm` from the stream,
+the run resolves `root` (else `PRISM_TULU3_ROOT`) at startup and refuses to start, before the
+manifest and the model load, when neither is set, the root is not a directory, or it holds no
+`data/*.parquet` or `*.parquet` files (searched as the reader searches them; nothing is read).
 
 `src/data/tulu3_u2_stream.py` subclasses `Tulu3ParquetDataset`: same shard selection, same
 rank and worker striding, same eval split, same row order. It yields `{system, user,
@@ -565,6 +572,148 @@ the next one is the first to run the current config. Launch it through the desig
 `configs/u2_combined_smoke.yaml` with the model group alone is refused at startup, as the default
 training group disagrees with its budget (the same holds for `configs/u2_kegg_smoke.yaml`).
 
+### LoRA experiment with Tulu 3 (separate, not matched)
+
+`PRISM-U2-LORA-COMBINED-SMOKE` (1 node, six ranks, one hour, 10 steps, save 5, eval 10,
+accumulation 2, warm-up 2) is a separate experiment, not one of the matched arms: it brings Tulu 3
+(`text_lm`) back and trains low-rank adapters on U2's own backbone, so that the language-only rows
+train something. Its run config, `configs/u2_lora_combined_smoke.yaml`, is the combined smoke's
+(same stream options, budget and manifest pin) without `exclude_tasks`, with a `text_stream`
+block and with `options.backbone_lora`; the design sets the preset `u2_text_route_tulu3` (text_lm
+0.10, alm_core, scits_qa and kegg_qa 0.30 each). The job also needs `PRISM_TULU3_ROOT`, which the
+run checks at startup, before the manifest and the model load: it refuses to start when neither
+`text_stream.root` nor `PRISM_TULU3_ROOT` is set, or when the root holds no `data/*.parquet` or
+`*.parquet` files (as any run whose plan draws `text_lm` from a `text_stream`; see the Tulu 3
+stream above). Its plan, its mixture and its trainable set differ from the matched arms', so
+compare it with them per task, not as a benchmark cell; a checkpoint of it cannot resume a frozen
+run or the reverse (the config digest and the trainable identity differ).
+
+How the adapters work (`src/backends/u2_lora.py`): U2's v1 forward applies each projection as
+`F.linear(hidden, module.weight, module.bias)` and checks that the bound model never changes, so
+the OLMo runs' module swap (`src/utils/lora_utils.py`) cannot be used. The adapter tensors live
+outside the bound model; while the backend runs its own forwards (`training_terms`, `generate`,
+`encode_context`), a torch function mode adds `alpha / rank * B(A(x))` to the `F.linear` calls
+whose weight is an adapted one. The v1 code runs unchanged, the base weights stay frozen and keep
+passing the frozen checks, and a backend with no adapter attached never enters the mode.
+
+Because the adapters act only on the `F.linear` calls the mode sees with the adapted weight itself,
+a torch build whose mode misses those calls, or a rebinding of a base weight, would drop them
+without an error: the smoke would still run, with zero adapter gradients and `lora_b` at zero. So
+the mode counts, per adapted linear, the calls it changes, and every training forward checks the
+count: one backbone pass applies each adapted linear once (100 of them in the smoke: 5 in each of
+the 20 layers), and a forward in which one got fewer changed calls than passes raises
+`U2LoRANotAppliedError`, which lists the targets and linears left out, before its loss is returned,
+so before any optimizer step. Entering the mode's block inside itself is refused as well (the
+correction would be added twice).
+
+`options.backbone_lora` keys: `rank` (default 32), `alpha` (64), `dropout` (must be 0.0: the
+adapters have no dropout path, so another value would record a setting the run does not apply),
+`target_modules` (default all of `query_key_value`, `dense`, `gate_proj`, `up_proj`,
+`down_proj`: the attention of every layer and the dense and shared-expert MLPs; the routed
+experts, the router and `lm_head` are never adapted) and `learning_rate` (default the run's
+`learning_rate`, as the OLMo LoRA runs). The smoke uses rank 32, alpha 64, all five
+targets and 5e-5: 11,255,808 adapter parameters on U2's 16.9 billion. `lora_a` starts
+Kaiming-uniform from `system.seed` and `lora_b` at zero, so the first forward equals the frozen
+one. The adapters are the optimizer group `backbone_lora`, are covered by the gradient sync, the
+clip and the non-finite guard like the projectors, are saved in each checkpoint's `state.pt` as
+`backbone_lora.*` tensors and restored by the verified resume. `run_manifest.json` lists the group
+with its parameter count and the rate its optimizer group holds when the file is written, which is
+after the scheduler's first factor: with the smoke's warm-up that factor is 0, so the manifest
+shows `lr` 0.0 for `backbone_lora` (and for `connector`). That is expected; the configured rate is
+`options.backbone_lora.learning_rate` in the manifest's `config` (5e-5), and the rate each window's
+update used is in the `lr` list of `train_log.jsonl`, in the order of `trainable_groups` (0.0 in
+window 0, 2.5e-5 in window 1, then the cosine decay from 5e-5). Each rank prints its peak device
+memory at the end (`u2_backbone_lora_peak_memory`). Estimated on top of the frozen smoke, per
+tile: about 0.23 GB for the adapter tensors, their gradients and AdamW state, and about 0.55 GB of
+extra activations per microbatch.
+
+Each window of `train_log.jsonl` of a run with adapters also holds `adapter`, with
+`lora_adapted_calls` (the `F.linear` calls the adapters changed in the window's training forwards,
+summed over the ranks) and `lora_b_norm` (the L2 norm of all `lora_b` tensors together, after the
+window's update); `perf.jsonl` repeats them as `adapter/lora_adapted_calls` and
+`adapter/lora_b_norm`. A run without adapters logs neither.
+
+Acceptance of the smoke (from its output directory; every item must hold):
+
+- Every window steps: `train_log.jsonl` has 10 windows, each with `stepped` true, and the summary
+  line rank 0 prints at the end has `stepped_windows` 10.
+- No non-finite gradient: every window has a finite `grad_norm`, `nonfinite_grad` null and
+  `nonfinite_streak` 0 (the guard stops the run at the first non-finite window).
+- The adapters act in every window: `adapter.lora_adapted_calls` > 0 in each (1,200 in the
+  expected plan: 2 microbatches on each of 6 ranks, one backbone pass each, 100 adapted linears),
+  and no `U2LoRANotAppliedError` in any rank's log.
+- The adapters move: `adapter.lora_b_norm` is above 0 after every window from the first one whose
+  `backbone_lora` entry of `lr` is nonzero (window 1); after window 0, whose rate is 0.0, it is
+  still 0.0.
+- Tulu 3 rows are in the traces: the replay trace snapshots of `checkpoints/step-000010/`
+  (`trace_rank<r>.json`, one per rank) together hold the plan's `text_lm` records (30 in the
+  expected plan, in 5 microbatches), and `stream_trace/u2_stream_rank<r>.jsonl` holds an entry for
+  each Tulu 3 row served (a row replaced for its length adds one).
+- `checkpoints/step-000005/` and `checkpoints/step-000010/` exist, and the `trainable` of each
+  `state.pt` holds the `backbone_lora.*` tensors (200: `lora_a` and `lora_b` of the 100 adapted
+  linears, 11,255,808 values) next to the projectors', with a `backbone_lora` entry in the
+  identity of its `meta.json`.
+
+#### Exporting the adapters for PRISM's LoRA tooling
+
+The adapters exist only in a checkpoint's `state.pt`. `tools/export_u2_lora.py` writes them in the
+format of `src/utils/lora_utils.py` (`save_lora_adapter`), so the OLMo runs' LoRA tooling can load
+them into, or merge them with, a module-calling U2 (the HF modeling code of `LLaDA2MoeModelLM`)
+for evaluation:
+
+```bash
+python tools/export_u2_lora.py <run-dir>/checkpoints/step-000010 --out <dir>/lora_adapter.pt
+```
+
+`lora_adapter.pt` maps `<path>.lora_a.weight` (`[rank, in]`) and `<path>.lora_b.weight`
+(`[out, rank]`) to the trained float32 tensors, `<path>` being the linear's path in
+`LLaDA2MoeModelLM` (`model.layers.<i>.attention.query_key_value`, `model.layers.0.mlp.gate_proj`,
+`model.layers.<i>.mlp.shared_experts.down_proj`, ...; 200 tensors for the smoke). Its sidecar
+`lora_adapter.pt.meta.json` holds `rank`, `alpha` and `target_modules` (`load_lora_adapter` checks
+the rank when given `expected_rank`, `merge_lora_into_base` checks alpha; neither reads
+`target_modules`), and the provenance: dropout, scale, dtype, module paths, the
+SHA-256 of the adapter file and of `state.pt`, the checkpoint's recorded identity and the
+`u2_lora.py` digest. The settings are read from the run's `run_manifest.json` (two levels above
+the step directory) unless `--rank` and `--alpha` are given, and must reproduce the adapter
+identity the checkpoint records, which is where alpha is kept: another rank, alpha or target list,
+a dropout other than 0 and a checkpoint without `backbone_lora` tensors are refused (a
+`u2_lora.py` other than this tree's needs `--lora-code-digest`).
+
+Then use one of two routes, after `src.backends.u2_lora_export.check_fits(model, path,
+route="merge")` (or `route="load"`): both tools use only the keys a model has and drop the rest
+with a warning, so `check_fits` checks the paths where each tool looks them up, the shapes, that
+the modules suit the route and each `LoRALinear`'s alpha / rank. It takes a path for a merge only
+from `dict(model.named_modules())`, the merger's own mapping (which lists a module once, so an
+alias at a second path is refused), and only at an `nn.Linear`, the one module type the merger
+changes; a load needs a `LoRALinear` at a registered submodule path.
+
+- Merge: `u2_lora_export.merge_adapter(model, path)` folds `alpha / rank * B @ A` into the plain
+  linears where the model is, on each weight's device and in its dtype, with the sidecar's alpha
+  (it runs `check_fits` itself). `merge_lora_into_base(model, path, alpha=meta["alpha"])` gives
+  the same weights, bit for bit, for a model on the CPU, but it builds `B @ A` on the CPU, so for
+  a model on an XPU or CUDA device it fails with a device mismatch: move the model to the CPU
+  first (`model.to("cpu")`) and back afterwards (`model.to(device)`).
+- Load: `apply_lora_torchtune(model, rank=..., alpha=..., dropout=0.0, target_modules=...)` with
+  the sidecar's values, then `load_lora_adapter(model, path, expected_rank=...)`. Before
+  inference, first cast every `LoRALinear` to the model's dtype (`layer.to(dtype=torch.bfloat16)`
+  for each `LoRALinear` in `model.modules()`) and then move the wrapped model to its device
+  (`model.to(device)`), in that order, so the float32 copies (about 61 GB for the real U2's
+  routed experts) never reach the device: `apply_lora_torchtune` builds them on the default device in the default
+  dtype (the CPU and float32 unless changed), whatever the linear it replaces was, so without
+  that step an XPU, CUDA or bfloat16 model fails at its first `LoRALinear`. It copies the base
+  weights into that dtype, which must hold them exactly (float32 does for bfloat16 weights).
+  Cast only those layers: `model.to(dtype=...)` also casts the model's float32 tensors, such as
+  the rotary `inv_freq` buffer of the LLaDA2-MoE modeling code, which changes its outputs.
+
+On the real U2 the leaf-label selection of `apply_lora_torchtune` also wraps every routed expert
+(14,592 more `LoRALinear` layers, about 1.2 billion extra adapter values at rank 32, with `lora_b`
+left at zero, and base weights rebuilt in the default dtype), so the merge is the lighter route.
+In bfloat16 the routes round differently (U2 adds a float32 low-rank result to a bfloat16 output;
+casting the `LoRALinear` layers to bfloat16 rounds the low-rank factors, and a bfloat16 merge
+rounds the weight change to the weight's grid, which can absorb much of a short run's change), so
+only a float32 or float64 evaluation reproduces the trained outputs to rounding;
+`tests/test_u2_lora_export.py` checks that on the toy U2.
+
 ### Where a run writes, and what to watch
 
 `src/train.py` writes the arm outputs under the run's output directory (`hydra.run.dir`, which
@@ -779,10 +928,11 @@ in dry-run mode:
   that most rows fit U2's 768 positions (a row that does not is replaced by the next row of its
   stream). Revisit them (both files together) from the smoke's skip and `rejected` counts and the
   SciTS `adjusted` counts.
-- Tulu 3 stays out of the U2 runs while nothing trainable is on the text path; a run that trains
-  such a tensor needs its own decision on `text_lm` (and a `text_stream` block).
-- `tools/u2_data_readiness.py --scope text-route` still checks the Tulu 3 root, which the U2 runs
-  no longer read.
+- Tulu 3 stays out of the production U2 runs, which have nothing trainable on the text path. The
+  separate LoRA experiment (`PRISM-U2-LORA-COMBINED-SMOKE`) trains backbone adapters with Tulu 3;
+  taking adapters into a production run needs its own decision (matched arms, budget, Tulu).
+- `tools/u2_data_readiness.py --scope text-route` still checks the Tulu 3 root, which the
+  production U2 runs no longer read (the LoRA smoke does).
 - The rows and features store of the `tools/train_arm.py` path (`options.example_store`) has no
   builder in the repository yet; the `training.u2.example_store.*` keys are not read and must
   stay null.

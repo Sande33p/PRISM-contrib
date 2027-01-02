@@ -1,13 +1,14 @@
 """Tulu 3 (``text_lm``) on the U2 path: language-only rows, left out of U2's runs by decision.
 
-Decided for the U2 runs: Tulu 3 is not trained on. Every U2 run config excludes ``text_lm``
-(``options.exclude_tasks``), so its plan draws the three modality tasks, a third each, and no
-Tulu 3 stream is opened. These tests pin that decision and its reason: while the U2 backbone is
-frozen and only the projectors train, a Tulu row reaches the backend with no observation and no
+Decided for the U2 runs: Tulu 3 is not trained on. Every production U2 run config excludes
+``text_lm`` (``options.exclude_tasks``), so its plan draws the three modality tasks, a third each,
+and no Tulu 3 stream is opened. These tests pin that decision and its reason: while the U2 backbone
+is frozen and only the projectors train, a Tulu row reaches the backend with no observation and no
 features, no trainable tensor is on its path, and in a window it only adds its supervised weight
 to the one ``text`` count that every text-route task shares, which scales the modality gradient
-down. The Tulu 3 stream keeps its guards for a run that trains a text path. The toy U2 of the
-backend tests stands in for the real weights; nothing is downloaded.
+down. The Tulu 3 stream keeps its guards for a run that trains a text path, such as the separate
+LoRA experiment (``tests/test_u2_backbone_lora.py``). The toy U2 of the backend tests stands in for
+the real weights; nothing is downloaded.
 """
 
 from __future__ import annotations

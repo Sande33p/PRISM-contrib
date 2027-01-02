@@ -37,7 +37,9 @@ block at startup). A run that does train it reads it through ``stream_from_optio
 builds the stream the trainers use and serves only ``text_lm`` records and only rows the frozen
 split manifest holds as training rows: the ``train`` side of the eval hash, at the manifest's
 fraction (``TULU3_EVAL_FRACTION``). Those option checks run when the stream is built, with the
-run's provider, not at startup.
+run's provider, not at startup. The root is the exception: when the plan draws ``text_lm`` from
+this stream, the trainer checks at startup that it is set and holds parquet shards
+(``check_root``).
 """
 
 from __future__ import annotations
@@ -55,6 +57,8 @@ from src.data.split_resolvers import TULU3_EVAL_FRACTION
 from src.data.tulu3 import assign_tulu3_split, encode_tulu3_sft
 
 TEXT_TASK = "text_lm"
+# The job variable that holds the Tulu 3 root when text_stream.root is not set.
+ROOT_ENV = "PRISM_TULU3_ROOT"
 FINGERPRINT_FILE = "u2_stream_rank{rank}.jsonl"
 _OPTION_KEYS = frozenset({"root", "tasks", "eval_fraction", "split", "max_chars", "trace_dir"})
 
@@ -623,6 +627,41 @@ def check_layout(config: Any) -> None:
         )
 
 
+def stream_root(options: Mapping[str, Any]) -> str:
+    """Return the Tulu 3 root of a ``text_stream`` block: ``root``, else ``PRISM_TULU3_ROOT``."""
+    root = options.get("root") or os.environ.get(ROOT_ENV)
+    if not root:
+        raise ValueError(f"text_stream.root (or {ROOT_ENV}) is required")
+    return str(root)
+
+
+def check_root(options: Mapping[str, Any]) -> Path:
+    """Return the stream's Tulu 3 root once it is known to hold parquet shards; read nothing.
+
+    The root is resolved as the stream resolves it (:func:`stream_root`) and searched as the
+    native reader searches it (``Tulu3ParquetDataset``: ``data/*.parquet``, else ``*.parquet``),
+    so a root that passes here is one the stream opens. The trainer calls this at startup
+    (``backend_train.workflow_config``) when its plan draws ``text_lm`` from this stream, so a
+    missing or empty root is refused before the manifest and the model load. ``ValueError``
+    says what is wrong and where the root came from.
+    """
+    where = "text_stream.root" if options.get("root") else ROOT_ENV
+    try:
+        root = Path(stream_root(options))
+    except ValueError:
+        raise ValueError(f"neither text_stream.root nor {ROOT_ENV} is set") from None
+    if not root.is_dir():
+        raise ValueError(f"its Tulu 3 root {str(root)!r} (from {where}) is not a directory")
+    try:
+        Tulu3ParquetDataset(root, None, max_length=1, rank=0, world_size=1)
+    except FileNotFoundError as exc:
+        raise ValueError(
+            f"its Tulu 3 root {str(root)!r} (from {where}) holds no data/*.parquet or *.parquet "
+            "files"
+        ) from exc
+    return root
+
+
 def stream_from_options(options: Mapping[str, Any], config: Any) -> Tulu3U2Stream:
     """Build the trainer's stream from ``options.text_stream`` and the workflow config.
 
@@ -639,9 +678,7 @@ def stream_from_options(options: Mapping[str, Any], config: Any) -> Tulu3U2Strea
     unknown = sorted(set(options) - _OPTION_KEYS)
     if unknown:
         raise ValueError(f"unknown text_stream options: {unknown}")
-    root = options.get("root") or os.environ.get("PRISM_TULU3_ROOT")
-    if not root:
-        raise ValueError("text_stream.root (or PRISM_TULU3_ROOT) is required")
+    root = stream_root(options)
     tasks = options.get("tasks", [TEXT_TASK])
     if not isinstance(tasks, Sequence) or isinstance(tasks, str) or list(tasks) != [TEXT_TASK]:
         raise ValueError(

@@ -1,0 +1,108 @@
+# U2 LoRA smoke run for src/train.py (Route A trainer): a SEPARATE experiment, not one of the
+# matched arms. The design PRISM-U2-LORA-COMBINED-SMOKE (experiments/prism_designs.yaml) loads it
+# with
+#   model=u2_native_omnimodal training=u2_production +u2_train.config=configs/u2_lora_combined_smoke.yaml
+# plus data.mixture_preset=u2_text_route_tulu3, +training.max_dna_length=128 and the training.*
+# keys of the budget below (10 steps, save 5, eval 10, accumulation 2, warm-up 2). Launch it
+# through that design: with the model group and this file alone, the default training group
+# disagrees with that budget and src/train.py refuses the run at startup.
+#
+# What it changes against configs/u2_combined_smoke.yaml, and nothing else:
+# - Tulu 3 (text_lm) is back: no exclude_tasks and a text_stream block, so the regime
+#   joint_6task_tulu3 restricted to the text-route tasks draws text_lm 0.10 and alm_core,
+#   scits_qa and kegg_qa 0.30 each (the preset u2_text_route_tulu3).
+# - backbone_lora attaches low-rank adapters to U2's own weights (src/backends/u2_lora.py), so
+#   the language-only Tulu rows train something: the base weights stay frozen and checked, and
+#   the adapters train next to the projectors as the optimizer group backbone_lora.
+# The stream options, the matched budget fields and the manifest pin are the combined smoke's (a
+# test keeps the native streams equal). Because its mixture and trainable set differ, this run is
+# NOT matched with the frozen OLMo or U2 arms: compare it with them per task, not as a benchmark
+# cell, and do not mix its checkpoints with theirs (a resume checks the config digest and the
+# trainable identity, which both differ).
+#
+# LoRA settings: rank 32 and alpha 64 (scale 2) as the OLMo LoRA design PRISM-OMNIMODAL-1B-LORA;
+# targets: every linear that U2's forward applies to every token, i.e. the fused
+# query_key_value and the dense output of the attention in all 20 layers, and gate_proj, up_proj
+# and down_proj of the dense MLP (layer 0) and of the shared expert of each MoE layer (layers 1
+# to 19): 11,255,808 adapter parameters against U2's 16.9 billion. The routed experts (256 per
+# MoE layer), the router and lm_head are never adapted. dropout 0.0: a non-zero dropout is
+# refused, as the adapters have no dropout path (the low-rank correction is added as it is).
+# learning_rate 5e-5: the OLMo LoRA runs' rate (training.learning_rate, lr_llm null); the
+# projectors keep lr_connector 1e-4.
+#
+# The data roots and the NT tokenizer directory are ${...} placeholders read from the job
+# environment when the streams open (PRISM_ALM_ROOT, PRISM_ALM_ORB_CACHE, PRISM_SCITS_ROOT,
+# PRISM_KEGG_ROOT, PRISM_KEGG_DNA_TOKENIZER; the Tulu 3 stream reads PRISM_TULU3_ROOT, which the
+# run checks at startup, before the manifest and the model load: set, a directory, with
+# data/*.parquet or *.parquet files); this file holds no path. The manifest digest is a
+# placeholder that makes the run refuse to start until the frozen split manifest is pinned
+# (+u2_train.manifest_path=... +u2_train.manifest_digest=...): the four-task manifest of the first
+# combined smoke (text_lm, alm_core, scits_qa, kegg_qa) serves this plan as it is.
+#
+# Position budget: as in configs/u2_combined_smoke.yaml (768 positions per example; KEGG two DNA
+# spans of 128, SciTS 128 pooled rows, ALM 64 atoms, the character caps); a row that still
+# compiles over 768 is replaced by the next row of its stream and counted as rejected.
+arm: u2_native
+regime: joint_6task_tulu3
+seed: 42
+windows: 10
+accumulation: 2
+per_rank_batch: 1
+ranks: 6
+sample_every: microbatch
+learning_rate: 5.0e-05
+lr_connector: 1.0e-04
+weight_decay: 0.01
+scheduler_type: cosine
+warmup_steps: 2
+grad_clip: 1.0
+save_every: 5
+eval_every: 10
+dry_run: false
+manifest_path: data/split_manifest.json
+manifest_digest: REPLACE_WITH_MANIFEST_SHA256
+plan_digest: null
+adapter: src.training.u2_arm_adapter:build_adapter
+provider: src.training.u2_arm_adapter:build_provider
+options:
+  text_route_only: true
+  # Low-rank adapters on U2's backbone (src/backends/u2_lora.py); the base weights stay frozen.
+  backbone_lora:
+    rank: 32
+    alpha: 64
+    dropout: 0.0
+    target_modules: [query_key_value, dense, gate_proj, up_proj, down_proj]
+    learning_rate: 5.0e-05
+  # Tulu 3 (text_lm), the language-only task (text share 0.10). The stream serves the split
+  # manifest's training rows only and refuses other tasks, a split other than train and another
+  # eval_fraction.
+  text_stream:
+    tasks: [text_lm]
+    eval_fraction: 0.01
+    max_chars: 1500
+  native_streams:
+    alm_core:
+      alm_root: ${PRISM_ALM_ROOT}
+      orb_cache: ${PRISM_ALM_ORB_CACHE}
+      task: describe
+      subdir: understanding/describe/train
+      max_atoms: 64
+      max_chars: 1200
+    scits_qa:
+      root: ${PRISM_SCITS_ROOT}
+      subdir: text
+      max_steps: 128            # rows per series, one U2 position each
+      pooling: mean             # pools a longer kept history into max_steps rows, in time order
+      max_history: 300000       # the most recent steps kept: PR #21's ts_max_history
+      ts_variates: 10           # must equal model.ts_variates of u2_native_omnimodal
+      max_chars: 1200
+      resampled: false          # true draws shards without a fixed seed: no replay
+      shuffle_buffer: 1000
+    kegg_qa:
+      root: ${PRISM_KEGG_ROOT}
+      dna_tokenizer: ${PRISM_KEGG_DNA_TOKENIZER}
+      max_dna_length: 128
+      answer_style: answer_only
+      max_chars: 1200
+      seed: 0
+      shuffle_buffer: 1000

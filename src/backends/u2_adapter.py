@@ -27,6 +27,13 @@ observation path (``u2_observations``). This module only connects them to the
 * ``encode_context`` makes one ``_run_backbone`` call and returns its final
   ``_rms_norm(plan.norm, hidden)`` states. No vocabulary projection,
   sampling, corruption or text loss runs.
+* Opt-in, for a separate experiment: ``attach_backbone_lora`` adds low-rank
+  adapters (``src.backends.u2_lora``) to the backbone's attention and dense or
+  shared-expert MLP linears. They live outside the bound model, whose weights
+  stay frozen and checked; while one is attached, ``training_terms``,
+  ``generate`` and ``encode_context`` run with it, and ``training_terms``
+  refuses a forward in which an adapted linear was left unchanged
+  (``U2BackboneLoRA.check_applied``). Without one nothing changes.
 
 The three digest-covered v1 files are used unchanged. Observations are U2 v2's
 simple prefix: ``turn == 0`` rows already projected to the input width (2048),
@@ -40,7 +47,7 @@ from __future__ import annotations
 import hashlib
 import json
 from collections.abc import Iterable, Iterator, Mapping, Sequence
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -88,6 +95,7 @@ from .u2_checkpoint import (
     safe_path,
     verify_manifest,
 )
+from .u2_lora import U2BackboneLoRA, U2LoRASettings
 from .u2_options import (
     ASSET_ENV,
     BACKEND,
@@ -748,6 +756,7 @@ class U2Backend:
             tokenizer_digest=digest,
         )
         self.module = _U2Module(bound.model)
+        self._lora: U2BackboneLoRA | None = None
         self.input_width = U2_HIDDEN_SIZE
         self.capabilities = BackendCapabilities(describe_backend(BACKEND).capabilities)
         self.identity = BackendIdentity(
@@ -767,6 +776,41 @@ class U2Backend:
     def binding(self) -> Mapping[str, str]:
         """Return the v1 forward's binding record (digests of code, config and weights)."""
         return self._forward.binding
+
+    @property
+    def backbone_lora(self) -> U2BackboneLoRA | None:
+        """Return the attached backbone adapters, or None (the default: no adapter)."""
+        return self._lora
+
+    def attach_backbone_lora(self, settings: U2LoRASettings, *, seed: int) -> U2BackboneLoRA:
+        """Attach low-rank adapters to the frozen backbone and return them.
+
+        ``settings`` get the checks and the normal form of ``options.backbone_lora``
+        (``src.backends.u2_lora.check_settings``) before any adapter tensor is allocated.
+        The adapters (``src.backends.u2_lora.U2BackboneLoRA``) start as a zero change and are
+        the only new trainable tensors; the bound model, its flags and its bytes stay as they
+        are and are still checked. Until ``detach_backbone_lora``, ``training_terms``,
+        ``generate`` and ``encode_context`` add them to the adapted linears. One at a time.
+        """
+        if self._lora is not None:
+            raise ValueError("a backbone LoRA is already attached to this u2_native backend")
+        lora = U2BackboneLoRA(self._forward, settings, seed=seed)
+        self._lora = lora
+        return lora
+
+    def detach_backbone_lora(self, lora: U2BackboneLoRA) -> None:
+        """Detach ``lora`` (the attached adapters); the backend runs unadapted again."""
+        if lora is not self._lora:
+            raise ValueError("these adapters are not the ones attached to this backend")
+        self._lora = None
+
+    def _adapted(self) -> AbstractContextManager[dict[str, int] | None]:
+        """Apply the attached adapters in this block; with none attached, do nothing.
+
+        With adapters the block gets their changed-call counts (``U2BackboneLoRA.applied``);
+        without, None.
+        """
+        return nullcontext() if self._lora is None else self._lora.applied()
 
     def embed_tokens(self, token_ids: Tensor) -> Tensor:
         """Embed token IDs with U2's frozen word embeddings, on the model device."""
@@ -876,9 +920,13 @@ class U2Backend:
         so ``combine_terms`` equals ``native_objective(...).loss`` under
         ``prism_global_weighted_masked_ce_v1``. Each pack runs through
         ``pack_logits``: a v2 pack's observation rows get no logit, label or
-        weight, and the loss's gradients reach their values. Under
-        ``torch.no_grad()`` the term is detached; both forwards always run in
-        grad mode.
+        weight, and the loss's gradients reach their values. With backbone
+        adapters attached (``attach_backbone_lora``) they reach the adapters
+        too, for text-only packs as well, and every pack's backbone pass must
+        have changed every adapted linear: otherwise
+        ``U2LoRANotAppliedError`` lists the ones left out, before the term is
+        returned (``U2BackboneLoRA.check_applied``). Under ``torch.no_grad()``
+        the term is detached; both forwards always run in grad mode.
         """
         if not isinstance(rng, torch.Generator):
             raise TypeError("rng must be a torch.Generator")
@@ -896,8 +944,9 @@ class U2Backend:
             )
         keep_graph = torch.is_grad_enabled()
         forward = self._forward
+        lora = self._lora
         numerators, weights, rows = [], [], []
-        with torch.enable_grad():
+        with torch.enable_grad(), self._adapted() as calls:
             head = _unused_head(forward.device)
             for index, pack in enumerate(batch.payload.packs):
                 output = u2_observations.pack_logits(forward, pack, head)
@@ -911,6 +960,9 @@ class U2Backend:
             numerator = numerators[0]
             for value in numerators[1:]:
                 numerator = numerator + value
+        if lora is not None:
+            # One backbone pass per pack (pack_logits), each applying every adapted linear once.
+            lora.check_applied(calls or {}, len(batch.payload.packs))
         weight = weights[0]
         for value in weights[1:]:
             weight = weight + value
@@ -1052,7 +1104,8 @@ class U2Backend:
         )
         completions = []
         for prompt, request in zip(prompts, requests, strict=True):
-            result = reference.generate(request)
+            with self._adapted():
+                result = reference.generate(request)
             usage = result.usage
             completions.append(
                 Completion(
@@ -1117,7 +1170,8 @@ class U2Backend:
         allowed = visibility | alone
         mask = torch.zeros((batch, 1, length, length), dtype=dtype, device=device)
         mask = mask.masked_fill(~allowed[:, None], torch.finfo(dtype).min)
-        hidden = u2_native._run_backbone(plan, embeds, torch.where(valid, positions, 0), mask)
+        with self._adapted():
+            hidden = u2_native._run_backbone(plan, embeds, torch.where(valid, positions, 0), mask)
         hidden = torch.where(valid[..., None], hidden, 0)
         if not bool(torch.isfinite(hidden).all()):
             raise ValueError("context states are not finite")
