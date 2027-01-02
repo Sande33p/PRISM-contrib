@@ -606,12 +606,12 @@ the 20 layers), and a forward in which one got fewer changed calls than passes r
 so before any optimizer step. Entering the mode's block inside itself is refused as well (the
 correction would be added twice).
 
-`options.backbone_lora` keys: `rank` (default 32), `alpha` (64), `dropout` (must be 0.0: a
-dropout mask would come from the global random state, which the checkpoint does not hold, so a
-resume would not replay the run), `target_modules` (default all of `query_key_value`, `dense`,
-`gate_proj`, `up_proj`, `down_proj`: the attention of every layer and the dense and shared-expert
-MLPs; the routed experts, the router and `lm_head` are never adapted) and `learning_rate` (default
-the run's `learning_rate`, as the OLMo LoRA runs). The smoke uses rank 32, alpha 64, all five
+`options.backbone_lora` keys: `rank` (default 32), `alpha` (64), `dropout` (must be 0.0: the
+adapters have no dropout path, so another value would record a setting the run does not apply),
+`target_modules` (default all of `query_key_value`, `dense`, `gate_proj`, `up_proj`,
+`down_proj`: the attention of every layer and the dense and shared-expert MLPs; the routed
+experts, the router and `lm_head` are never adapted) and `learning_rate` (default the run's
+`learning_rate`, as the OLMo LoRA runs). The smoke uses rank 32, alpha 64, all five
 targets and 5e-5: 11,255,808 adapter parameters on U2's 16.9 billion. `lora_a` starts
 Kaiming-uniform from `system.seed` and `lora_b` at zero, so the first forward equals the frozen
 one. The adapters are the optimizer group `backbone_lora`, are covered by the gradient sync, the
@@ -679,20 +679,40 @@ identity the checkpoint records, which is where alpha is kept: another rank, alp
 a dropout other than 0 and a checkpoint without `backbone_lora` tensors are refused (a
 `u2_lora.py` other than this tree's needs `--lora-code-digest`).
 
-Then either `merge_lora_into_base(model, path, alpha=meta["alpha"])` on plain linears, or
-`apply_lora_torchtune(model, rank=..., alpha=..., dropout=0.0, target_modules=...)` with the
-sidecar's values and `load_lora_adapter(model, path, expected_rank=...)`. Run
-`src.backends.u2_lora_export.check_fits(model, path, route="merge")` (or `route="load"`) first:
-both functions use only the keys a model has and drop the rest with a warning, so `check_fits`
-checks the paths, the shapes, that the modules suit the route (plain linears for a merge,
-`LoRALinear` layers for a load) and each `LoRALinear`'s alpha / rank. On the real U2 the
-leaf-label selection of `apply_lora_torchtune` also wraps every routed
-expert (14,592 more `LoRALinear` layers, about 1.2 billion extra adapter values at rank 32, with
-`lora_b` left at zero, and base weights rebuilt in the default dtype), so the merge is the lighter
-route. In bfloat16 the routes round differently (U2 adds a float32 low-rank result to a bfloat16
-output; a bfloat16 merge rounds the weight change to the weight's grid, which can absorb much of a
-short run's change), so only a float32 or float64 evaluation reproduces the trained outputs to
-rounding; `tests/test_u2_lora_export.py` checks that on the toy U2.
+Then use one of two routes, after `src.backends.u2_lora_export.check_fits(model, path,
+route="merge")` (or `route="load"`): both tools use only the keys a model has and drop the rest
+with a warning, so `check_fits` checks the paths where each tool looks them up, the shapes, that
+the modules suit the route and each `LoRALinear`'s alpha / rank. It takes a path for a merge only
+from `dict(model.named_modules())`, the merger's own mapping (which lists a module once, so an
+alias at a second path is refused), and only at an `nn.Linear`, the one module type the merger
+changes; a load needs a `LoRALinear` at a registered submodule path.
+
+- Merge: `u2_lora_export.merge_adapter(model, path)` folds `alpha / rank * B @ A` into the plain
+  linears where the model is, on each weight's device and in its dtype, with the sidecar's alpha
+  (it runs `check_fits` itself). `merge_lora_into_base(model, path, alpha=meta["alpha"])` gives
+  the same weights, bit for bit, for a model on the CPU, but it builds `B @ A` on the CPU, so for
+  a model on an XPU or CUDA device it fails with a device mismatch: move the model to the CPU
+  first (`model.to("cpu")`) and back afterwards (`model.to(device)`).
+- Load: `apply_lora_torchtune(model, rank=..., alpha=..., dropout=0.0, target_modules=...)` with
+  the sidecar's values, then `load_lora_adapter(model, path, expected_rank=...)`. Before
+  inference, first cast every `LoRALinear` to the model's dtype (`layer.to(dtype=torch.bfloat16)`
+  for each `LoRALinear` in `model.modules()`) and then move the wrapped model to its device
+  (`model.to(device)`), in that order, so the float32 copies (about 61 GB for the real U2's
+  routed experts) never reach the device: `apply_lora_torchtune` builds them on the default device in the default
+  dtype (the CPU and float32 unless changed), whatever the linear it replaces was, so without
+  that step an XPU, CUDA or bfloat16 model fails at its first `LoRALinear`. It copies the base
+  weights into that dtype, which must hold them exactly (float32 does for bfloat16 weights).
+  Cast only those layers: `model.to(dtype=...)` also casts the model's float32 tensors, such as
+  the rotary `inv_freq` buffer of the LLaDA2-MoE modeling code, which changes its outputs.
+
+On the real U2 the leaf-label selection of `apply_lora_torchtune` also wraps every routed expert
+(14,592 more `LoRALinear` layers, about 1.2 billion extra adapter values at rank 32, with `lora_b`
+left at zero, and base weights rebuilt in the default dtype), so the merge is the lighter route.
+In bfloat16 the routes round differently (U2 adds a float32 low-rank result to a bfloat16 output;
+casting the `LoRALinear` layers to bfloat16 rounds the low-rank factors, and a bfloat16 merge
+rounds the weight change to the weight's grid, which can absorb much of a short run's change), so
+only a float32 or float64 evaluation reproduces the trained outputs to rounding;
+`tests/test_u2_lora_export.py` checks that on the toy U2.
 
 ### Where a run writes, and what to watch
 

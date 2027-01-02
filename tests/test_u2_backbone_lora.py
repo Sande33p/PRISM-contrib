@@ -6,15 +6,20 @@ With ``options.backbone_lora`` the run attaches low-rank adapters to the frozen 
 zero change, that text-only and observation rows give them gradients, that a forward the adapters
 miss is refused before its loss is used and that applying them twice is refused, that every
 window logs their changed calls and ``lora_b`` norm, that the gradient sync, the clip, the
-non-finite guard, the checkpoint and the verified resume cover them, that the run config and the
-design of the LoRA smoke compose and check the Tulu 3 root at startup, and that a run without the
-option is the frozen run it was. The toy U2 of the backend tests stands in for the real weights;
-the two-process run uses gloo on the CPU. Nothing is downloaded. Results are wiring evidence, not
+non-finite guard, the checkpoint and the verified resume cover them (a stopped run resumed from
+its checkpoint, with each rank's random state and stream cursors and the log roll-back, is the
+uninterrupted run bit for bit, in one process and over two gloo ranks; a checkpoint without the
+per-rank state still resumes), that settings built directly get the run config's checks, that the
+low-rank path stays float32 inside an autocast region, that the run config and the design of the
+LoRA smoke compose and check the Tulu 3 root at startup, and that a run without the option is the
+frozen run it was. The toy U2 of the backend tests stands in for the real weights; the
+two-process runs use gloo on the CPU. Nothing is downloaded. Results are wiring evidence, not
 checkpoint parity.
 """
 
 from __future__ import annotations
 
+import datetime
 import hashlib
 import json
 import multiprocessing as mp
@@ -25,6 +30,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
+import src.model as model_module
 import torch
 import torch.distributed as dist
 import torch.nn.functional as F
@@ -40,6 +46,7 @@ from test_launch_u2 import DESIGNS, _asset_env, _run, _run_config, _u2_args
 from test_train_u2_backend import (
     LOADER,
     Poison,
+    _DropoutImage,
     _free_port,
     backbone_state,
     install,
@@ -234,6 +241,60 @@ def test_the_run_refuses_bad_settings_before_the_manifest_loads(tmp_path):
     )
     frozen, _ = bt.workflow_config(section()[bt.SECTION], **base)
     assert len({config.digest, other.digest, frozen.digest}) == 3
+
+
+@pytest.mark.parametrize(
+    ("settings", "match"),
+    [
+        (u2_lora.U2LoRASettings(4, 8.0, 0.05), "dropout must be 0.0"),
+        (u2_lora.U2LoRASettings(0, 8.0), "rank must be a positive integer"),
+        (u2_lora.U2LoRASettings(True, 8.0), "rank must be a positive integer"),
+        (u2_lora.U2LoRASettings(4, -1.0), "alpha must be positive"),
+        (u2_lora.U2LoRASettings(4, float("nan")), "alpha must be a finite number"),
+        (u2_lora.U2LoRASettings(4, 8.0, targets=("lm_head",)), "not adaptable"),
+        (u2_lora.U2LoRASettings(4, 8.0, targets="dense"), "nonempty list of leaf labels"),
+        (u2_lora.U2LoRASettings(4, 8.0, learning_rate=-1.0), "learning_rate must be nonnegative"),
+    ],
+    ids=("dropout", "rank0", "rank_bool", "alpha", "alpha_nan", "lm_head", "text", "rate"),
+)
+def test_direct_settings_are_checked_before_any_adapter_is_allocated(settings, match, monkeypatch):
+    """A U2LoRASettings built directly gets the checks of options.backbone_lora, first."""
+    backend = toy_backend(monkeypatch).backend
+    made = []
+    original = u2_lora._LowRank.__init__
+
+    def spy(self, lora_a, lora_b):
+        made.append(tuple(lora_a.shape))
+        original(self, lora_a, lora_b)
+
+    monkeypatch.setattr(u2_lora._LowRank, "__init__", spy)
+    with pytest.raises(ValueError, match=match):
+        backend.attach_backbone_lora(settings, seed=0)
+    with pytest.raises(ValueError, match=match):
+        u2_lora.U2BackboneLoRA(backend._forward, settings, seed=0)
+    assert made == [] and backend.backbone_lora is None
+    with pytest.raises(TypeError, match="settings must be U2LoRASettings"):
+        backend.attach_backbone_lora(dict(LORA), seed=0)
+    assert made == []
+
+
+def test_direct_settings_are_normalized_as_the_run_configs(monkeypatch):
+    """The same settings give the same adapters and identity however they are given."""
+    direct = u2_lora.U2LoRASettings(4, 8, 0, ("up_proj", "query_key_value"), 1)
+    parsed = _settings(target_modules=["up_proj", "query_key_value"], learning_rate=1)
+    assert parsed == u2_lora.U2LoRASettings(4, 8.0, 0.0, ("query_key_value", "up_proj"), 1.0)
+    assert u2_lora.check_settings(direct) == parsed
+    assert u2_lora.check_settings(u2_lora.U2LoRASettings(4, 8.0, targets=None)) == _settings()
+    lora = toy_backend(monkeypatch).backend.attach_backbone_lora(direct, seed=0)
+    settings = lora.settings
+    assert settings == parsed and settings.targets == ("query_key_value", "up_proj")
+    values = (settings.alpha, settings.dropout, settings.learning_rate)
+    assert all(type(value) is float for value in values)
+    assert lora.settings.record() == parsed.record()
+    again = toy_backend(monkeypatch).backend.attach_backbone_lora(parsed, seed=0)
+    assert lora.identity() == again.identity()
+    for (name, a), (_, b) in zip(lora.named_parameters(), again.named_parameters(), strict=True):
+        assert torch.equal(a, b), name
 
 
 # ---- the backend: adapters outside the bound model ------------------------------------------
@@ -502,6 +563,52 @@ def test_applying_the_adapters_twice_is_refused(monkeypatch):
     with torch.no_grad(), lora.applied():
         torch.testing.assert_close(F.linear(x, linear.weight), once, rtol=1e-12, atol=1e-12)
     _loss(backend, batch)
+
+
+@pytest.mark.parametrize("dtype", (torch.float32, torch.bfloat16), ids=str)
+def test_the_low_rank_path_runs_in_float32_inside_an_autocast_region(dtype, monkeypatch):
+    """An enclosing torch.autocast does not cast the adapters' projections to bfloat16."""
+    backend = toy_backend(monkeypatch, dtype).backend
+    lora = backend.attach_backbone_lora(_settings(), seed=1)
+    _perturb(lora, scale=0.3)
+    label = TOY_LABELS[0]
+    linear = dict(backend.module.model.named_modules())[label]
+    pair = lora.adapters[label.replace(".", "-")]
+    assert pair.lora_a.dtype == pair.lora_b.dtype == torch.float32
+    x = torch.randn((5, linear.in_features), generator=generator(4)).to(dtype)
+    with torch.no_grad():
+        plain = lora.delta(pair, x)
+        with torch.autocast("cpu", dtype=torch.bfloat16):
+            inside = lora.delta(pair, x)
+            base = F.linear(x, linear.weight)
+            with lora.applied() as calls:
+                adapted = F.linear(x, linear.weight)
+    assert plain.dtype == inside.dtype == torch.float32 and torch.equal(inside, plain)
+    # The mode adds the float32 correction to autocast's bfloat16 base output, and counts it.
+    assert base.dtype == adapted.dtype == torch.bfloat16
+    assert torch.equal(adapted, base + plain.to(torch.bfloat16)) and calls[label] == 1
+    # The same holds in a whole training forward: every correction it adds is the one computed
+    # with autocast off, and the count check passes.
+    batch = backend.compile([example("t", None, "5 6", "7 8 9")], mode="train", rng=generator(5))
+    seen = []
+    delta = u2_lora.U2BackboneLoRA.delta
+
+    def recorded(self, pair, hidden):
+        out = delta(self, pair, hidden)
+        with torch.autocast("cpu", enabled=False):
+            again = delta(self, pair, hidden)
+        seen.append((out.dtype, torch.equal(out, again)))
+        return out
+
+    monkeypatch.setattr(u2_lora.U2BackboneLoRA, "delta", recorded)
+    lora.take_calls()
+    with torch.autocast("cpu", dtype=torch.bfloat16):
+        (term,) = backend.training_terms(batch, rng=generator(0))
+    assert seen == [(torch.float32, True)] * len(TOY_LABELS)
+    assert lora.take_calls() == len(TOY_LABELS)
+    term.loss_sum.backward()
+    assert all(p.grad is not None and p.grad.dtype == torch.float32 for p in lora.parameters())
+    assert _modes() == []
 
 
 # ---- the trainer: the backbone_lora group ----------------------------------------------------
@@ -792,6 +899,133 @@ def test_a_group_rate_for_the_connector_or_an_unknown_group_is_refused(tmp_path,
             aw.ArmTrainer(config, adapter, bt.build_provider(config), plan, manifest_digest="x")
 
 
+# ---- a resume with adapters: per-rank state, random state, stream cursors, log roll-back ------
+
+# Four windows with a checkpoint every second one; the plan draws text_lm (Tulu 3) in windows 1 to
+# 3. A run stopped at window 3 has logged window 2 after its last checkpoint (window 2), which a
+# resume from that checkpoint runs again.
+RESUMED_RUN = {
+    "regime": "joint_6task_tulu3",
+    "windows": 4,
+    "accumulation": 6,
+    "save_every": 2,
+    "options": {"text_route_only": True, "backbone_lora": {**LORA, "learning_rate": 2e-3}},
+}
+TULU_FILE = ts.FINGERPRINT_FILE
+
+
+def _lines(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def _timeless(entries):
+    return [{key: value for key, value in entry.items() if key != "wall_time"} for entry in entries]
+
+
+def _check_resumed(whole, split, windows):
+    """What a resumed adapter run must share with the uninterrupted one, bit for bit."""
+    _same(_state(whole, windows), _state(split, windows))
+    for rank in (0, 1):
+        name = f"checkpoints/step-{windows:06d}/state_rank{rank}.pt"
+        want, got = (torch.load(root / name, weights_only=True) for root in (whole, split))
+        assert torch.equal(want["rng"]["cpu"], got["rng"]["cpu"])
+        assert want["stream_cursors"] == got["stream_cursors"]
+        assert got["stream_cursors"][TULU_FILE.format(rank=rank)]["rows"] > 0
+    # One entry per window, each with the adapters' values, as the uninterrupted run logged it.
+    log = _log(split)
+    assert log == _log(whole) and [entry["window"] for entry in log] == list(range(windows))
+    for entry in log:
+        assert set(entry["adapter"]) == {bt.LORA_CALLS, bt.LORA_B_NORM}
+        assert entry["adapter"][bt.LORA_CALLS] > 0 and entry["adapter"][bt.LORA_B_NORM] > 0
+    perf = _perf(split)
+    assert _timeless(perf) == _timeless(_perf(whole))
+    assert [row["step"] for row in perf] == list(range(1, windows + 1))
+    return log
+
+
+def _same_traces(whole, split):
+    """Every stream trace file of the resumed run is the uninterrupted run's: the same rows."""
+    files = sorted(path.name for path in whole.iterdir())
+    assert TULU_FILE.format(rank=1) in files
+    assert sorted(path.name for path in split.iterdir()) == files
+    for file in files:
+        assert (split / file).read_text() == (whole / file).read_text(), file
+
+
+def test_a_stopped_adapter_run_resumes_as_the_uninterrupted_run(tmp_path, toy, monkeypatch):
+    """PR #19's resume with adapters attached reproduces the uninterrupted run bit for bit.
+
+    A frozen image encoder that runs dropout draws from each rank's random state, and text_lm
+    comes from a Tulu 3 stream with cursors. The split run logs window 2 after its last
+    checkpoint and stops at window 3; resumed from that checkpoint in the same output directory,
+    it restores the adapters, the optimizer and the schedule from state.pt and the random state
+    and the stream cursors from state_rank<r>.pt, and moves window 2's entries (adapter values
+    included) to the rollback files, so each log keeps one entry per window.
+    """
+    monkeypatch.setattr(model_module, "ImageEncoder", _DropoutImage)
+    tulu = _tulu_root(tmp_path / "tulu3")
+    _use_streams(monkeypatch, tulu, tmp_path / "trace-whole")
+    assert run(_lora_section(**RESUMED_RUN), tmp_path / "whole").stepped_windows == 4
+    plan = rt.SchedulePlan.from_json((tmp_path / "whole" / aw.PLAN_FILE).read_text())
+    tulu_windows = {record.window for record in plan.records if record.source == "text_lm"}
+    assert min(tulu_windows) < 2 <= max(tulu_windows)  # Tulu rows on both sides of the resume
+    split = tmp_path / "split"
+    _use_streams(monkeypatch, tulu, tmp_path / "trace")
+    with pytest.raises(aw.Interrupted, match="window 3 microbatch 0"):
+        run(_lora_section(**RESUMED_RUN), split, stop=lambda window, microbatch: window == 3)
+    assert [entry["window"] for entry in _log(split)] == [0, 1, 2]
+    stopped = _log(split)[2]
+    assert toy.backend.backbone_lora is None  # detached on the way out
+    checkpoint = split / "checkpoints" / "step-000002"
+    for rank in (0, 1):
+        saved = torch.load(checkpoint / f"state_rank{rank}.pt", weights_only=True)
+        assert saved["stream_cursors"][TULU_FILE.format(rank=rank)]["rows"] > 0
+    resumed = run(_lora_section(**RESUMED_RUN, resume=str(checkpoint)), split)
+    assert resumed.next_window == 4 and resumed.stepped_windows == 4
+    log = _check_resumed(tmp_path / "whole", split, 4)
+    # The stopped run's window 2 is kept apart, as it was logged: the same as the rerun's.
+    header, *moved = _lines(split / "train_log.rolled_back.jsonl")
+    assert (header["log"], header["start_window"], header["entries"]) == (aw.LOG_FILE, 2, 1)
+    assert moved == [stopped] == [log[2]]
+    header, *moved = _lines(split / "perf.rolled_back.jsonl")
+    assert (header["start_window"], header["entries"]) == (2, 1) and moved[0]["step"] == 3
+    assert moved[0][f"adapter/{bt.LORA_CALLS}"] == log[2]["adapter"][bt.LORA_CALLS]
+    assert moved[0][f"adapter/{bt.LORA_B_NORM}"] == log[2]["adapter"][bt.LORA_B_NORM]
+    # The streams served the same rows: every rank's trace file is the uninterrupted run's.
+    _same_traces(tmp_path / "trace-whole", tmp_path / "trace")
+    # The dropout draws matter here: without the saved random state the resume differs.
+    for path in checkpoint.glob("state_rank*.pt"):
+        path.unlink()
+    _use_streams(monkeypatch, tulu, tmp_path / "trace")
+    run(_lora_section(**RESUMED_RUN, resume=str(checkpoint)), tmp_path / "legacy")
+    with pytest.raises(AssertionError):
+        _same(_state(tmp_path / "whole", 4), _state(tmp_path / "legacy", 4))
+
+
+def test_an_adapter_checkpoint_without_per_rank_state_still_resumes(tmp_path, toy, caplog):
+    """A LoRA checkpoint written before PR #19's per-rank state resumes, with a warning."""
+    rate = {"backbone_lora": {**LORA, "learning_rate": 2e-3}}
+    run(_lora_section(options=rate), tmp_path / "whole")
+    split = tmp_path / "split"
+    run(_lora_section(options=rate, until_window=2), split)
+    checkpoint = split / "checkpoints" / "step-000002"
+    for path in checkpoint.glob("state_rank*.pt"):
+        path.unlink()
+    assert not list(checkpoint.glob("state_rank*.pt"))
+    with caplog.at_level("WARNING", logger="src.training.trainer_zone_a_new"):
+        done = run(_lora_section(options=rate, resume=str(checkpoint)), split)
+    assert done.next_window == 3 and done.stepped_windows == 3
+    assert "has no state_rank<r>.pt files, as checkpoints saved before they were added" in (
+        caplog.text
+    )
+    # Nothing in this toy draws from the random state, so the run is still the uninterrupted one.
+    _same(_state(tmp_path / "whole", 3), _state(split, 3))
+    log = _log(split)
+    assert log == _log(tmp_path / "whole") and [entry["window"] for entry in log] == [0, 1, 2]
+    assert all(entry["adapter"][bt.LORA_CALLS] == 2 * len(TOY_LABELS) for entry in log)
+    assert (split / "checkpoints" / "step-000003" / "state_rank1.pt").exists()
+
+
 # ---- two processes over gloo -------------------------------------------------------------
 
 
@@ -879,6 +1113,87 @@ def test_two_gloo_ranks_sync_the_adapters(tmp_path, toy):
         assert [entry["adapter"]["lora_b_norm"] for entry in log] == pytest.approx(norms, rel=1e-5)
     state = _state(tmp_path / "gloo", 3)
     assert any(key.startswith("backbone_lora.") for key in state["trainable"])
+
+
+def _resume_worker(rank, world, port, out, extra, queue, tulu, trace, stop_window):
+    """One gloo rank of ``RESUMED_RUN``: the dropout encoder, Tulu 3 and modality streams."""
+    os.environ.update(MASTER_ADDR="127.0.0.1", MASTER_PORT=str(port))
+    for name in ("HF_HUB_OFFLINE", "TRANSFORMERS_OFFLINE", "HF_DATASETS_OFFLINE"):
+        os.environ[name] = "1"
+    torch.set_num_threads(1)
+    dist.init_process_group(
+        "gloo", rank=rank, world_size=world, timeout=datetime.timedelta(seconds=60)
+    )
+    patch = pytest.MonkeyPatch()
+    try:
+        install(patch)
+        patch.setattr(model_module, "ImageEncoder", _DropoutImage)
+        _use_streams(patch, Path(tulu), Path(trace))
+        torch.manual_seed(100)  # one start for the frozen stand-in encoders on every rank
+        model = bt.build_model(model_config(), "cpu")
+        result = bt.train_adapter_backend(
+            _lora_section(**extra),
+            model_config(),
+            rank=rank,
+            world_size=world,
+            device="cpu",
+            output_dir=out,
+            seed=1,
+            model=model,
+            stop=None if stop_window is None else (lambda window, _: window == stop_window),
+        )
+        queue.put((rank, result.next_window, None))
+    except BaseException as error:  # noqa: BLE001
+        queue.put((rank, None, f"{type(error).__name__}: {error}"))
+    finally:
+        patch.undo()
+        if dist.is_initialized():
+            dist.destroy_process_group()
+
+
+def _launch_resume(out, tulu, trace, stop_window=None, **extra):
+    ctx = mp.get_context("spawn")
+    queue = ctx.Queue()
+    port = _free_port()
+    args = (str(out), {**RESUMED_RUN, **extra}, queue, str(tulu), str(trace), stop_window)
+    procs = [ctx.Process(target=_resume_worker, args=(r, 2, port, *args)) for r in range(2)]
+    for proc in procs:
+        proc.start()
+    results = [queue.get(timeout=240) for _ in procs]
+    for proc in procs:
+        proc.join(timeout=60)
+    return {rank: (window, error) for rank, window, error in results}
+
+
+def test_two_gloo_ranks_resume_a_stopped_adapter_run_as_the_uninterrupted_run(tmp_path):
+    """The single-process resume above, with one process per rank: each restores its own."""
+    tulu = _tulu_root(tmp_path / "tulu3")
+    whole, split = tmp_path / "whole", tmp_path / "split"
+    assert _launch_resume(whole, tulu, tmp_path / "trace-whole") == {0: (4, None), 1: (4, None)}
+    stopped = _launch_resume(split, tulu, tmp_path / "trace", stop_window=3)
+    for rank in (0, 1):
+        window, error = stopped[rank]
+        assert window is None and error.startswith("Interrupted: stopped at window 3"), stopped
+    assert [entry["window"] for entry in _log(split)] == [0, 1, 2]
+    checkpoint = split / "checkpoints" / "step-000002"
+    again = _launch_resume(split, tulu, tmp_path / "trace", resume=str(checkpoint))
+    assert again == {0: (4, None), 1: (4, None)}
+    log = _check_resumed(whole, split, 4)
+    header, *moved = _lines(split / "train_log.rolled_back.jsonl")
+    assert (header["start_window"], header["entries"]) == (2, 1) and moved == [log[2]]
+    # Each process saved its own rank's cursors and checked every rank's files against them.
+    states = [torch.load(checkpoint / f"state_rank{rank}.pt", weights_only=True) for rank in (0, 1)]
+    assert set(states[0]["stream_cursors"]).isdisjoint(states[1]["stream_cursors"])
+    for rank, state in enumerate(states):
+        assert state["stream_cursors"][TULU_FILE.format(rank=rank)]["rows"] > 0
+    _same_traces(tmp_path / "trace-whole", tmp_path / "trace")
+    # Without the saved random states the dropout draws of the replayed windows differ.
+    for path in checkpoint.glob("state_rank*.pt"):
+        path.unlink()
+    legacy = _launch_resume(tmp_path / "legacy", tulu, tmp_path / "trace", resume=str(checkpoint))
+    assert legacy == {0: (4, None), 1: (4, None)}
+    with pytest.raises(AssertionError):
+        _same(_state(whole, 4), _state(tmp_path / "legacy", 4))
 
 
 # ---- the LoRA smoke: run config and design ---------------------------------------------------

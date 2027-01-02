@@ -35,7 +35,12 @@ MoE layer (256 in U2, each seeing a small share of the tokens), the router and `
 never adapted. ``lora_a`` starts Kaiming-uniform (``a = sqrt(5)``, as torchtune's
 ``LoRALinear``) from a seeded generator on the CPU and ``lora_b`` at zero, so a fresh adapter
 leaves every output unchanged. The adapter tensors are float32 (float64 for a float64 model);
-the low-rank path runs in that dtype and its result is cast to the dtype of the base output.
+the low-rank path runs in that dtype with autocast off, as U2's projector and router do, so an
+enclosing ``torch.autocast`` region does not run it in bfloat16 or float16; its result is cast to
+the dtype of the base output.
+
+Settings given as a ``U2LoRASettings`` rather than through ``options.backbone_lora`` get the
+same checks and normal form (:func:`check_settings`) before any adapter tensor is allocated.
 """
 
 from __future__ import annotations
@@ -55,6 +60,8 @@ import torch
 import torch.nn.functional as F
 from torch import Tensor, nn
 from torch.overrides import TorchFunctionMode
+
+from ..modules.projector import autocast_off
 
 IMPLEMENTATION: Final = "u2-backbone-lora-v1"
 OPTION: Final = "backbone_lora"
@@ -112,9 +119,9 @@ def parse_settings(value: object) -> U2LoRASettings | None:
     """Return the settings of ``options.backbone_lora``; None (or no key) attaches no adapter.
 
     ``rank`` (default 32) is a positive integer and ``alpha`` (default 64) a positive number.
-    ``dropout`` must be 0.0: a dropout mask would come from the global random state, which the
-    trainer's checkpoint does not hold, so a verified resume would no longer replay the run it
-    continues. ``target_modules`` (default: all of :data:`LORA_TARGETS`) lists leaf labels of
+    ``dropout`` must be 0.0: the adapters have no dropout path (the low-rank correction is added
+    as it is), so another value would record a setting the run does not apply.
+    ``target_modules`` (default: all of :data:`LORA_TARGETS`) lists leaf labels of
     :data:`LORA_TARGETS`. ``learning_rate`` (default: the run's ``learning_rate``) is the rate of
     the ``backbone_lora`` optimizer group.
     """
@@ -138,9 +145,9 @@ def parse_settings(value: object) -> U2LoRASettings | None:
     dropout = _number(value.get("dropout", 0.0), "dropout")
     if dropout != 0.0:
         raise ValueError(
-            f"options.{OPTION}.dropout must be 0.0, got {dropout!r}: a dropout mask would draw "
-            "from the global random state, which the checkpoint does not hold, so a resumed run "
-            "would not replay the run it continues"
+            f"options.{OPTION}.dropout must be 0.0, got {dropout!r}: the U2 adapters have no "
+            "dropout path (the low-rank correction is added as it is), so another value would "
+            "record a setting the run does not apply"
         )
     targets = _targets(value.get("target_modules"))
     rate = value.get("learning_rate")
@@ -174,6 +181,33 @@ def _targets(value: object) -> tuple[str, ...]:
             "experts, the router and lm_head are never adapted)"
         )
     return tuple(label for label in LORA_TARGETS if label in value)
+
+
+def check_settings(settings: object) -> U2LoRASettings:
+    """Return a ``U2LoRASettings`` checked and normalized as :func:`parse_settings` gives it.
+
+    Built directly, the dataclass checks nothing. Here it gets the checks of
+    ``options.backbone_lora`` (a positive integer ``rank``, a positive ``alpha``, ``dropout``
+    0.0, known targets, a nonnegative ``learning_rate``) and the same normal form (``alpha``,
+    ``dropout`` and ``learning_rate`` as floats, the targets as a tuple in plan order, with
+    ``targets`` None standing for all of them), so the adapters and their identity are those of
+    the same settings given in the run config. Raises ``TypeError`` for anything but a
+    ``U2LoRASettings`` and ``ValueError`` for settings the run config would refuse.
+    """
+    if type(settings) is not U2LoRASettings:
+        raise TypeError(f"settings must be U2LoRASettings; got {type(settings).__name__}")
+    checked = parse_settings(
+        {
+            "rank": settings.rank,
+            "alpha": settings.alpha,
+            "dropout": settings.dropout,
+            "target_modules": settings.targets,
+            "learning_rate": settings.learning_rate,
+        }
+    )
+    if checked is None:  # parse_settings gives None only for None
+        raise ValueError("no adapter settings")
+    return checked
 
 
 def select_targets(plan: Any, targets: Sequence[str]) -> list[tuple[str, nn.Linear]]:
@@ -219,16 +253,17 @@ def _code_digest() -> str:
 class U2BackboneLoRA(nn.Module):
     """Low-rank adapters on the frozen U2 backbone, kept outside the bound model.
 
-    Build it with ``U2Backend.attach_backbone_lora``. ``adapters`` holds one ``_LowRank`` per
-    adapted linear, keyed by the linear's qualified label with dots as dashes; ``labels`` lists
-    those labels in plan order. The tensors are created on the CPU from a generator seeded with
-    ``seed`` and moved to the model's device.
+    Build it with ``U2Backend.attach_backbone_lora``. The given settings are checked and
+    normalized first (:func:`check_settings`), before any tensor is allocated; ``settings`` holds
+    the normalized ones. ``adapters`` holds one ``_LowRank`` per adapted linear, keyed by the
+    linear's qualified label with dots as dashes; ``labels`` lists those labels in plan order.
+    The tensors are created on the CPU from a generator seeded with ``seed`` and moved to the
+    model's device.
     """
 
     def __init__(self, forward: Any, settings: U2LoRASettings, *, seed: int) -> None:
         super().__init__()
-        if type(settings) is not U2LoRASettings:
-            raise TypeError(f"settings must be U2LoRASettings; got {type(settings).__name__}")
+        settings = check_settings(settings)
         if type(seed) is not int or seed < 0:
             raise ValueError(f"the LoRA seed must be a nonnegative integer, got {seed!r}")
         plan = forward._plan
@@ -281,9 +316,14 @@ class U2BackboneLoRA(nn.Module):
         return "sha256:" + hashlib.sha256(text.encode("ascii")).hexdigest()
 
     def delta(self, pair: _LowRank, hidden: Tensor) -> Tensor:
-        """Return ``scale * B(A(hidden))`` in the adapter dtype."""
-        low = F.linear(hidden.to(pair.lora_a.dtype), pair.lora_a)
-        return F.linear(low, pair.lora_b) * self.scale
+        """Return ``scale * B(A(hidden))`` in the adapter dtype.
+
+        Autocast is off for both projections: an enclosing ``torch.autocast`` region would
+        otherwise run them in bfloat16 or float16 even after the cast of ``hidden``.
+        """
+        with autocast_off(hidden.device):
+            low = F.linear(hidden.to(pair.lora_a.dtype), pair.lora_a)
+            return F.linear(low, pair.lora_b) * self.scale
 
     def add_delta(
         self,
@@ -418,6 +458,7 @@ __all__ = [
     "U2BackboneLoRA",
     "U2LoRANotAppliedError",
     "U2LoRASettings",
+    "check_settings",
     "parse_settings",
     "select_targets",
 ]

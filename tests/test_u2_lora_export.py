@@ -8,7 +8,12 @@ tests (the paths of the bound plan's linears), gives the outputs of the adapted 
 otherwise; a stand-in that mirrors torchtune's ``LoRALinear`` runs everywhere) and through
 ``merge_lora_into_base`` on plain linears. They also pin the exported tensors against
 ``W + alpha / rank * B @ A``, the sidecar, the refusals and the command line, on a synthetic
-``state.pt`` and on a checkpoint of a toy training run. Nothing is downloaded. Results are wiring
+``state.pt`` and on a checkpoint of a toy training run; that ``check_fits`` finds a path where
+each tool does (``named_modules()`` for a merge) and needs an ``nn.Linear`` for a merge; that
+``merge_adapter`` is ``merge_lora_into_base`` on the CPU and merges where the model is (the meta
+device and a one-device check stand in for an accelerator; on a machine with an XPU, CUDA or MPS
+device the tests also run there); the load route's device and dtype step; and that an overwrite
+that fails at any step leaves the previous files. Nothing is downloaded. Results are wiring
 evidence, not checkpoint parity.
 """
 
@@ -19,6 +24,7 @@ import copy
 import hashlib
 import json
 import math
+import os
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -41,11 +47,14 @@ from src.utils import lora_utils
 from src.utils.lora_utils import apply_lora_torchtune, load_lora_adapter, merge_lora_into_base
 from tools import export_u2_lora as cli
 from torch import nn
+from torch.overrides import TorchFunctionMode
+from torch.utils._pytree import tree_leaves
 
 from test_train_u2_backend import LOADER, install, run, section
 from test_u2_native_contract import (
     EOA,
     SYNTHETIC,
+    additive_mask,
     build_toy,
     native,
     oracle_logits,
@@ -475,6 +484,330 @@ def test_check_fits_refuses_a_model_of_other_shapes():
         check_fits(oracle, adapter, route="both")
 
 
+class _Projection(nn.Module):
+    """A linear map that is not an ``nn.Linear``: merge_lora_into_base skips it."""
+
+    def __init__(self, linear):
+        super().__init__()
+        self.weight = nn.Parameter(linear.weight.detach().clone())
+
+    def forward(self, x):
+        return F.linear(x, self.weight)
+
+
+class _SubLinear(nn.Linear):
+    """An ``nn.Linear`` subclass: merge_lora_into_base merges into it."""
+
+
+def _weights(model):
+    return {key: value.detach().clone() for key, value in model.state_dict().items()}
+
+
+def test_a_merge_needs_an_nn_linear_at_a_path_of_the_mergers_own_mapping(tmp_path, caplog):
+    """check_fits(route="merge") finds paths as merge_lora_into_base does and needs nn.Linear."""
+    _, oracle, lora = _trained()
+    written = write_adapter(adapter_from_lora(lora), tmp_path)
+    dense = "model.layers.0.attention.dense"
+    # A shape-compatible linear map that is not an nn.Linear: merge_lora_into_base would skip it
+    # with a warning and merge the other nine, so the check refuses the model.
+    other = copy.deepcopy(oracle)
+    other.model.layers[0].attention.dense = _Projection(oracle.get_submodule(dense))
+    with pytest.raises(
+        U2LoRAExportError,
+        match=rf"1 of 10 linears\): {dense}: a _Projection, not an nn.Linear, which merge_lora",
+    ):
+        check_fits(other, written.adapter, route="merge")
+    before = _weights(other)
+    with caplog.at_level("WARNING", logger="src.utils.lora_utils"):
+        merge_lora_into_base(other, str(written.adapter), alpha=ALPHA)
+    assert f"Skipping merge for {dense}" in caplog.text
+    assert torch.equal(other.state_dict()[f"{dense}.weight"], before[f"{dense}.weight"])
+    # An nn.Linear subclass is an nn.Linear to the merger: accepted and merged.
+    sub = copy.deepcopy(oracle)
+    linear = oracle.get_submodule(dense)
+    replaced = _SubLinear(linear.in_features, linear.out_features, bias=False).double()
+    replaced.load_state_dict(linear.state_dict())
+    sub.model.layers[0].attention.dense = replaced
+    assert check_fits(sub, written.adapter, route="merge") == len(TOY_LABELS)
+    assert u2_lora_export.merge_adapter(sub, written.adapter) == len(TOY_LABELS)
+    a, b = _pair(lora, dense)
+    assert torch.equal(replaced.weight, linear.weight + lora.scale * (b @ a))
+
+
+def test_an_alias_is_refused_for_a_merge_and_taken_for_a_load(peft, tmp_path, caplog):
+    """merge_lora_into_base's dict(named_modules()) lists a module once; load_state_dict does not."""
+    _, oracle, lora = _trained()
+    # Paths under a second registration of the backbone: "alias.layers.<i>...".
+    adapter = adapter_from_lora(lora, strip_prefix="model.", key_prefix="alias.")
+    written = write_adapter(adapter, tmp_path)
+    aliased = copy.deepcopy(oracle)
+    aliased.alias = aliased.model
+    assert aliased.get_submodule("alias.layers.0.attention.dense") is not None  # resolvable
+    with pytest.raises(
+        U2LoRAExportError,
+        match=r"10 of 10 linears\): alias.layers.0.attention.query_key_value: not a path of the "
+        r"model's named_modules\(\), where merge_lora_into_base looks it up",
+    ):
+        check_fits(aliased, written.adapter, route="merge")
+    before = _weights(aliased)
+    with pytest.raises(U2LoRAExportError, match="not a path of the model's named_modules"):
+        u2_lora_export.merge_adapter(aliased, written.adapter)
+    with caplog.at_level("WARNING", logger="src.utils.lora_utils"):
+        merge_lora_into_base(aliased, str(written.adapter), alpha=ALPHA)  # a silent no-op
+    assert "Skipping merge for alias.layers.0.attention.dense" in caplog.text
+    assert all(torch.equal(value, before[key]) for key, value in aliased.state_dict().items())
+    # Rooted at the registered path the same adapter merges.
+    assert check_fits(aliased.model, adapter_from_lora(lora, strip_prefix="model."), route="merge")
+    # load_state_dict walks every registered child, the alias too: the load takes it.
+    wrapped = copy.deepcopy(oracle)
+    with default_dtype(torch.float64):
+        apply_lora_torchtune(
+            wrapped, rank=RANK, alpha=ALPHA, dropout=0.0, target_modules=list(LORA_TARGETS)
+        )
+    wrapped.alias = wrapped.model
+    assert check_fits(wrapped, written.adapter, route="load") == len(TOY_LABELS)
+    load_lora_adapter(wrapped, str(written.adapter), expected_rank=RANK)
+    for label in TOY_LABELS:
+        a, b = _pair(lora, label)
+        layer = wrapped.get_submodule(label)
+        assert torch.equal(layer.lora_a.weight, a) and torch.equal(layer.lora_b.weight, b)
+    # An attribute that is not a registered submodule: get_submodule finds it, neither tool does.
+    hidden = copy.deepcopy(wrapped)
+    del hidden.alias
+    object.__setattr__(hidden, "alias", hidden.model)
+    assert "alias" not in dict(hidden.named_children())
+    for route, match in (
+        ("load", "not a registered submodule path, which load_lora_adapter's load_state_dict"),
+        ("merge", "not a path of the model's named_modules"),
+    ):
+        with pytest.raises(U2LoRAExportError, match=match):
+            check_fits(hidden, written.adapter, route=route)
+
+
+# ---- devices and dtypes ---------------------------------------------------------------------
+
+
+class _OneDevice(TorchFunctionMode):
+    """Refuse a torch call whose tensors live on more than one device, as XPU and CUDA kernels do.
+
+    On a machine without an accelerator the meta device stands in for one: a meta tensor mixes
+    with a CPU one without an error otherwise. Zero-dimensional tensors are left out, as torch
+    lets a CPU scalar tensor meet a tensor on any device.
+    """
+
+    def __torch_function__(self, func, types, args=(), kwargs=None):
+        kwargs = kwargs or {}
+        devices = {
+            leaf.device
+            for leaf in tree_leaves((args, kwargs))
+            if isinstance(leaf, torch.Tensor) and leaf.dim() > 0
+        }
+        if len(devices) > 1:
+            found = sorted(str(device) for device in devices)
+            raise RuntimeError(f"Expected all tensors to be on the same device, but found {found}")
+        return func(*args, **kwargs)
+
+
+def _accelerator():
+    """An accelerator of this machine for the device tests (XPU, CUDA, MPS), or None."""
+    xpu = getattr(torch, "xpu", None)
+    if xpu is not None and xpu.is_available():
+        return torch.device("xpu")
+    if torch.cuda.is_available():
+        return torch.device("cuda")
+    if torch.backends.mps.is_available():
+        return torch.device("mps")
+    return None
+
+
+ACCELERATOR = _accelerator()
+needs_accelerator = pytest.mark.skipif(ACCELERATOR is None, reason="no XPU, CUDA or MPS device")
+
+
+def _logits_on(model, text, device, dtype):
+    """``oracle_logits`` with the inputs on ``device``."""
+    ids = text.input_ids.clamp_min(0)
+    with torch.no_grad():
+        return model(
+            ids[None, :, None].expand(1, -1, 8).to(device),
+            text.type_ids[None].to(device),
+            attention_mask=additive_mask(text.attention_allowed(), dtype).to(device),
+            infer_mmu=True,
+            is_clean=text.is_clean[None].long().to(device),
+            position_ids=text.position_ids[None].to(device),
+        )
+
+
+@pytest.mark.parametrize("dtype", (torch.float64, torch.float32, torch.bfloat16), ids=str)
+def test_the_merge_helper_is_merge_lora_into_base_on_the_cpu(tmp_path, dtype):
+    _, oracle, lora = _trained(dtype)
+    written = write_adapter(adapter_from_lora(lora), tmp_path)
+    merged = copy.deepcopy(oracle)
+    merge_lora_into_base(merged, str(written.adapter), alpha=written.record["alpha"])
+    want = merged.state_dict()
+    for adapter in (written.adapter, str(written.adapter), adapter_from_lora(lora)):
+        model = copy.deepcopy(oracle)
+        assert u2_lora_export.merge_adapter(model, adapter) == len(TOY_LABELS)
+        for key, value in model.state_dict().items():
+            assert value.dtype == dtype and torch.equal(value, want[key]), key
+    changed = {
+        key for key, value in want.items() if not torch.equal(value, oracle.state_dict()[key])
+    }
+    assert changed <= {f"{label}.weight" for label in TOY_LABELS}
+    if dtype != torch.bfloat16:  # a bfloat16 weight's grid can absorb a small change
+        assert changed == {f"{label}.weight" for label in TOY_LABELS}
+
+
+def test_the_merge_helper_takes_the_adapters_alpha_and_changes_nothing_it_refuses(tmp_path):
+    _, oracle, lora = _trained()
+    written = write_adapter(adapter_from_lora(lora), tmp_path)
+    bare = tmp_path / "bare" / "adapter.pt"
+    bare.parent.mkdir()
+    bare.write_bytes(written.adapter.read_bytes())  # no sidecar
+    model = copy.deepcopy(oracle)
+    before = _weights(model)
+    for adapter, alpha, match in (
+        (written.adapter, 16.0, "alpha 16.0 is not the adapter's 8.0"),
+        (written.adapter, float("nan"), "alpha must be a finite number"),
+        (written.adapter, True, "alpha must be a finite number"),
+        (bare, None, "records no alpha"),
+    ):
+        with pytest.raises(U2LoRAExportError, match=match):
+            u2_lora_export.merge_adapter(model, adapter, alpha=alpha)
+    # A model the check refuses: no weight changes, not even those of the linears that fit.
+    model.model.layers[1].attention.dense = _Projection(model.model.layers[1].attention.dense)
+    before = _weights(model)
+    with pytest.raises(U2LoRAExportError, match="1 of 10 linears.*not an nn.Linear"):
+        u2_lora_export.merge_adapter(model, written.adapter)
+    assert all(torch.equal(value, before[key]) for key, value in model.state_dict().items())
+    # A file without a sidecar merges with the alpha given, as with merge_lora_into_base.
+    merged, helper = copy.deepcopy(oracle), copy.deepcopy(oracle)
+    merge_lora_into_base(merged, str(bare), alpha=ALPHA)
+    assert u2_lora_export.merge_adapter(helper, bare, alpha=ALPHA) == len(TOY_LABELS)
+    assert all(torch.equal(v, merged.state_dict()[k]) for k, v in helper.state_dict().items())
+
+
+def test_the_merge_helper_merges_where_the_model_is(tmp_path):
+    """On the CPU, the meta device and a one-device check stand in for an XPU or CUDA device."""
+    _, oracle, lora = _trained(torch.float32)
+    written = write_adapter(adapter_from_lora(lora), tmp_path)
+    # merge_lora_into_base builds B @ A on the CPU and adds it to the weight where it is.
+    elsewhere = copy.deepcopy(oracle).to("meta")
+    with _OneDevice(), pytest.raises(RuntimeError, match=r"same device.*\['cpu', 'meta'\]"):
+        merge_lora_into_base(elsewhere, str(written.adapter), alpha=ALPHA)
+    # The helper moves the factors to each weight's device: nothing mixes, nothing moves.
+    elsewhere = copy.deepcopy(oracle).to("meta")
+    parameters = dict(elsewhere.named_parameters())
+    with _OneDevice():
+        assert u2_lora_export.merge_adapter(elsewhere, written.adapter) == len(TOY_LABELS)
+    assert dict(elsewhere.named_parameters()) == parameters
+    assert all(p.device.type == "meta" and p.dtype == torch.float32 for p in parameters.values())
+
+
+@needs_accelerator
+def test_on_an_accelerator_the_merge_helper_merges_and_merge_lora_into_base_fails(tmp_path):
+    _, oracle, lora = _trained(torch.float32)
+    written = write_adapter(adapter_from_lora(lora), tmp_path)
+    merged = copy.deepcopy(oracle)
+    merge_lora_into_base(merged, str(written.adapter), alpha=ALPHA)
+    model = copy.deepcopy(oracle).to(ACCELERATOR)
+    with pytest.raises(RuntimeError, match="device"):
+        merge_lora_into_base(model, str(written.adapter), alpha=ALPHA)
+    model = copy.deepcopy(oracle).to(ACCELERATOR)
+    assert u2_lora_export.merge_adapter(model, written.adapter) == len(TOY_LABELS)
+    want = merged.state_dict()
+    for key, value in model.state_dict().items():
+        assert value.device.type == ACCELERATOR.type, key
+        torch.testing.assert_close(value.cpu(), want[key], rtol=1e-6, atol=1e-6)
+    # Moved to the CPU for merge_lora_into_base and back: the CPU merge, on the device.
+    model = copy.deepcopy(oracle).to(ACCELERATOR)
+    model.to("cpu")
+    merge_lora_into_base(model, str(written.adapter), alpha=ALPHA)
+    model.to(ACCELERATOR)
+    assert all(torch.equal(value.cpu(), want[key]) for key, value in model.state_dict().items())
+
+
+def _to_model(model, peft, *, device=None, dtype=None):
+    """The load route's documented step: each LoRALinear to ``dtype``, then the model to ``device``."""
+    for layer in model.modules():
+        if isinstance(layer, peft.LoRALinear):
+            layer.to(dtype=dtype)
+    if device is not None:
+        model.to(device)
+    return model
+
+
+def test_the_wrapped_model_needs_its_lora_layers_in_its_dtype_before_inference(peft, tmp_path):
+    """apply_lora_torchtune builds float32 layers (the default dtype) in a bfloat16 model."""
+    _, oracle, lora = _trained(torch.bfloat16)
+    written = write_adapter(adapter_from_lora(lora), tmp_path)
+    meta = written.record
+    text = _text()
+    options = dict(rank=meta["rank"], alpha=meta["alpha"], dropout=0.0)
+    wrapped = copy.deepcopy(oracle)
+    apply_lora_torchtune(wrapped, **options, target_modules=meta["target_modules"])
+    assert check_fits(wrapped, written.adapter, route="load") == len(TOY_LABELS)
+    load_lora_adapter(wrapped, str(written.adapter), expected_rank=meta["rank"])
+    layers = [module for module in wrapped.modules() if isinstance(module, peft.LoRALinear)]
+    assert layers and all(layer.weight.dtype == torch.float32 for layer in layers)
+    with pytest.raises(RuntimeError, match="dtype"):
+        oracle_logits(wrapped.eval(), text, torch.bfloat16)
+    model = _to_model(copy.deepcopy(wrapped), peft, dtype=torch.bfloat16)
+    got = oracle_logits(model, text, torch.bfloat16)
+    # The same as the layers built in bfloat16 from the start.
+    built = copy.deepcopy(oracle)
+    with default_dtype(torch.bfloat16):
+        apply_lora_torchtune(built, **options, target_modules=meta["target_modules"])
+    load_lora_adapter(built, str(written.adapter), expected_rank=meta["rank"])
+    assert torch.equal(got, oracle_logits(built.eval(), text, torch.bfloat16))
+    assert not torch.equal(got, oracle_logits(oracle, text, torch.bfloat16))
+    # Why only the LoRALinear layers: the whole model in bfloat16 also rounds the float32 rotary
+    # inv_freq buffer of the LLaDA2-MoE code, and the outputs change.
+    inv_freq = model.model.rotary_emb.inv_freq
+    assert inv_freq.dtype == torch.float32
+    whole = copy.deepcopy(wrapped).to(dtype=torch.bfloat16)
+    assert whole.model.rotary_emb.inv_freq.dtype == torch.bfloat16
+    assert not torch.equal(oracle_logits(whole, text, torch.bfloat16), got)
+
+
+@needs_accelerator
+def test_on_an_accelerator_the_wrapped_model_runs_once_moved_there(peft, tmp_path):
+    """apply_lora_torchtune builds its layers on the CPU, whatever device the model is on."""
+    _, oracle, lora = _trained(torch.float32)
+    written = write_adapter(adapter_from_lora(lora), tmp_path)
+    meta = written.record
+    text = _text()
+    reference = _torchtune_model(oracle, meta, written.adapter)
+    want = oracle_logits(reference, text, torch.float32)
+    model = copy.deepcopy(oracle).to(ACCELERATOR)
+    apply_lora_torchtune(
+        model, rank=RANK, alpha=ALPHA, dropout=0.0, target_modules=meta["target_modules"]
+    )
+    load_lora_adapter(model, str(written.adapter), expected_rank=RANK)
+    layers = [module for module in model.modules() if isinstance(module, peft.LoRALinear)]
+    assert layers and all(layer.weight.device.type == "cpu" for layer in layers)
+    with pytest.raises(RuntimeError, match="device|Placeholder|MPS|mps"):
+        _logits_on(model.eval(), text, ACCELERATOR, torch.float32)
+    _to_model(model, peft, device=ACCELERATOR, dtype=torch.float32)
+    assert all(p.device.type == ACCELERATOR.type for p in model.parameters())
+    got = _logits_on(model, text, ACCELERATOR, torch.float32)
+    assert got.device.type == ACCELERATOR.type
+    torch.testing.assert_close(got.cpu(), want, rtol=1e-4, atol=1e-5)
+
+
+def test_the_docs_give_each_routes_device_and_dtype_steps():
+    docs = (ROOT / "docs" / "training" / "u2_production.md").read_text(encoding="utf-8")
+    for text in (docs, u2_lora_export.__doc__, cli.__doc__):
+        flat = " ".join(text.split())
+        assert "merge_adapter(model, path)" in flat or ":func:`merge_adapter`" in flat
+        assert "device" in flat and "dtype" in flat
+    for text in (docs, u2_lora_export.__doc__):
+        flat = " ".join(text.split())
+        assert "device mismatch" in flat and "back afterwards" in flat
+        assert "model.to(device)" in flat and "layer.to(dtype=" in flat
+        assert "inv_freq" in flat
+
+
 # ---- checkpoints ----------------------------------------------------------------------------
 
 
@@ -676,8 +1009,14 @@ def test_the_run_manifest_must_be_the_checkpoints_and_set_the_adapters(tmp_path)
 
 def test_live_adapters_with_dropout_or_bad_prefixes_are_refused():
     forward, _ = native(torch.float64)
+    # Adapters are never built with a dropout (U2BackboneLoRA checks its settings first), and the
+    # export refuses settings that say otherwise, should they change after the build.
+    with pytest.raises(ValueError, match="dropout must be 0.0"):
+        U2BackboneLoRA(forward, U2LoRASettings(RANK, ALPHA, 0.05), seed=0)
+    lora = U2BackboneLoRA(forward, _settings(), seed=0)
+    lora.settings = U2LoRASettings(RANK, ALPHA, 0.05)
     with pytest.raises(U2LoRAExportError, match="dropout 0.05"):
-        adapter_from_lora(U2BackboneLoRA(forward, U2LoRASettings(RANK, ALPHA, 0.05), seed=0))
+        adapter_from_lora(lora)
     lora = U2BackboneLoRA(forward, _settings(), seed=0)
     for options, match in (
         ({"strip_prefix": "model"}, "strip_prefix must be empty or dotted"),
@@ -708,6 +1047,104 @@ def test_existing_output_is_kept_unless_overwrite(tmp_path):
     assert again.record["adapter_sha256"] == _sha256(again.adapter)
     with pytest.raises(TypeError, match="adapter must be an ExportedAdapter"):
         write_adapter(dict(changed.state), tmp_path, overwrite=True)
+
+
+def _directory(path):
+    """Every file of a directory, hidden ones included, with its bytes."""
+    return {item.name: item.read_bytes() for item in sorted(path.iterdir())}
+
+
+ADAPTER = u2_lora_export.ADAPTER_FILE
+# Which of the two files an overwrite finds: (adapter, sidecar).
+PREVIOUS = {
+    "pair": (True, True),
+    "adapter": (True, False),
+    "sidecar": (False, True),
+    "none": (False, False),
+}
+
+
+@pytest.mark.parametrize("previous", list(PREVIOUS))
+def test_an_overwrite_that_fails_at_any_step_leaves_the_previous_files(
+    tmp_path, monkeypatch, previous
+):
+    """os.replace fails at each of its calls in turn: every failure leaves the directory as it was."""
+    _, _, lora = _trained()
+    first = adapter_from_lora(lora)
+    _perturb(lora, seed=12)
+    second = adapter_from_lora(lora)
+    keep = PREVIOUS[previous]
+
+    def reset():
+        for item in tmp_path.iterdir():
+            item.unlink()
+        written = write_adapter(first, tmp_path)
+        for path, kept in zip((written.adapter, written.meta), keep, strict=True):
+            if not kept:
+                path.unlink()
+        return _directory(tmp_path)
+
+    real = os.replace
+    calls = []
+
+    def counting(src, dst):
+        calls.append(Path(dst).name)
+        real(src, dst)
+
+    reset()
+    monkeypatch.setattr(os, "replace", counting)
+    write_adapter(second, tmp_path, overwrite=True)
+    monkeypatch.setattr(os, "replace", real)
+    # The previous files go to backups, then the new sidecar and adapter go in place.
+    assert len(calls) == 2 + sum(keep) and calls[-2:] == ["lora_adapter.pt.meta.json", ADAPTER]
+    assert sorted(_directory(tmp_path)) == [ADAPTER, "lora_adapter.pt.meta.json"]  # no backup left
+    for failing in range(1, len(calls) + 1):
+        before = reset()
+        seen = []
+
+        def flaky(src, dst, failing=failing, seen=seen):
+            seen.append(Path(dst).name)
+            if len(seen) == failing:
+                raise OSError(f"simulated failure of os.replace call {failing}")
+            real(src, dst)
+
+        monkeypatch.setattr(os, "replace", flaky)
+        with pytest.raises(OSError, match=f"simulated failure of os.replace call {failing}"):
+            write_adapter(second, tmp_path, overwrite=True)
+        monkeypatch.setattr(os, "replace", real)
+        assert _directory(tmp_path) == before, (failing, seen)
+
+
+def test_an_overwrite_that_cannot_put_the_previous_files_back_lists_their_backups(
+    tmp_path, monkeypatch
+):
+    _, _, lora = _trained()
+    write_adapter(adapter_from_lora(lora), tmp_path)
+    before = _directory(tmp_path)
+    _perturb(lora, seed=12)
+    second = adapter_from_lora(lora)
+    real = os.replace
+    seen = []
+
+    def flaky(src, dst):
+        # Calls 1 to 3 move the previous pair aside and the new sidecar in place; from call 4 on
+        # (the new adapter, then the previous sidecar's return) every call fails.
+        seen.append(Path(dst).name)
+        if len(seen) >= 4:
+            raise OSError("simulated failure")
+        real(src, dst)
+
+    monkeypatch.setattr(os, "replace", flaky)
+    with pytest.raises(U2LoRAExportError, match="were not all put back: could not move") as caught:
+        write_adapter(second, tmp_path, overwrite=True)
+    monkeypatch.setattr(os, "replace", real)
+    assert isinstance(caught.value.__cause__, OSError) and len(seen) == 5
+    files = _directory(tmp_path)
+    # The previous pair is in the backups the error lists; no adapter sits next to the new sidecar.
+    backups = {name: data for name, data in files.items() if name.endswith(".bak")}
+    assert sorted(backups.values()) == sorted(before.values()) and len(backups) == 2
+    assert all(name in str(caught.value) for name in backups)
+    assert ADAPTER not in files and "lora_adapter.pt.meta.json" in files
 
 
 # ---- the command line -----------------------------------------------------------------------
@@ -862,3 +1299,26 @@ def test_a_toy_training_runs_checkpoint_exports_to_its_adapted_outputs(tmp_path,
     torch.testing.assert_close(
         oracle_logits(loaded, text, torch.float64), adapted, rtol=1e-12, atol=1e-12
     )
+
+
+def test_written_files_get_the_mode_of_an_ordinary_write(tmp_path):
+    """The adapter and its sidecar are readable as save_lora_adapter's files are (0666 - umask)."""
+    import os
+    import stat
+
+    _, _, lora = _trained()
+    old = os.umask(0o022)
+    try:
+        written = write_adapter(adapter_from_lora(lora), tmp_path / "shared.pt")
+    finally:
+        os.umask(old)
+    for item in (written.adapter, written.meta):
+        assert stat.S_IMODE(item.stat().st_mode) == 0o644, item
+
+
+def test_settings_without_a_target_list_mean_every_target():
+    """U2LoRASettings(targets=None) is normalized as the run config would be, not a TypeError."""
+    checked = u2_lora_export._checked_settings(U2LoRASettings(4, 8.0, targets=None))
+    assert tuple(checked.targets) == tuple(LORA_TARGETS)
+    with pytest.raises(U2LoRAExportError):
+        u2_lora_export._checked_settings(U2LoRASettings(0, 8.0))

@@ -785,6 +785,8 @@ class U2Backend:
     def attach_backbone_lora(self, settings: U2LoRASettings, *, seed: int) -> U2BackboneLoRA:
         """Attach low-rank adapters to the frozen backbone and return them.
 
+        ``settings`` get the checks and the normal form of ``options.backbone_lora``
+        (``src.backends.u2_lora.check_settings``) before any adapter tensor is allocated.
         The adapters (``src.backends.u2_lora.U2BackboneLoRA``) start as a zero change and are
         the only new trainable tensors; the bound model, its flags and its bytes stay as they
         are and are still checked. Until ``detach_backbone_lora``, ``training_terms``,

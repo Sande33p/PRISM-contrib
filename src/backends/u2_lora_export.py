@@ -16,6 +16,22 @@ PRISM's OLMo LoRA runs keep an adapter as the two files ``src/utils/lora_utils.p
 adds ``alpha / rank * B @ A`` to the weights of plain linears at the same paths. Both read the
 adapter file itself, so no merged-weight file is needed or written.
 
+Devices and dtypes. ``merge_lora_into_base`` loads the factors on the CPU and casts only their
+dtype, so ``B @ A`` is built on the CPU and adding it to a weight on an XPU or CUDA device fails
+with a device mismatch. :func:`merge_adapter` is the same merge (the same paths and scale, the
+factors cast to each weight's dtype; on the CPU the same result, bit for bit) with the factors
+moved to each weight's own device first; otherwise move the plain-linear model to the CPU for
+``merge_lora_into_base`` and back afterwards. ``apply_lora_torchtune`` builds each ``LoRALinear``
+on the default device in the default dtype (the CPU and float32 unless changed), whatever the
+linear it replaces was, copying the base weights into that dtype, which must hold them exactly
+(float32 does for bfloat16 weights). Before inference, cast every ``LoRALinear`` to the model's
+dtype (``layer.to(dtype=...)``) and then move the wrapped model to its device (``model.to(device)``),
+in that order, so the float32 copies never reach the device (on the real U2 the routed experts'
+float32 copies alone are about 61 GB):
+an XPU, CUDA or bfloat16 model otherwise fails at its first ``LoRALinear`` with a device or dtype
+mismatch. Cast only those layers: ``model.to(dtype=...)`` also casts the model's float32 tensors,
+such as the rotary ``inv_freq`` buffer of the LLaDA2-MoE modeling code, which changes its outputs.
+
 The U2 adapters (:mod:`src.backends.u2_lora`) live outside the bound model. A trainer checkpoint
 keeps them in ``state.pt`` as ``trainable["backbone_lora.adapters.<label>.lora_a"]`` and
 ``...lora_b``, ``<label>`` being the adapted linear's path in ``LLaDA2MoeModelLM`` (the class the
@@ -48,25 +64,27 @@ Limits. ``apply_lora_torchtune`` selects linears by leaf label, so on the real U
 MoE layers): their ``lora_b`` stays zero after ``load_lora_adapter``, which leaves the outputs those
 of the U2 adapters, but they add parameters and compute; ``merge_lora_into_base`` touches only the
 exported paths. ``load_lora_adapter`` accepts a load that matches only some keys and
-``merge_lora_into_base`` skips a missing path with a warning, so run :func:`check_fits` on the
-model first. The tensors keep their trained dtype (float32 for the bfloat16 U2); a bfloat16
-``LoRALinear`` or a merge into bfloat16 weights rounds the low-rank path, which U2 itself runs in
-float32.
+``merge_lora_into_base`` skips a missing path, or a module other than an ``nn.Linear``, with a
+warning, so run :func:`check_fits` on the model first (:func:`merge_adapter` runs it). The tensors
+keep their trained dtype (float32 for the bfloat16 U2); a bfloat16 ``LoRALinear`` or a merge into
+bfloat16 weights rounds the low-rank path, which U2 itself runs in float32.
 """
 
 from __future__ import annotations
 
+import contextlib
 import functools
 import hashlib
 import io
 import json
+import math
 import os
 import re
 import tempfile
 from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Final
+from typing import Any, Final, TypeGuard
 
 import torch
 from torch import Tensor, nn
@@ -177,7 +195,8 @@ def _checked_settings(value: U2LoRASettings | Mapping[str, Any]) -> U2LoRASettin
             "rank": value.rank,
             "alpha": value.alpha,
             "dropout": value.dropout,
-            "target_modules": list(value.targets),
+            # None stands for every target, as check_settings and parse_settings read it.
+            "target_modules": list(LORA_TARGETS if value.targets is None else value.targets),
         }
     elif isinstance(value, Mapping):
         mapping = dict(value)
@@ -508,10 +527,43 @@ def adapter_from_checkpoint(
     )
 
 
-def _temporary(path: Path) -> Path:
-    handle, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=".tmp")
+def _temporary(path: Path, suffix: str = ".tmp") -> Path:
+    handle, name = tempfile.mkstemp(dir=path.parent, prefix=f".{path.name}.", suffix=suffix)
     os.close(handle)
     return Path(name)
+
+
+def _put_back(
+    target: Path, meta_path: Path, placed: Sequence[Path], kept: Mapping[Path, Path]
+) -> str:
+    """Undo a failed :func:`write_adapter`; return what is left undone ('' when nothing is).
+
+    ``placed`` are the new files already moved in place and ``kept`` maps each previous file to
+    its backup. A new adapter is removed first, then the previous sidecar is moved back (or the
+    new one removed), then the previous adapter, so no step leaves an adapter next to another
+    adapter's sidecar. It stops at the first step that fails and keeps the backups not yet back.
+    """
+    # (what, the file, its backup): a step without a backup removes the new file.
+    steps: list[tuple[str, Path, Path | None]] = []
+    if target in placed:
+        steps.append((f"remove the new {target.name}", target, None))
+    for slot in (meta_path, target):
+        backup = kept.get(slot)
+        if backup is not None:
+            steps.append((f"move {backup.name} back to {slot.name}", slot, backup))
+        elif slot == meta_path and slot in placed:
+            steps.append((f"remove the new {slot.name}", slot, None))
+    for what, slot, backup in steps:
+        try:
+            if backup is None:
+                slot.unlink(missing_ok=True)
+            else:
+                os.replace(backup, slot)
+        except OSError as exc:
+            left = [item.name for item in kept.values() if item.exists()]
+            kept_as = f"; the previous files are kept as {', '.join(left)}" if left else ""
+            return f"could not {what} ({exc}){kept_as}, in {target.parent}"
+    return ""
 
 
 def write_adapter(
@@ -521,9 +573,13 @@ def write_adapter(
 
     ``path`` is a ``.pt`` file path (missing parent directories are created) or an existing
     directory, which gets ``lora_adapter.pt``, the file PRISM's trainers write. Existing files
-    are refused unless ``overwrite``. Both files go to temporary files first; the sidecar is moved
-    in place before the adapter, and a replaced adapter is removed first, so an interrupted write
-    never leaves an adapter next to another adapter's sidecar.
+    are refused unless ``overwrite``. Both files go to temporary files first. Then the previous
+    adapter and the previous sidecar (with ``overwrite``) are moved aside to backup files, the new
+    sidecar and the new adapter are moved in place, in that order, and the backups are removed
+    only once both are. When a step fails, the new files are removed and the previous pair is
+    moved back before the error is raised; if that fails too, the ``U2LoRAExportError`` lists the
+    backups left in the directory. So no step leaves an adapter next to another adapter's
+    sidecar, and a failed write leaves the files that were there before.
     """
     if not isinstance(adapter, ExportedAdapter):
         raise TypeError(f"adapter must be an ExportedAdapter; got {type(adapter).__name__}")
@@ -543,6 +599,9 @@ def write_adapter(
         )
     target.parent.mkdir(parents=True, exist_ok=True)
     temporary: list[Path] = []
+    # The previous files moved aside (file -> backup) and the new files moved in place.
+    kept: dict[Path, Path] = {}
+    placed: list[Path] = []
     try:
         adapter_tmp = _temporary(target)
         temporary.append(adapter_tmp)
@@ -555,13 +614,41 @@ def write_adapter(
         meta_tmp = _temporary(meta_path)
         temporary.append(meta_tmp)
         meta_tmp.write_text(json.dumps(record, indent=2, allow_nan=False) + "\n", encoding="utf-8")
-        if target.exists():
-            target.unlink()
+        # mkstemp makes owner-only files; give them the mode an ordinary write would (0666
+        # minus the umask), as save_lora_adapter's files get, so a shared project folder can
+        # read them.
+        mask = os.umask(0)
+        os.umask(mask)
+        for item in (adapter_tmp, meta_tmp):
+            os.chmod(item, 0o666 & ~mask)
+        for previous in (target, meta_path):
+            if previous.exists():
+                backup = _temporary(previous, ".bak")
+                try:
+                    os.replace(previous, backup)
+                except BaseException:
+                    backup.unlink(missing_ok=True)
+                    raise
+                kept[previous] = backup
         os.replace(meta_tmp, meta_path)
+        placed.append(meta_path)
         os.replace(adapter_tmp, target)
+        placed.append(target)
+    except BaseException as exc:
+        left = _put_back(target, meta_path, placed, kept)
+        if left:
+            raise U2LoRAExportError(
+                f"writing {target.name} failed ({exc!r}) and the previous files were not all "
+                f"put back: {left}"
+            ) from exc
+        raise
     finally:
         for item in temporary:
             item.unlink(missing_ok=True)
+    for backup in kept.values():
+        # The new pair is in place; a backup that cannot be removed is only a leftover file.
+        with contextlib.suppress(OSError):
+            backup.unlink(missing_ok=True)
     return WrittenAdapter(target, meta_path, record)
 
 
@@ -570,92 +657,209 @@ def _shape(value: object) -> tuple[int, ...] | None:
 
 
 ROUTES = ("load", "merge")
+# The keys of one adapted linear's factors in an adapter file.
+_A_KEY: Final = ".lora_a.weight"
+_B_KEY: Final = ".lora_b.weight"
 
 
-def check_fits(
-    model: nn.Module, adapter: ExportedAdapter | str | os.PathLike[str], *, route: str
-) -> int:
-    """Refuse ``model`` unless it holds every exported linear at its path, with its shape.
+def _adapter_parts(
+    adapter: ExportedAdapter | str | os.PathLike[str],
+) -> tuple[Mapping[str, Any], Mapping[str, Any]]:
+    """Return an adapter's tensors and its sidecar record (empty for a file without one)."""
+    if isinstance(adapter, ExportedAdapter):
+        return adapter.state, adapter.meta
+    state = torch.load(Path(adapter), map_location="cpu", weights_only=True)
+    if not isinstance(state, Mapping):
+        raise U2LoRAExportError(f"{adapter} does not hold a mapping of adapter tensors")
+    return state, lora_utils._load_adapter_meta(str(adapter)) or {}
 
-    ``route`` is the tool that follows: ``"load"`` (``load_lora_adapter``) needs a ``LoRALinear``
-    at every exported path, since a plain linear has no ``lora_`` keys and its part of the adapter
-    would be dropped with only a warning; ``"merge"`` (``merge_lora_into_base``) needs a plain
-    linear at every path, since it skips a ``LoRALinear`` with only a warning.
 
-    Run it before ``load_lora_adapter`` or ``merge_lora_into_base``: the first refuses only a
-    load that matches no key, and the second skips a missing linear with a warning, so a model
-    rooted elsewhere would lose part of the adapter. A linear passes as an ``nn.Linear`` with a
-    ``[out, in]`` weight or as a ``LoRALinear`` whose ``lora_a`` and ``lora_b`` also have the
-    exported shapes and whose ``alpha / rank`` is the adapter's (``load_lora_adapter`` checks the
-    rank only). ``adapter`` is an :class:`ExportedAdapter` or a written adapter file (its sidecar
-    gives alpha and rank; without one the scale is not checked). Returns how many linears were
-    checked.
+def _adapter_paths(state: Mapping[str, Any]) -> list[str]:
+    return [key[: -len(_A_KEY)] for key in state if key.endswith(_A_KEY)]
+
+
+def _route_modules(model: nn.Module, route: str) -> dict[str, nn.Module]:
+    """Return the modules the route's tool reaches, by path.
+
+    ``merge_lora_into_base`` looks a path up in ``dict(model.named_modules())``, which lists each
+    module once, at its first path. ``load_lora_adapter``'s ``load_state_dict`` walks every
+    registered child, so it also reaches a module registered at a second path (an alias).
+    Neither reaches a module that is an attribute without being a registered child, which
+    ``get_submodule`` would still find.
     """
+    return dict(model.named_modules(remove_duplicate=route == "merge"))
+
+
+def _unreached(model: nn.Module, path: str, route: str) -> str:
+    try:
+        model.get_submodule(path)
+    except AttributeError:
+        return "not in the model"
+    if route == "merge":
+        return (
+            "not a path of the model's named_modules(), where merge_lora_into_base looks it up "
+            "(an alias of a module listed at another path, or an attribute that is not a "
+            "registered submodule), so the merge would skip it"
+        )
+    return (
+        "not a registered submodule path, which load_lora_adapter's load_state_dict does not "
+        "reach, so the load would drop it"
+    )
+
+
+def _check_fits(
+    model: nn.Module, state: Mapping[str, Any], meta: Mapping[str, Any], route: str
+) -> int:
     if route not in ROUTES:
         raise U2LoRAExportError(f"route must be one of {ROUTES}, got {route!r}")
-    if isinstance(adapter, ExportedAdapter):
-        state: Mapping[str, Any] = adapter.state
-        meta: Mapping[str, Any] = adapter.meta
-    else:
-        state = torch.load(Path(adapter), map_location="cpu", weights_only=True)
-        meta = lora_utils._load_adapter_meta(str(adapter)) or {}
     alpha, rank = meta.get("alpha"), meta.get("rank")
     scale = float(alpha) / rank if isinstance(alpha, int | float) and type(rank) is int else None
-    suffix = ".lora_a.weight"
-    paths = [key[: -len(suffix)] for key in state if key.endswith(suffix)]
+    paths = _adapter_paths(state)
     if not paths:
         raise U2LoRAExportError("the adapter holds no lora_a tensors")
+    modules = _route_modules(model, route)
     problems: list[str] = []
     for path in paths:
-        a, b = state[path + suffix], state.get(f"{path}.lora_b.weight")
+        a, b = state[path + _A_KEY], state.get(path + _B_KEY)
         if not isinstance(b, Tensor):
             problems.append(f"{path}: the adapter has no lora_b.weight")
             continue
-        try:
-            module = model.get_submodule(path)
-        except AttributeError:
-            problems.append(f"{path}: not in the model")
+        module = modules.get(path)
+        if module is None:
+            problems.append(f"{path}: {_unreached(model, path, route)}")
             continue
+        if route == "merge":
+            # merge_lora_into_base merges into an nn.Linear and skips anything else.
+            if isinstance(getattr(module, "lora_a", None), nn.Module):
+                problems.append(f"{path}: a LoRALinear, which merge_lora_into_base skips")
+                continue
+            if not isinstance(module, nn.Linear):
+                problems.append(
+                    f"{path}: a {type(module).__name__}, not an nn.Linear, which "
+                    "merge_lora_into_base skips"
+                )
+                continue
         weight = getattr(module, "weight", None)
         want = (int(b.shape[0]), int(a.shape[1]))
         if _shape(weight) != want:
             problems.append(f"{path}: weight {_shape(weight)} is not {want}")
             continue
-        low = getattr(module, "lora_a", None)
-        if route == "merge" and isinstance(low, nn.Module):
-            problems.append(f"{path}: a LoRALinear, which merge_lora_into_base skips")
+        if route == "merge":
             continue
-        if route == "load" and not isinstance(low, nn.Module):
+        low, high = modules.get(f"{path}.lora_a"), modules.get(f"{path}.lora_b")
+        if low is None or high is None:
+            kind = "plain linear" if isinstance(module, nn.Linear) else type(module).__name__
             problems.append(
-                f"{path}: a plain linear, which load_lora_adapter cannot load into "
+                f"{path}: a {kind}, which load_lora_adapter cannot load into "
                 "(wrap it with apply_lora_torchtune first)"
             )
             continue
-        if isinstance(low, nn.Module):
-            high = getattr(module, "lora_b", None)
-            got = (_shape(getattr(low, "weight", None)), _shape(getattr(high, "weight", None)))
-            exported = (tuple(a.shape), tuple(b.shape))
-            if got != exported:
-                problems.append(f"{path}: LoRA shapes {got} are not {exported}")
-                continue
-            own_alpha, own_rank = getattr(module, "alpha", None), getattr(module, "rank", None)
-            if (
-                scale is not None
-                and isinstance(own_alpha, int | float)
-                and type(own_rank) is int
-                and own_rank > 0
-                and float(own_alpha) / own_rank != scale
-            ):
-                problems.append(
-                    f"{path}: LoRA scale {own_alpha} / {own_rank} is not the adapter's "
-                    f"{alpha} / {rank}"
-                )
+        got = (_shape(getattr(low, "weight", None)), _shape(getattr(high, "weight", None)))
+        exported = (tuple(a.shape), tuple(b.shape))
+        if got != exported:
+            problems.append(f"{path}: LoRA shapes {got} are not {exported}")
+            continue
+        own_alpha, own_rank = getattr(module, "alpha", None), getattr(module, "rank", None)
+        if (
+            scale is not None
+            and isinstance(own_alpha, int | float)
+            and type(own_rank) is int
+            and own_rank > 0
+            and float(own_alpha) / own_rank != scale
+        ):
+            problems.append(
+                f"{path}: LoRA scale {own_alpha} / {own_rank} is not the adapter's {alpha} / {rank}"
+            )
     if problems:
         raise U2LoRAExportError(
             f"the model does not fit the adapter ({len(problems)} of {len(paths)} linears): "
             + _listed(problems)
         )
     return len(paths)
+
+
+def check_fits(
+    model: nn.Module, adapter: ExportedAdapter | str | os.PathLike[str], *, route: str
+) -> int:
+    """Refuse ``model`` unless the route's tool reaches every exported linear, with its shape.
+
+    ``route`` is the tool that follows: ``"load"`` (``load_lora_adapter``) needs a ``LoRALinear``
+    at every exported path, since a plain linear has no ``lora_`` keys and its part of the adapter
+    would be dropped with only a warning; ``"merge"`` (``merge_lora_into_base``, or
+    :func:`merge_adapter`) needs an ``nn.Linear`` at every path, since it skips anything else
+    (a ``LoRALinear`` too) with only a warning.
+
+    Run it before ``load_lora_adapter`` or ``merge_lora_into_base``: the first refuses only a
+    load that matches no key, and the second skips a missing linear with a warning, so a model
+    rooted elsewhere would lose part of the adapter. A path counts only where the tool finds it:
+    for a merge in ``dict(model.named_modules())``, the merger's own mapping, which lists a module
+    once, at its first path (so an alias at a second path is refused), and for a load among the
+    registered submodule paths that ``load_state_dict`` walks (an alias included); an attribute
+    that is not a registered submodule is refused by both. A linear passes as an ``nn.Linear``
+    with a ``[out, in]`` weight (merge) or as a ``LoRALinear`` whose ``lora_a`` and ``lora_b``
+    also have the exported shapes and whose ``alpha / rank`` is the adapter's (load;
+    ``load_lora_adapter`` checks the rank only). ``adapter`` is an :class:`ExportedAdapter` or a
+    written adapter file (its sidecar gives alpha and rank; without one the scale is not
+    checked). Returns how many linears were checked. Devices and dtypes are not checked (see
+    the module docstring for the steps each route needs).
+    """
+    state, meta = _adapter_parts(adapter)
+    return _check_fits(model, state, meta, route)
+
+
+def merge_adapter(
+    model: nn.Module,
+    adapter: ExportedAdapter | str | os.PathLike[str],
+    *,
+    alpha: float | None = None,
+) -> int:
+    """Fold the adapter into ``model``'s plain linears, in place, on each weight's own device.
+
+    The merge of ``lora_utils.merge_lora_into_base``: each exported linear's weight ``W`` becomes
+    ``W + alpha / rank * (B @ A)``, with ``A`` and ``B`` cast to ``W``'s dtype and ``rank`` read
+    from ``A``'s shape, the linears found in ``dict(model.named_modules())``. Here ``A`` and ``B``
+    also move to ``W``'s device first, so a model on an XPU or CUDA device is merged where it is
+    (``merge_lora_into_base`` builds ``B @ A`` on the CPU and fails there with a device mismatch).
+    On the CPU the weights are those ``merge_lora_into_base`` gives, bit for bit.
+
+    ``alpha`` defaults to the adapter's (its ``meta``, or a written file's sidecar); another
+    value is refused, and a file without a sidecar needs it. :func:`check_fits` runs first with
+    ``route="merge"``, so no weight changes unless every exported linear is an ``nn.Linear`` the
+    merger reaches, with its shape. Returns how many linears were merged.
+    """
+    state, meta = _adapter_parts(adapter)
+    value = meta.get("alpha")
+    recorded = float(value) if _finite(value) else None
+    if alpha is None:
+        if recorded is None:
+            raise U2LoRAExportError(
+                f"the adapter records no alpha (a file without its sidecar): give the run's "
+                f"options.{GROUP}.alpha"
+            )
+        alpha = recorded
+    elif not _finite(alpha):
+        raise U2LoRAExportError(f"alpha must be a finite number, got {alpha!r}")
+    elif recorded is not None and recorded != float(alpha):
+        raise U2LoRAExportError(
+            f"alpha {alpha!r} is not the adapter's {recorded!r}: the merge would scale it by "
+            "another alpha / rank"
+        )
+    _check_fits(model, state, meta, "merge")
+    linears = _route_modules(model, "merge")
+    paths = _adapter_paths(state)
+    with torch.no_grad():
+        for path in paths:
+            a, b = state[path + _A_KEY], state[path + _B_KEY]
+            weight = linears[path].weight
+            scale = alpha / a.shape[0]
+            a = a.to(device=weight.device, dtype=weight.dtype)
+            b = b.to(device=weight.device, dtype=weight.dtype)
+            weight.data += scale * (b @ a)
+    return len(paths)
+
+
+def _finite(value: object) -> TypeGuard[int | float]:
+    return isinstance(value, int | float) and not isinstance(value, bool) and math.isfinite(value)
 
 
 __all__ = [
@@ -672,5 +876,6 @@ __all__ = [
     "adapter_from_lora",
     "check_fits",
     "lora_identity",
+    "merge_adapter",
     "write_adapter",
 ]

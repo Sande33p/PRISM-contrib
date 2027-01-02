@@ -6,10 +6,13 @@ writes ``lora_adapter.pt`` and its sidecar ``lora_adapter.pt.meta.json`` as
 ``src/utils/lora_utils.py``'s ``save_lora_adapter`` does, keyed by the adapted linears' paths in
 ``LLaDA2MoeModelLM`` (``model.layers.<i>.attention.query_key_value.lora_a.weight``, ...). On a
 module-calling U2 model, load it with ``apply_lora_torchtune`` (the sidecar's rank, alpha and
-target_modules, dropout 0.0) and ``load_lora_adapter``, or fold it into the weights with
-``merge_lora_into_base(model, path, alpha)``; check the model with
-``src.backends.u2_lora_export.check_fits`` first. ``src/backends/u2_lora_export.py`` describes the
-format, the checks and the limits.
+target_modules, dropout 0.0) and ``load_lora_adapter``, then move the wrapped model to its device
+and its ``LoRALinear`` layers to its dtype (``apply_lora_torchtune`` builds them on the CPU in the
+default dtype), or fold it into the weights with
+``src.backends.u2_lora_export.merge_adapter(model, path)``, which merges on the model's device
+(``merge_lora_into_base(model, path, alpha)`` merges a model on the CPU only); check the model
+with ``src.backends.u2_lora_export.check_fits`` first.
+``src/backends/u2_lora_export.py`` describes the format, the checks, these steps and the limits.
 
 The adapter settings are the run's ``options.backbone_lora``. Without ``--rank`` and ``--alpha``
 they are read from the ``run_manifest.json`` of the run that wrote the checkpoint (two levels above

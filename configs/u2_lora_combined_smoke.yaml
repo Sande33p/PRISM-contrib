@@ -26,8 +26,8 @@
 # and down_proj of the dense MLP (layer 0) and of the shared expert of each MoE layer (layers 1
 # to 19): 11,255,808 adapter parameters against U2's 16.9 billion. The routed experts (256 per
 # MoE layer), the router and lm_head are never adapted. dropout 0.0: a non-zero dropout is
-# refused, as its masks would come from the global random state that the checkpoint does not
-# hold. learning_rate 5e-5: the OLMo LoRA runs' rate (training.learning_rate, lr_llm null); the
+# refused, as the adapters have no dropout path (the low-rank correction is added as it is).
+# learning_rate 5e-5: the OLMo LoRA runs' rate (training.learning_rate, lr_llm null); the
 # projectors keep lr_connector 1e-4.
 #
 # The data roots and the NT tokenizer directory are ${...} placeholders read from the job
