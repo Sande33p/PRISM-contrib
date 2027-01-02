@@ -222,14 +222,17 @@ convention = "google"
 "applications/**" = ["D1"]
 "docs/**" = ["D1"]
 "examples/**" = ["D1"]
-# The OLMo baseline arm hashes these two files and requires them byte-identical to
-# PR #21 at 5dd4ee9 (tests/test_olmo_pr21_reference.py), so their import blocks stay
-# as PR #21 wrote them instead of being re-sorted.
+# The OLMo baseline arm hashes these two files (tests/test_olmo_pr21_reference.py).
+# trainer_zone_a.py must stay byte-identical to PR #21 at 5dd4ee9; model.py carries our
+# additions but keeps PR #21's import order, to limit sync conflicts. So neither import
+# block is re-sorted.
 "src/model.py" = ["I001"]
 "src/training/trainer_zone_a.py" = ["I001"]
 # Findings on lines PR #21 wrote (5dd4ee9), suppressed here instead of fixed in place so
-# these files keep PR #21's bytes and the next sync merges them without conflicts. Each
-# entry lists only the codes its file reports; drop it once PR #21 fixes that file.
+# those lines stay as PR #21 wrote them and the next sync merges them without conflicts.
+# Each entry lists only the codes its file reports, and tests/test_pr21_lint_suppressions.py
+# pins the findings they hide: it fails once PR #21 fixes a file (drop the entry then) or a
+# new finding of a suppressed code appears in one of them.
 "applications/omnimodal/eval_alm_property.py" = ["I001"]
 "applications/timeseries/qualify_scits_numerical.py" = ["B905", "I001"]
 "tests/test_eval_alm_property.py" = ["E731", "I001"]
