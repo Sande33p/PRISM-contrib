@@ -2114,7 +2114,7 @@ def _catalog_copy(tmp_path: Path, edit) -> Path:
     data = yaml.safe_load((REPO / CATALOG).read_text(encoding="utf-8"))
     (experiment,) = [entry for entry in data["experiments"] if entry["id"] == EXPERIMENT]
     edit(experiment)
-    path = tmp_path / "omnimodal_part1.yaml"
+    path = tmp_path / "omnimodal_training.yaml"
     path.write_text(yaml.safe_dump(data, sort_keys=False), encoding="utf-8")
     return path
 
@@ -2127,10 +2127,10 @@ def _frozen(experiment) -> dict:
 def test_an_unchanged_catalog_copy_resolves_identically(resolution, tmp_path):
     path = _catalog_copy(tmp_path, lambda experiment: None)
     resolved = _resolve(catalog_path=path)
-    assert resolved.catalog == "<external>/omnimodal_part1.yaml"
+    assert resolved.catalog == "<external>/omnimodal_training.yaml"
     assert resolved.hydra_cli == resolution.hydra_cli
     assert resolved.composed_config_sha256 == resolution.composed_config_sha256
-    assert resolved.source_digests["<external>/omnimodal_part1.yaml"] == _sha256(path)
+    assert resolved.source_digests["<external>/omnimodal_training.yaml"] == _sha256(path)
     runner = ref.OlmoPr21ReferenceRunner(ref.ReferenceRunInputs(resolution=resolved))
     with pytest.raises(ref.OlmoPr21PinError, match="reads only the reviewed catalog"):
         runner.launcher_dry_run()
