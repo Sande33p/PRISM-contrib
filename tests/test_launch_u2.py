@@ -541,22 +541,50 @@ def test_readiness_cli_exit_codes(tmp_path: Path):
     assert json.loads(res.stdout)["ready"] is False
 
 
-def test_the_arm_mixture_is_pr21_at_392444b():
-    """The arm mixture keeps PR #21's task definitions at 392444b, ALM Core unbucketed.
+# The arm mixture's own presets; PR #21's mixture at 392444b holds every other one.
+U2_PRESETS = ("u2_text_route_tulu3", "u2_text_route_no_tulu3")
 
-    PR #21's current file splits ALM Core into five buckets since 5dd4ee9; the presets both
-    files hold must still agree.
+
+def _arm_mixture() -> dict:
+    return yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_u2.yaml").read_text())
+
+
+def test_the_arm_mixture_is_pr21_at_392444b():
+    """The arm mixture is PR #21's mixture at 392444b, ALM Core unbucketed, key order included.
+
+    Every plan of the arm loop samples this file (``trainer_zone_a_new.ARM_MIXTURE_PATH``). The
+    sampler draws by the order of its keys (modalities, tasks, buckets), so reordering them
+    with the same weights changes the plans. The digest covers the task definitions and every
+    preset PR #21 held at 392444b, in file order. It equals that of PR #21's
+    omnimodal_part1.yaml at 392444b, which the arm plans sampled before the 5dd4ee9 sync and
+    which the OLMo reference test then compared byte for byte. Change the file only together
+    with a deliberate new pin here.
     """
-    u2 = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_u2.yaml").read_text())
-    canon = json.dumps(u2["sources"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-    assert hashlib.sha256(canon.encode()).hexdigest() == (
-        "658d64babb41767a2152818862cfee03399878e4abe735072109774c96d00747"
+    u2 = _arm_mixture()
+    shared = {name: preset for name, preset in u2["presets"].items() if name not in U2_PRESETS}
+    canon = json.dumps(
+        {"sources": u2["sources"], "presets": shared}, separators=(",", ":"), ensure_ascii=False
     )
+    assert hashlib.sha256(canon.encode()).hexdigest() == (
+        "a84c2781bea5cd79b126b371206e1c02eae09e269a9822193d8489e199a2340e"
+    )
+
+
+def test_pr21s_current_mixture_gives_the_shared_presets_the_same_weights():
+    """Drift check: PR #21's current mixture still holds the arm mixture's presets as they are.
+
+    Since 5dd4ee9 that file splits ALM Core into five buckets, so the task definitions differ
+    already; the presets both files hold still agree. If a sync changes one of them, do not
+    copy it into the arm mixture: that changes the arm plans and breaks the pin above. Decide
+    whether the arms adopt it; until they do, leave it out of this check with a note that the
+    arms differ there.
+    """
+    u2 = _arm_mixture()
     current = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_mixture.yaml").read_text())
-    shared = set(u2["presets"]) - {"u2_text_route_tulu3", "u2_text_route_no_tulu3"}
-    assert shared < set(current["presets"])
-    for name in shared:
-        assert u2["presets"][name] == current["presets"][name]
+    shared = set(u2["presets"]) - set(U2_PRESETS)
+    assert shared <= set(current["presets"])
+    for name in sorted(shared):
+        assert u2["presets"][name] == current["presets"][name], name
 
 
 def _production_design_ids() -> list[str]:
