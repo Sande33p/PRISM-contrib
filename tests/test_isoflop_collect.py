@@ -376,8 +376,8 @@ def test_loss_window_fewer_evals_than_window(tmp_path: Path):
 # event field) filters give the user two independent levers to scope a
 # collect to just the run they care about.
 
+import datetime
 import os
-import time
 
 
 def test_since_excludes_old_perf_jsonl(tmp_path: Path):
@@ -390,8 +390,9 @@ def test_since_excludes_old_perf_jsonl(tmp_path: Path):
         {"event": "eval", "step": 1, "family": "image", "loss": 0.5,
          "loss_source": "train_running_mean"},
     ])
-    # Set mtime to ~1 year ago
-    old = time.time() - 365 * 86400
+    # A fixed mtime a year before the --since cutoff (local time, as --since reads it).
+    # It used to be now - 365 days, which stopped being older than 2026-01-01 on 2027-01-01.
+    old = datetime.datetime(2025, 1, 1).timestamp()
     os.utime(perf, (old, old))
     csv_path = tmp_path / "exp.csv"
     _write_csv_planned(csv_path, run_id, family="text_image")

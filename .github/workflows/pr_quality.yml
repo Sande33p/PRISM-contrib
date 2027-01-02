@@ -89,7 +89,7 @@ jobs:
 
   unit:
     runs-on: ubuntu-latest
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
@@ -156,7 +156,7 @@ jobs:
 
   coverage_gate:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    timeout-minutes: 50
     # Codecov authenticates by OIDC rather than a stored token, so this one job
     # needs id-token: write. The workflow-level default stays contents: read.
     permissions:

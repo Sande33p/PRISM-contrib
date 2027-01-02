@@ -94,14 +94,25 @@ def test_line_numbers_are_one_based():
     assert found == [(2, path)]
 
 
+# PR #21's OLMo preset must stay byte-identical to PR #21 at 392444b, because the OLMo
+# baseline arm hashes it (tests/test_olmo_pr21_reference.py). Its two env-var fallbacks
+# (HF_HOME and PRISM_CSP_DIR) therefore stay, at exactly this count, until PR #21 changes them.
+_PINNED_SRC_COUNTS = {"src/conf/model/prism_olmo_1b_omnimodal.yaml": 2}
+
+
 def test_src_tree_is_free_of_hardcoded_site_paths():
     """src/ is the shipped library; unlike scripts/, it carries no legacy tail.
 
     Every site root it needs goes through src/site_paths.py or a sanitized
-    env-var default, so its count is zero and must stay zero.
+    env-var default, so its count is zero and must stay zero. The one exception
+    is the pinned OLMo preset above, held at its exact count.
     """
     counts, _ = gate.scan()
-    offenders = {path: n for path, n in counts.items() if path.startswith("src/")}
+    offenders = {
+        path: n
+        for path, n in counts.items()
+        if path.startswith("src/") and _PINNED_SRC_COUNTS.get(path) != n
+    }
     assert not offenders, f"src/ gained hardcoded site paths: {offenders}"
 
 

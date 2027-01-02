@@ -189,8 +189,8 @@ def test_omnimodal_1b_preset_contract():
 
 
 def test_frozen_dna_encoder_rejects_random_width_adapter(offline_hf, monkeypatch):
-    import torch.nn as nn
     import src.model
+    import torch.nn as nn
     from src.model import UnifiedTransformer
 
     class _StubDNAEncoder(nn.Module):

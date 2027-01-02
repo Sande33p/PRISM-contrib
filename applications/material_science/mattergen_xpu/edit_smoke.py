@@ -18,11 +18,12 @@ from transformers import AutoTokenizer
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 from csp_smoke import build_csp_model  # noqa: E402
-
 from mattergen.common.data.chemgraph import ChemGraph  # noqa: E402
 from mattergen.common.data.collate import collate  # noqa: E402
-from mattergen.common.data.transform import set_chemical_system_string, symmetrize_lattice  # noqa: E402
-
+from mattergen.common.data.transform import (  # noqa: E402
+    set_chemical_system_string,
+    symmetrize_lattice,
+)
 from src.config import ModelConfig  # noqa: E402
 from src.connectors import BackboneFeatures, build_readout  # noqa: E402
 from src.data.alm_dataset import ALMEditDataset  # noqa: E402
@@ -55,7 +56,7 @@ def main():
     tokenizer = AutoTokenizer.from_pretrained(args.tokenizer, local_files_only=True)
     collator = MultimodalCollator(tokenizer)
     examples = []
-    for source, cache in zip(args.source, caches):
+    for source, cache in zip(args.source, caches, strict=True):
         dataset = ALMEditDataset(
             [(source, None if cache == "none" else cache)], tokenizer,
             checkpoint_sha256=args.orb_sha256, max_crystal_atoms=args.max_crystal_atoms,

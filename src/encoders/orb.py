@@ -33,9 +33,16 @@ class CachedOrbV3Encoder(ModalityEncoder):
         self.max_atoms = max_atoms
 
     def tokens_per_instance(self) -> int:
+        """Always raise: a crystal contributes one token per atom, so no count is fixed."""
         raise ValueError("Cached OrbV3 has a variable number of tokens per crystal")
 
     def forward(self, inputs: torch.Tensor | Sequence[torch.Tensor]) -> torch.Tensor:
+        """Right-pad per-crystal ``(N, 256)`` features into one ``(B, L, 256)`` batch.
+
+        Each crystal keeps at most ``max_atoms`` atoms and is detached; ``L`` is the
+        longest kept row. The padding mask (True at padded positions) is stored in
+        ``_last_pad_mask``.
+        """
         self._last_pad_mask = None
         if isinstance(inputs, torch.Tensor):
             inputs = [inputs]

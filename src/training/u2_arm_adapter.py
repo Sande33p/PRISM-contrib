@@ -22,6 +22,8 @@ The adapter wraps the M13/M14 backend path and reimplements nothing of it:
 * The IDs a microbatch carries are the IDs of the examples that were compiled, taken from
   the loaded examples and not from the plan record. A wrong example therefore shows up in
   the trace.
+* An example over U2's 768 positions is rejected (``ExampleRejected``, ``over_positions``);
+  with ``options.text_stream`` the trainer replaces it by the stream's next row.
 
 Only text-route tasks are handled; a structured-decoder record is refused (the decoders
 are not part of this adapter). Nothing is downloaded; assets come from the pinned local
@@ -42,7 +44,7 @@ import torch
 from torch import Tensor, nn
 
 from src.backends import u2_adapter
-from src.backends.execution import BackendBatch, Example, Observation, Turn
+from src.backends.execution import BackendBatch, Example, Observation, PositionBudgetError, Turn
 from src.backends.factory import parse_backend_options
 from src.backends.u2_options import ASSET_ENV
 from src.benchmark import plan as bplan
@@ -56,6 +58,8 @@ TEXT = "text"
 CONNECTOR = aw.CONNECTOR_GROUP
 OBSERVATION_SOURCE = "evidence"
 IMPLEMENTATION = "u2-arm-adapter-v1"
+# Why a compiled example is replaced by the next row of its stream (``ExampleRejected.reason``).
+OVER_POSITIONS = "over_positions"
 _ALLOWED_OPTIONS = frozenset(
     {
         "backend_options",
@@ -156,6 +160,25 @@ class _StreamRoutedProvider:
         self._stream = stream
         self._fallback = fallback
 
+    def begin(self, start_window: int, plan: Any, cursors: Mapping[str, Any] | None = None) -> None:
+        """Tell the stream the run's start window: fresh at 0, a resume otherwise.
+
+        ``cursors`` are the stream cursors of the checkpoint a run resumes from (None when it
+        saved none); the stream checks its files against them.
+        """
+        try:
+            if cursors is None:
+                self._stream.begin(start_window, plan)
+            else:
+                self._stream.begin(start_window, plan, cursors)
+        except ValueError as exc:
+            raise U2ArmError(str(exc)) from exc
+
+    def stream_cursors(self, rank: int) -> dict[str, dict[str, Any]] | None:
+        """Return the stream's cursors of rank ``rank`` for a checkpoint (None: none kept)."""
+        cursors = getattr(self._stream, "cursors", None)
+        return None if cursors is None else dict(cursors(rank))
+
     def load(self, record: ScheduleRecord) -> Mapping[str, Any]:
         _require_text_task(record.source)
         if record.source in self._stream.tasks:
@@ -166,6 +189,15 @@ class _StreamRoutedProvider:
                 "options.example_loader is set"
             )
         return self._fallback.load(record)
+
+    def replace(self, record: ScheduleRecord, reason: str) -> Mapping[str, Any]:
+        """Return the next row of the record's stream in place of a rejected one."""
+        if record.source not in self._stream.tasks:
+            raise U2ArmError(
+                f"task {record.source!r} is looked up by example ID, so its rejected example "
+                f"({reason}) has no next row to take its place"
+            )
+        return check_example(self._stream.replace(record, reason))
 
 
 def build_provider(config: aw.WorkflowConfig) -> U2ExampleProvider | _StreamRoutedProvider:
@@ -286,15 +318,22 @@ class U2ArmAdapter:
     def prepare(
         self, records: Sequence[ScheduleRecord], examples: Sequence[Mapping[str, Any]]
     ) -> U2Prepared:
-        """Compile each example with its record's seed and count the supervised weight."""
+        """Compile each example with its record's seed and count the supervised weight.
+
+        An example over U2's position budget raises ``ExampleRejected`` (``over_positions``);
+        the trainer then takes the next row of the same stream for that record.
+        """
         if len(records) != len(examples):
             raise U2ArmError("one example per record is required")
         batches: list[BackendBatch] = []
         total: Tensor | None = None
-        for record, raw in zip(records, examples, strict=True):
+        for index, (record, raw) in enumerate(zip(records, examples, strict=True)):
             _require_text_task(record.source)
             example = check_example(raw)
-            batch = self._compile(record, example)
+            try:
+                batch = self._compile(record, example)
+            except PositionBudgetError as exc:
+                raise aw.ExampleRejected(str(exc), index=index, reason=OVER_POSITIONS) from exc
             batches.append(batch)
             weight = self._effective_weight(batch)
             total = weight if total is None else total + weight

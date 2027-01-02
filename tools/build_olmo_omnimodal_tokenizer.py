@@ -7,7 +7,6 @@ from pathlib import Path
 
 from transformers import AutoTokenizer
 
-
 ROOT = Path(__file__).resolve().parents[1]
 SOURCE = ROOT / "tokenizers/prism-olmo-1b-interleaved"
 DESTINATION = ROOT / "tokenizers/prism-olmo-1b-omnimodal"

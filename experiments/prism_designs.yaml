@@ -1310,52 +1310,76 @@ experiments:
   # not wrapped. The PRISM_U2_* asset variables and the PRISM_*_ROOT data variables are
   # forwarded from the submitting shell by the launchers (the data roots also become data.*
   # overrides); nothing here holds a path. The Intern-S2 variant also needs
-  # model.ts_encoder_id=<weights file> on the command line.
+  # model.ts_encoder_id=<weights file> on the command line and has its own run config.
+  #
+  # Walltime: 06:00:00 fits the smoke and one segment, not the 5,000 production windows. A window
+  # takes about 25 s on one node after about 20 minutes of loading, so the windows alone need
+  # about 35 hours. The production runs are a chain of two jobs with the same --output-dir
+  # (docs/training/u2_production.md, "Real run and resume"):
+  #   J1: +u2_train.until_window=500 --queue capacity --walltime 06:00:00 (windows 0 to 499)
+  #   J2: --resume-from-checkpoint <run>/checkpoints/step-000500 --walltime 52:00:00 (the rest)
+  # The launchers print a warning for a production launch whose walltime cannot cover the
+  # windows it would run.
   # ---------------------------------------------------------------------------
   - id: PRISM-U2-PRODUCTION
     name: "U2 production: frozen u2_native, library encoders + projectors, text-route tasks"
     resources: &u2_resources
       ngpus: 6
       topology: "6xpu_aurora"
-      walltime: "06:00:00"
+      walltime: "06:00:00"  # one segment (J1) of the production chain described above
     common_overrides:
       model: u2_native_omnimodal
       training: u2_production
       data.mixture_config: "src/conf/data/omnimodal_u2.yaml"
-      data.mixture_preset: "u2_text_route_tulu3"
+      # alm_core, scits_qa and kegg_qa, a third each: the run configs exclude Tulu 3 (text_lm,
+      # options.exclude_tasks), so this is not the OLMo arm's joint_6task_tulu3 plan.
+      data.mixture_preset: "u2_text_route_no_tulu3"
       data.sample_every: "microbatch"
       training.max_steps: 5000
       training.u2.text_route_only: true
       system.seed: 42
       # The Route A trainer (src/train.py -> src/training/backend_train.py) needs a run config.
-      # The smoke variants below override it with their own.
-      "+u2_train.config": "configs/u2_production.yaml"
+      # configs/u2_production_train.yaml leaves the seed, windows, save_every and eval_every to
+      # system.seed and the training.* keys above, so seeds 43 and 44 are system.seed=43/44 and
+      # the smoke variant shortens the run with training.max_steps. A run-config field that
+      # disagrees with its Hydra key refuses the run. The Intern-S2 variant and the KEGG and
+      # combined smokes override the file with their own.
+      "+u2_train.config": "configs/u2_production_train.yaml"
+      # The KEGG stream of the run config pads each DNA span to 128 NT tokens; the DNA encoder
+      # gets the same slot size.
+      "+training.max_dna_length": 128
     variants:
       - id: PRISM-U2-PRODUCTION-TEXT-ROUTE
         resources: *u2_resources
-        name: "text-route-first mixture (text_lm, alm_core, scits_qa, kegg_qa), linear time-series projector"
+        name: "text-route mixture without Tulu 3 (alm_core, scits_qa, kegg_qa), linear time-series projector on pooled SciTS rows"
         overrides: {}
 
       - id: PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2
         resources: *u2_resources
-        name: "text-route-first mixture with the Intern-S2 time-series encoder (needs the intern-s2 venv)"
+        name: "text-route mixture without Tulu 3, Intern-S2 time-series encoder (needs the intern-s2 venv)"
         overrides:
           model.ts_projector: "intern_s2_397b"
           model.d_ts: 4096
           model.ts_variates: 10
           model.ts_load_pretrained: true
           model.normalize_ts_in_encoder: true
+          # The production run config with the SciTS stream PR #21 feeds this encoder: the
+          # stored channels (ts_variates null) and its 300,000-step history, not pooled by the
+          # stream (the encoder pools); same budget and mixture (no Tulu 3).
+          "+u2_train.config": "configs/u2_production_train_intern_s2.yaml"
 
       - id: PRISM-U2-PRODUCTION-SIX-TASK
         resources: *u2_resources
         name: "six-task mixture; refused by the trainer until structured decoders are trained"
+        # Refused at startup: the run config trains text-route tasks only
+        # (options.text_route_only true disagrees with training.u2.text_route_only false).
         overrides:
           data.mixture_preset: "joint_6task_tulu3"
           training.u2.text_route_only: false
 
       - id: PRISM-U2-PRODUCTION-SMOKE
         resources: *u2_resources
-        name: "20-step smoke on the text-route mixture"
+        name: "20-step smoke on the text-route mixture without Tulu 3"
         overrides:
           training.max_steps: 20
           training.save_every_n_steps: 10
@@ -1379,24 +1403,33 @@ experiments:
           training.max_steps: 10
           training.save_every_n_steps: 5
           training.eval_every_n_steps: 10
+          # The run config's accumulation and warm-up (the trainer refuses a disagreement).
+          training.gradient_accumulation_steps: 2
+          training.warmup_steps: 2
           "+training.max_dna_length": 128
           "+u2_train.config": "configs/u2_kegg_smoke.yaml"
 
-      # One combined smoke over the four text-route tasks: Tulu text (text_lm), ALM core with
-      # the Orb cache (alm_core), SciTS QA (scits_qa) and KEGG (kegg_qa). The run config holds
-      # the stream options; the data roots and the NT tokenizer directory come from the job
-      # environment (PRISM_TULU3_ROOT, PRISM_ALM_ROOT, PRISM_ALM_ORB_CACHE, PRISM_SCITS_ROOT,
-      # PRISM_KEGG_ROOT, PRISM_KEGG_DNA_TOKENIZER). Needs the frozen split manifest named in it.
+      # One combined smoke over the three modality tasks, a third each: ALM core with the Orb
+      # cache (alm_core), SciTS QA (scits_qa, pooled rows) and KEGG (kegg_qa); Tulu 3 (text_lm)
+      # is excluded as in the production run. The run config holds the stream options; the data
+      # roots and the NT tokenizer directory come from the job environment (PRISM_ALM_ROOT,
+      # PRISM_ALM_ORB_CACHE, PRISM_SCITS_ROOT, PRISM_KEGG_ROOT, PRISM_KEGG_DNA_TOKENIZER). Needs
+      # the frozen split manifest set in it. One hour: the first combined smoke on Aurora spent
+      # about 19 minutes before its first window (model, manifest and plan load) and about 15 s
+      # per window, 22 to 27 minutes in all, which left too little margin in 30.
       - id: PRISM-U2-PRODUCTION-COMBINED-SMOKE
         resources:
           ngpus: 6
           topology: "6xpu_aurora"
-          walltime: "00:30:00"
-        name: "Combined U2 smoke: text_lm, alm_core, scits_qa, kegg_qa (1 node, 10 steps)"
+          walltime: "01:00:00"
+        name: "Combined U2 smoke: alm_core, scits_qa, kegg_qa without Tulu 3 (1 node, 10 steps)"
         overrides:
-          data.mixture_preset: "u2_text_route_tulu3"
+          data.mixture_preset: "u2_text_route_no_tulu3"
           training.max_steps: 10
           training.save_every_n_steps: 5
           training.eval_every_n_steps: 10
+          # The run config's accumulation and warm-up (the trainer refuses a disagreement).
+          training.gradient_accumulation_steps: 2
+          training.warmup_steps: 2
           "+training.max_dna_length": 128
           "+u2_train.config": "configs/u2_combined_smoke.yaml"

@@ -1,20 +1,26 @@
 # U2 (u2_native) production training through src/train.py.
 # Strategy: frozen U2 transformer and LM head (the backend refuses any change), trainable
-# library projectors (and, with model.freeze_encoders=false, library encoders at lr_vit).
+# library projectors (and, with model.freeze_encoders=false, library encoders; the shared
+# trainer trains them at learning_rate, lr_vit is not applied on this path).
 #
 # Matched budget of the benchmark plan (docs/diffusion/arm-training.md): 5000 optimizer
 # windows, accumulation 4, per-rank batch 1, lr 5e-5, connector lr 1e-4, weight decay 0.01,
 # save every 500, eval every 250. Do not change them for one arm.
 #
-# The training.u2 block holds the keys that only the u2_native branch of src/train.py reads;
-# every other run ignores it. Seeds 42, 43 and 44 are passed as system.seed.
+# The u2_native branch of src/train.py (src/training/backend_train.py) builds its run config from
+# +u2_train.config; the budget keys here (max_steps, gradient_accumulation_steps, batch_size, the
+# rates, weight_decay, scheduler_type, warmup_steps, save/eval intervals) and the training.u2
+# keys below fill the run-config fields it leaves out and must agree with the ones it sets
+# (HYDRA_FIELDS there). Every other run ignores the training.u2 block. Seeds 42, 43 and 44 are
+# passed as system.seed, the only run seed.
 
 batch_size: 1
 max_steps: 5000
 finite_epoch_steps: 0
 learning_rate: 5e-5
 lr_connector: 1e-4
-lr_vit: 6e-6                  # used only when model.freeze_encoders=false
+lr_vit: 6e-6                  # not read on this path (see the header): unfrozen encoders
+                              # (model.freeze_encoders=false) train at learning_rate
 
 freeze_llm: true
 freeze_vit: true
@@ -45,17 +51,23 @@ validation_per_source: false
 
 u2:
   # Schedule plan and locked split manifest. A null plan is built in-process from the manifest.
+  # Not read on this path (the plan is built from the manifest): must stay null.
   plan: null
+  # Fill or must agree with the run config's plan_digest, manifest_path and manifest_digest.
   plan_digest: null
   manifest_path: null
   manifest_digest: null
-  # Drop alm_edit, scits_forecast and dream_expr (structured decoders are not trained).
+  # Drop alm_edit, scits_forecast and dream_expr (structured decoders are not trained);
+  # the run config's options.text_route_only must agree.
   text_route_only: true
-  # Per-rank trace snapshots; null means <output_dir>/traces.
+  # Not read on this path (each stream has its own trace_dir option): must stay null.
   trace_dir: null
+  # Not read on this path (options.example_store of the run config): must stay null.
   example_store:
     rows_dir: null
     features_dir: null
+  # The clip of the run; the run config's grad_clip must agree.
   grad_clip: 1.0
+  # Every resume is verified; false is refused.
   resume_verify: true
   dry_run: false

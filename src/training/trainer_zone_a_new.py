@@ -10,10 +10,13 @@ the same data order with the same optimizer budget:
   objective term and per structured decoder, a counts pass before the first
   forward, per-microbatch backward under the window's scales, clipping after
   normalization, inactive gradients unset, and the optimizer and schedule skipped
-  together on a globally empty window.
+  together on a globally empty window or a window whose gradient norm is not finite
+  (``max_nonfinite_windows`` consecutive such windows stop the run).
 * Each arm records the IDs its collated batch actually carries into a trace
   checkpoint saved next to every model checkpoint. A checkpoint stores
-  ``next_window = windows completed``; a resume feeds from that window.
+  ``next_window = windows completed``; a resume feeds from that window. Each rank also
+  saves its random state and its data streams' cursors (``state_rank<r>.pt``), and a
+  resume moves the log entries of the windows it replays to ``*.rolled_back.jsonl``.
 * An arm is a ``ModelAdapter``. The dry run uses the CPU toy arms in
   ``src.training.arm_toy`` (no weights). A real run gives its adapter and example
   provider as ``module:callable`` in the config; it is refused otherwise.
@@ -31,8 +34,10 @@ import dataclasses
 import hashlib
 import importlib
 import json
+import logging
 import math
 import os
+import time
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -52,6 +57,8 @@ from src.utils.perf_log import log_perf_record
 if TYPE_CHECKING:
     from accelerate import Accelerator
 
+_LOG = logging.getLogger(__name__)
+
 CHECKPOINT_SCHEMA: Final = "prism.arm_workflow_checkpoint.v1"
 RUN_SCHEMA: Final = "prism.arm_workflow_run.v1"
 STATE_FILE: Final = "state.pt"
@@ -59,7 +66,21 @@ META_FILE: Final = "meta.json"
 PLAN_FILE: Final = "schedule_plan.json"
 RUN_FILE: Final = "run_manifest.json"
 LOG_FILE: Final = "train_log.jsonl"
+# The metrics log ``src.utils.perf_log`` writes in the output directory, and this trainer's site
+# in it.
+PERF_FILE: Final = "perf.jsonl"
+PERF_SITE: Final = "trainer_zone_a_new"
+# Where a run start moves the log entries of the windows it runs again (see ``roll_back_log``).
+ROLLED_BACK_SUFFIX: Final = ".rolled_back.jsonl"
+# Per rank, next to the trace snapshot: the random state and the data streams' cursors.
+RANK_STATE_SCHEMA: Final = "prism.arm_workflow_rank_state.v1"
+RANK_STATE_FILE: Final = "state_rank{rank}.pt"
+# Accelerators whose random state a checkpoint saves with the CPU's.
+ACCELERATOR_RNG: Final = ("xpu", "cuda")
 CONNECTOR_GROUP: Final = "connector"
+# Rows a microbatch may reject (ExampleRejected) before the run stops: a stream whose rows
+# keep failing (every row over the backend's position budget) is misconfigured.
+MAX_REJECTED_ROWS: Final = 64
 MATCHED_FIELDS: Final = (
     "regime",
     "seed",
@@ -97,6 +118,26 @@ class NothingToTrainError(WorkflowError):
     """The adapter exposes no trainable parameter, so no optimizer is created."""
 
 
+class ExampleRejected(WorkflowError):
+    """The adapter cannot use one example of a microbatch; the trainer takes another row.
+
+    ``index`` is the example's position in the microbatch and ``reason`` a short tag (for
+    example ``over_positions``: the compiled example is over the backend's position budget).
+    ``ModelTrainer`` replaces the example with ``provider.replace(record, reason)``, the next
+    row of the same data stream for the same planned record, and fails when the provider has
+    no ``replace``.
+    """
+
+    def __init__(self, message: str, *, index: int, reason: str) -> None:
+        super().__init__(message)
+        self.index = index
+        self.reason = reason
+
+
+class NonFiniteGradientError(WorkflowError):
+    """Too many consecutive windows had a non-finite gradient norm; the run stops."""
+
+
 class Interrupted(RuntimeError):
     """Raised by a ``stop`` hook to simulate an interruption (tests, preemption drills)."""
 
@@ -126,7 +167,18 @@ class WorkflowConfig:
     ``per_rank_batch`` and ``accumulation`` complete the effective global batch. ``options``
     holds arm-specific settings (for example the Nemotron diffusion coefficient) and never
     enters the matched fields. ``adapter`` and ``provider`` are ``module:callable`` references
-    for a real run; a dry run uses the CPU toy arms.
+    for a real run; a dry run uses the CPU toy arms. ``output_dir`` receives the checkpoints,
+    logs and stream traces: ``tools/train_arm.py`` uses it as given (a relative path is relative
+    to the working directory), while a ``src/train.py`` run places it under the run's own output
+    directory (``src.training.backend_train.workflow_config``).
+
+    ``max_nonfinite_windows`` is how many consecutive windows with a non-finite gradient norm
+    stop the run. Such a window is never applied: it takes no optimizer or schedule step and
+    its gradients are dropped. The default of 1 stops at the first one, as PRISM's Zone A
+    trainer stops at a NaN loss; a larger value skips up to that many minus one in a row. Any
+    window without one (also an empty window) ends a streak. It is a safety control, not a
+    matched field, and is not part of the digest, so a resume checks it on its own: a checkpoint
+    whose saved streak already reaches the limit is refused.
     """
 
     arm: str
@@ -155,6 +207,7 @@ class WorkflowConfig:
     options: Mapping[str, Any] = field(default_factory=dict)
     adapter: str | None = None
     provider: str | None = None
+    max_nonfinite_windows: int = 1
 
     def __post_init__(self) -> None:
         if self.arm not in bplan.ARMS:
@@ -172,6 +225,7 @@ class WorkflowConfig:
             "warmup_steps",
             "save_every",
             "eval_every",
+            "max_nonfinite_windows",
         ):
             value = getattr(self, name)
             if type(value) is not int or value < (0 if name in ("seed", "warmup_steps") else 1):
@@ -275,8 +329,8 @@ class WorkflowConfig:
         return cls(**values)
 
 
-def load_config(path: str | os.PathLike[str], **overrides: Any) -> WorkflowConfig:
-    """Read a JSON or YAML config file and apply keyword overrides (None values are ignored)."""
+def read_config_file(path: str | os.PathLike[str]) -> dict[str, Any]:
+    """Return the keys a JSON or YAML config file sets, with no default filled in."""
     text = Path(path).read_text(encoding="utf-8")
     if str(path).endswith((".yaml", ".yml")):
         import yaml  # type: ignore[import-untyped,unused-ignore]
@@ -286,6 +340,12 @@ def load_config(path: str | os.PathLike[str], **overrides: Any) -> WorkflowConfi
         data = json.loads(text)
     if not isinstance(data, dict):
         raise WorkflowError("the config file must hold a mapping")
+    return data
+
+
+def load_config(path: str | os.PathLike[str], **overrides: Any) -> WorkflowConfig:
+    """Read a JSON or YAML config file and apply keyword overrides (None values are ignored)."""
+    data = read_config_file(path)
     data.update({key: value for key, value in overrides.items() if value is not None})
     return WorkflowConfig.from_mapping(data)
 
@@ -440,7 +500,16 @@ class ModelAdapter(Protocol):
 
 
 class ExampleProvider(Protocol):
-    """Loads the example a plan record points to."""
+    """Loads the example a plan record points to.
+
+    Optional methods, used when present: ``begin(start_window, plan)``, called by
+    :meth:`ModelTrainer.train` before the first load (``start_window`` is 0 for a fresh run and
+    the resume window otherwise; a resume from a checkpoint that saved stream cursors also
+    passes them, ``begin(start_window, plan, cursors=...)``), ``stream_cursors(rank)``, the
+    cursors of a rank's data streams that each checkpoint saves (a mapping, or None when the
+    provider keeps none), and ``replace(record, reason)``, which returns another example for a
+    record whose example the adapter rejected (:class:`ExampleRejected`).
+    """
 
     def load(self, record: rt.ScheduleRecord) -> Mapping[str, Any]:
         """Return the example for ``record`` (it must carry its own ``example_id``)."""
@@ -581,6 +650,24 @@ def _identity_all_reduce(_buffer: Tensor) -> None:
     """Sum nothing: the simulated ranks' counts are already in one vector."""
 
 
+# ``torch.nn.utils.clip_grad_norm_`` multiplies the gradients by
+# ``min(1, max_norm / (total_norm + 1e-6))``.
+CLIP_EPS: Final = 1e-6
+
+
+def clip_stats(grad_norm: float | None, max_norm: float) -> dict[str, Any]:
+    """Return what clipping did to one window's gradient, given its pre-clip total norm.
+
+    ``clip_coef`` is the factor the gradients were multiplied by (the clip function's formula),
+    ``grad_norm_post_clip`` the total norm the optimizer received and ``clipped`` whether the
+    factor was below one. All three are None for a window without an optimizer step.
+    """
+    if grad_norm is None:
+        return {"clip_coef": None, "grad_norm_post_clip": None, "clipped": None}
+    coef = min(1.0, max_norm / (grad_norm + CLIP_EPS))
+    return {"clip_coef": coef, "grad_norm_post_clip": grad_norm * coef, "clipped": coef < 1.0}
+
+
 def trace_fingerprint(trace: rt.TraceCheckpoint) -> str:
     """Return a digest of what was consumed where, independent of the arm's name."""
     rows = sorted(event.as_row()[1:] for event in trace.events)
@@ -618,6 +705,112 @@ class RunResult:
 def _write_json(path: Path, value: Any) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text(canonical_json(value) + "\n", encoding="utf-8")
+
+
+# --------------------------------------------------------------------------------------------
+# Random state and logs across a resume
+# --------------------------------------------------------------------------------------------
+
+
+def rng_state(device: torch.device | None = None) -> dict[str, Tensor]:
+    """Return this process's CPU random state, plus ``device``'s when it is an XPU or CUDA one.
+
+    A frozen module that still runs dropout in training mode (the Intern-S2 time-series
+    encoder) draws from these generators, so a resume restores them to continue as the
+    uninterrupted run would.
+    """
+    state = {"cpu": torch.get_rng_state()}
+    if device is not None and device.type in ACCELERATOR_RNG:
+        state[device.type] = getattr(torch, device.type).get_rng_state(device)
+    return state
+
+
+def restore_rng_state(state: Mapping[str, Tensor], device: torch.device | None = None) -> list[str]:
+    """Restore what :func:`rng_state` returned; return what could not be restored, as text."""
+    torch.set_rng_state(state["cpu"])
+    wanted = device.type if device is not None and device.type in ACCELERATOR_RNG else None
+    unrestored = []
+    for kind in ACCELERATOR_RNG:
+        saved = state.get(kind)
+        if kind == wanted and saved is None:
+            unrestored.append(f"the checkpoint holds no {kind} random state for {device}")
+        elif kind == wanted:
+            getattr(torch, kind).set_rng_state(saved, device)
+        elif saved is not None:
+            unrestored.append(f"the checkpoint's {kind} random state has no {kind} device here")
+    return unrestored
+
+
+def _replace_text(path: Path, text: str) -> None:
+    """Replace ``path`` by ``text`` in one step: a crash leaves the old file or the new one."""
+    temporary = path.with_name(f".{path.name}.{os.getpid()}.tmp")
+    try:
+        with temporary.open("w", encoding="utf-8") as handle:
+            handle.write(text)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.replace(temporary, path)
+    except BaseException:
+        temporary.unlink(missing_ok=True)
+        raise
+
+
+def rolled_back_path(path: Path) -> Path:
+    """Return the file that keeps the entries a run start moved out of the log ``path``."""
+    return path.with_name(path.name.removesuffix(".jsonl") + ROLLED_BACK_SUFFIX)
+
+
+def roll_back_log(
+    path: Path, start: int, window_of: Callable[[Mapping[str, Any]], int | None]
+) -> int:
+    """Move the entries of windows ``start`` and later from a JSONL log to its rollback file.
+
+    ``window_of`` returns an entry's window, or None for an entry that stays whatever it holds.
+    A last line cut short by a crash (no newline, not JSON) moves too: the next entry would be
+    appended to it. The rollback file (:func:`rolled_back_path`) gets a header line, then the
+    moved lines as they were; the log is then rewritten in one step. Returns how many lines
+    moved (0 when the log is missing or keeps everything).
+    """
+    if not path.exists():
+        return 0
+    lines = path.read_text(encoding="utf-8").splitlines(keepends=True)
+    kept: list[str] = []
+    moved: list[str] = []
+    for number, line in enumerate(lines, start=1):
+        try:
+            entry = json.loads(line)
+        except ValueError:
+            entry = None
+        whole = line if line.endswith("\n") else line + "\n"
+        if entry is None and number == len(lines) and whole != line:
+            moved.append(whole)
+            continue
+        window = window_of(entry) if isinstance(entry, dict) else None
+        (moved if window is not None and window >= start else kept).append(whole)
+    if not moved:
+        if lines and not lines[-1].endswith("\n"):
+            _replace_text(path, "".join(kept))
+        return 0
+    header = {
+        "event": "rolled_back",
+        "log": path.name,
+        "start_window": start,
+        "entries": len(moved),
+        "wall_time": time.time(),
+    }
+    with rolled_back_path(path).open("a", encoding="utf-8") as handle:
+        handle.write(canonical_json(header) + "\n")
+        handle.writelines(moved)
+        handle.flush()
+        os.fsync(handle.fileno())
+    _replace_text(path, "".join(kept))
+    return len(moved)
+
+
+def _logged_window(entry: Mapping[str, Any]) -> int | None:
+    """The window of a ``train_log.jsonl`` entry."""
+    window = entry.get("window")
+    return window if type(window) is int else None
 
 
 class ModelTrainer:
@@ -725,9 +918,19 @@ class ModelTrainer:
         self.recorder = rt.TraceRecorder(plan.digest, config.arm)
         self.next_window = 0
         self.stepped = 0
+        # Consecutive windows whose gradient norm was not finite (any other window resets it).
+        self.nonfinite_streak = 0
         self.log: list[dict[str, Any]] = []
         self.saved: list[str] = []
         self.out = Path(config.output_dir)
+        # The accelerator whose random state a checkpoint saves (the trainable tensors' device).
+        self.rng_device = next(
+            (p.device for p in self.params if p.device.type in ACCELERATOR_RNG), None
+        )
+        # Set by ``resume``: the checkpoint's stream cursors (with its window) for the provider's
+        # ``begin``, and this process's random state, restored just before the first window.
+        self._resume_cursors: tuple[int, dict[str, Any]] | None = None
+        self._resume_rng: dict[str, Tensor] | None = None
 
     # -- construction --------------------------------------------------------------------
 
@@ -818,7 +1021,31 @@ class ModelTrainer:
                 f"window {view.window} microbatch {view.microbatch} mixes streams {sorted(map(str, keys))}"
             )
         examples = [self.provider.load(record) for record in records]
-        return self.adapter.prepare(records, examples)
+        rejected = 0
+        while True:
+            try:
+                return self.adapter.prepare(records, examples)
+            except ExampleRejected as exc:
+                index = exc.index
+                where = f"window {view.window} microbatch {view.microbatch}"
+                replace = getattr(self.provider, "replace", None)
+                if type(index) is not int or not 0 <= index < len(records):
+                    raise WorkflowError(
+                        f"{where}: the adapter rejected example {index!r} of {len(records)}"
+                    ) from exc
+                if not callable(replace):
+                    raise WorkflowError(
+                        f"{where}: {exc} ({exc.reason}); the example provider has no replace"
+                    ) from exc
+                rejected += 1
+                if rejected >= MAX_REJECTED_ROWS:
+                    raise WorkflowError(
+                        f"{where}: {rejected} rows were rejected in one microbatch, the last "
+                        f"for {exc.reason} ({exc}); the stream's caps let through rows the "
+                        "backend cannot take"
+                    ) from exc
+                # The next row of the same stream takes the slot; the plan record is unchanged.
+                examples[index] = replace(records[index], exc.reason)
 
     def _record_trace(
         self, view: rt.RankView, records: tuple[rt.ScheduleRecord, ...], prepared: Prepared | None
@@ -870,6 +1097,8 @@ class ModelTrainer:
         cleared = red.clear_inactive_grads(self.adapter.component_parameters(), scales)
         grad_norm = None
         if scales.should_step:
+            # The gradient is already the cross-rank mean of the window objective's gradient,
+            # so the norm (and the clip) is the same on every rank.
             grads = [p for p in self.params if p.grad is not None]
             clip = (
                 nn.utils.clip_grad_norm_
@@ -877,21 +1106,33 @@ class ModelTrainer:
                 else self.accelerator.clip_grad_norm_
             )
             grad_norm = float(clip(grads, self.config.grad_clip))
-        stepped = red.step_if_active(scales, self.optimizer, self.scheduler)
-        self.optimizer.zero_grad(set_to_none=True)
+        nonfinite = grad_norm is not None and not math.isfinite(grad_norm)
         examples = sum(len(p.carried_ids) for _, p in entries if p is not None)
         if not self.simulated:
-            # A mean of rank-local loss values is wrong when supervised weights differ.
+            # A mean of rank-local loss values is wrong when supervised weights differ. The
+            # non-finite flag rides along, so every rank skips the same windows.
             vector = torch.tensor(
-                [*(numerators[name] for name in scales.components), examples], dtype=torch.float64
+                [*(numerators[name] for name in scales.components), examples, float(nonfinite)],
+                dtype=torch.float64,
             )
             totals = red.global_sums(vector, self.world, self.all_reduce).tolist()
-            numerators = dict(zip(scales.components, totals[:-1], strict=True))
-            examples = int(totals[-1])
+            numerators = dict(zip(scales.components, totals[:-2], strict=True))
+            examples = int(totals[-2])
+            nonfinite = totals[-1] > 0.0
+        # The rate this window's update uses: the schedule only moves on after the step.
+        lr = [group["lr"] for group in self.optimizer.param_groups]
+        if nonfinite:
+            # Never apply a non-finite gradient: no optimizer and no schedule step, as for an
+            # empty window, and the gradients are dropped below.
+            stepped = False
+        else:
+            stepped = red.step_if_active(scales, self.optimizer, self.scheduler)
+        self.optimizer.zero_grad(set_to_none=True)
         objective = math.fsum(
             self.weights[name] * numerators[name] / scales.global_counts[name]
             for name in scales.active
         )
+        kept_norm = None if nonfinite else grad_norm
         return {
             "window": window,
             "stepped": stepped,
@@ -899,9 +1140,12 @@ class ModelTrainer:
             "global_counts": dict(scales.global_counts),
             "numerators": numerators,
             "objective": objective,
-            "grad_norm": grad_norm,
+            "grad_norm": kept_norm,
+            **clip_stats(kept_norm, self.config.grad_clip),
+            # The pre-clip norm as text ("nan", "inf") when it is not finite, else None.
+            "nonfinite_grad": str(grad_norm) if nonfinite else None,
             "cleared_grads": cleared,
-            "lr": [group["lr"] for group in self.optimizer.param_groups],
+            "lr": lr,
             "examples": examples,
         }
 
@@ -938,7 +1182,11 @@ class ModelTrainer:
 
         ``stop(window, microbatch)`` is called before each microbatch's data is consumed;
         returning True raises :class:`Interrupted`, leaving the run at its last saved
-        checkpoint (a partially consumed window is replayed whole after a resume).
+        checkpoint (a partially consumed window is replayed whole after a resume). A provider
+        with ``begin`` learns the start window first, so its data streams start fresh at
+        window 0 and resume from their traces otherwise, whichever window a task first
+        appears in; see :meth:`_begin` for how the ranks agree on that start. Then
+        :meth:`_start_segment` sets the logs and the random state to the start window.
         """
         end = self.config.windows if until_window is None else until_window
         self.out.mkdir(parents=True, exist_ok=True)
@@ -946,6 +1194,10 @@ class ModelTrainer:
             _write_json(self.out / RUN_FILE, self.describe())
             _write_json(self.out / PLAN_FILE, json.loads(self.plan.to_json()))
         self.adapter_train_mode()
+        begin = getattr(self.provider, "begin", None)
+        if callable(begin):
+            self._begin(begin)
+        self._start_segment()
         order = []
         for batch in self.feed.logical_batches(start_window=self.next_window):
             if batch.window >= end:
@@ -979,15 +1231,107 @@ class ModelTrainer:
         if isinstance(model, nn.Module):
             model.train()
 
+    def _begin(self, begin: Callable[[int, rt.SchedulePlan], Any]) -> None:
+        """Call the provider's ``begin`` on every rank; if it fails on any rank, stop every rank.
+
+        ``begin`` checks the data streams' traces for a resume. With more than one process,
+        every rank then reports in one sum all-reduce whether its ``begin`` failed, before it
+        raises and before any rank reads a row. So a refusal on one rank stops all of them
+        instead of leaving the others waiting in the first window's collective, and no rank
+        rewrites a trace file while another one is still checking it. A rank whose own
+        ``begin`` passed raises a ``WorkflowError`` that counts the ranks that failed.
+
+        On a resume from a checkpoint that saved stream cursors, ``begin`` also gets every
+        rank's cursors (``cursors=``), so each process checks every rank's stream files against
+        them and all processes reach the same verdict.
+        """
+        cursors = None
+        if self._resume_cursors is not None and self._resume_cursors[0] == self.next_window:
+            cursors = self._resume_cursors[1]
+        failure: Exception | None = None
+        try:
+            if cursors is None:
+                begin(self.next_window, self.plan)
+            else:
+                begin(self.next_window, self.plan, cursors=cursors)
+        except Exception as exc:  # raised below, once every rank knows
+            failure = exc
+        if not self.simulated:
+            flag = torch.tensor([0.0 if failure is None else 1.0], dtype=torch.float64)
+            failed = int(red.global_sums(flag, self.world, self.all_reduce)[0])
+            if failure is None and failed:
+                raise WorkflowError(
+                    f"the data streams of {failed} other rank(s) refused to start at window "
+                    f"{self.next_window}; their own error says why"
+                )
+        if failure is not None:
+            raise failure
+        self._resume_cursors = None
+
+    def _start_segment(self) -> None:
+        """Set the logs and the random state to the start window, before the first window runs.
+
+        The writer moves the log entries of windows from ``next_window`` on, which a run that
+        stopped after its last checkpoint wrote (up to the window that failed), from
+        ``train_log.jsonl`` and ``perf.jsonl`` to their ``*.rolled_back.jsonl`` files, so each
+        log keeps one entry per window. After a resume, this process's random state is restored
+        to the checkpoint's, so the windows replay as the uninterrupted run drew them.
+        """
+        start = self.next_window
+        if self.writes_state:
+            run_id = self.config.run_id
+
+            def perf_window(entry: Mapping[str, Any]) -> int | None:
+                step = entry.get("step")
+                ours = (entry.get("event"), entry.get("site"), entry.get("run_id")) == (
+                    "train_window",
+                    PERF_SITE,
+                    run_id,
+                )
+                return step - 1 if ours and type(step) is int else None
+
+            for name, window_of in ((LOG_FILE, _logged_window), (PERF_FILE, perf_window)):
+                moved = roll_back_log(self.out / name, start, window_of)
+                if moved:
+                    _LOG.warning(
+                        "moved %d entries of windows %d and later from %s to %s: a run that "
+                        "stopped after its last checkpoint wrote them, and this run writes "
+                        "those windows again",
+                        moved,
+                        start,
+                        name,
+                        rolled_back_path(self.out / name).name,
+                    )
+        if self._resume_rng is not None:
+            for problem in restore_rng_state(self._resume_rng, self.rng_device):
+                _LOG.warning("random state not fully restored at window %d: %s", start, problem)
+            self._resume_rng = None
+
     def _finish_window(
         self, window: int, pending: list[list[tuple[rt.RankView, Prepared | None]]]
     ) -> None:
         record = self._window(window, pending)
+        if record["nonfinite_grad"] is not None:
+            self.nonfinite_streak += 1
+        else:
+            # Any window without a non-finite gradient ends the streak, an empty one too: the
+            # limit counts consecutive non-finite windows.
+            self.nonfinite_streak = 0
+        record["nonfinite_streak"] = self.nonfinite_streak
         self.log.append(record)
         self.next_window = window + 1
         self.stepped += int(record["stepped"])
         if self.writes_state:
             self._log_window(record)
+        limit = self.config.max_nonfinite_windows
+        if record["nonfinite_grad"] is not None and self.nonfinite_streak >= limit:
+            # Every rank reaches this at the same window (the flag is reduced across ranks).
+            raise NonFiniteGradientError(
+                f"window {window}: the gradient norm is {record['nonfinite_grad']}; "
+                f"{self.nonfinite_streak} consecutive non-finite window(s) reach "
+                f"max_nonfinite_windows={limit}. No update of these windows was applied and "
+                "no checkpoint was written after the last saved one"
+            )
         if (
             self.next_window % self.config.save_every == 0
             or self.next_window == self.config.windows
@@ -1003,21 +1347,28 @@ class ModelTrainer:
             "lr": record["lr"][0],
             "global_batch_size": record["examples"],
             "stepped": record["stepped"],
+            "nonfinite_streak": record["nonfinite_streak"],
         }
         if record["grad_norm"] is not None:
-            metrics["grad_norm"] = record["grad_norm"]
+            # Pre-clip norm, what the optimizer received, and whether the clip acted.
+            for key in ("grad_norm", "grad_norm_post_clip", "clip_coef", "clipped"):
+                metrics[key] = record[key]
         for name in record["active"]:
             metrics[f"loss/{name}"] = record["numerators"][name] / record["global_counts"][name]
+        extra: dict[str, Any] = {}
+        if record["nonfinite_grad"] is not None:
+            extra["nonfinite_grad"] = record["nonfinite_grad"]
         log_perf_record(
             self.out,
             {
                 "event": "train_window",
-                "site": "trainer_zone_a_new",
+                "site": PERF_SITE,
                 "run_id": self.config.run_id,
                 "arm": self.config.arm,
                 "step": self.next_window,
                 "world_size": 1 if self.simulated else self.world,
                 **metrics,
+                **extra,
             },
         )
         if self.accelerator is not None:
@@ -1057,21 +1408,37 @@ class ModelTrainer:
 
         ``next_window`` is the number of completed windows, so a resume continues at the first
         window not yet run (the legacy trainer's save-before-increment off-by-one is not
-        reproduced).
+        reproduced). Every local rank also writes ``state_rank<r>.pt``: this process's random
+        state (CPU, and the XPU or CUDA device of the trainable tensors) and the cursors of the
+        rank's data streams when the provider keeps them (``stream_cursors``).
         """
         step = self.next_window
         target = self.out / "checkpoints" / f"step-{step:06d}"
         target.mkdir(parents=True, exist_ok=True)
         snapshot = self.recorder.checkpoint(step)
+        random_state = rng_state(self.rng_device)
+        cursors_of = getattr(self.provider, "stream_cursors", None)
         for rank in self.local_ranks:
             own = dataclasses.replace(
                 snapshot, events=tuple(event for event in snapshot.events if event.rank == rank)
             )
             (target / f"trace_rank{rank}.json").write_text(own.to_json(), encoding="utf-8")
+            cursors = cursors_of(rank) if callable(cursors_of) else None
+            torch.save(
+                {
+                    "schema": RANK_STATE_SCHEMA,
+                    "rank": rank,
+                    "next_window": step,
+                    "rng": random_state,
+                    "stream_cursors": None if cursors is None else dict(cursors),
+                },
+                target / RANK_STATE_FILE.format(rank=rank),
+            )
         state = {
             **self.meta(),
             "next_window": step,
             "stepped_windows": self.stepped,
+            "nonfinite_streak": self.nonfinite_streak,
             "trainable": self.adapter.trainable_state(),
             "optimizer": self.optimizer.state_dict(),
             "scheduler": self.scheduler.state_dict(),
@@ -1091,9 +1458,13 @@ class ModelTrainer:
         """Restore a checkpoint after verifying it, and return the window the run resumes at.
 
         Everything is checked before any parameter, optimizer or schedule state changes: the arm
-        and backend identity, the config digest, the plan and manifest digests, the trainable
-        tensor keys and shapes, and the trace against the plan (``resume_point``). A failure
-        after assignment restores the previous trainable state.
+        and backend identity, the config digest, the plan and manifest digests, the saved
+        non-finite streak against this run's ``max_nonfinite_windows``, the trainable tensor keys
+        and shapes, the trace against the plan (``resume_point``) and every rank's
+        ``state_rank<r>.pt``. A failure after assignment restores the previous trainable state.
+        The random state of this process and the stream cursors of every rank are applied when
+        :meth:`train` starts (:meth:`_start_segment`, :meth:`_begin`). A checkpoint written
+        before the per-rank state existed resumes as before, with a log line.
         """
         directory = Path(checkpoint_dir)
         state = torch.load(directory / STATE_FILE, map_location="cpu", weights_only=True)
@@ -1106,6 +1477,22 @@ class ModelTrainer:
         next_window = state["next_window"]
         if type(next_window) is not int or not 0 <= next_window <= self.config.windows:
             raise CheckpointMismatchError(f"checkpoint next_window {next_window!r} is out of range")
+        # Checkpoints written before the non-finite guard carry no streak.
+        streak = state.get("nonfinite_streak", 0)
+        if type(streak) is not int or streak < 0:
+            raise CheckpointMismatchError(f"checkpoint nonfinite_streak {streak!r} is invalid")
+        limit = self.config.max_nonfinite_windows
+        if streak >= limit:
+            # The limit is not part of the digest, so it is checked here: the run that saved this
+            # checkpoint had a higher one, and under this one it would already have stopped.
+            raise CheckpointMismatchError(
+                f"checkpoint {directory.name} was saved after {streak} consecutive non-finite "
+                f"window(s), which already reaches this run's max_nonfinite_windows={limit}; "
+                f"resume with max_nonfinite_windows above {streak}, as the run that saved it had, "
+                "or from an earlier checkpoint"
+            )
+        rank_states = self._rank_states(directory, next_window)
+        cursors = None if rank_states is None else self._merged_cursors(rank_states)
         snapshots = []
         for rank in self.local_ranks if self.simulated else range(self.world):
             path = directory / f"trace_rank{rank}.json"
@@ -1128,7 +1515,74 @@ class ModelTrainer:
         self.recorder = rt.TraceRecorder.resume(trace)
         self.next_window = next_window
         self.stepped = int(state["stepped_windows"])
+        self.nonfinite_streak = streak
+        self._resume_cursors = None if cursors is None else (next_window, cursors)
+        if rank_states is None:
+            self._resume_rng = None
+            _LOG.warning(
+                "checkpoint %s has no %s files, as checkpoints saved before they were added: "
+                "it resumes as before, without restoring the random state and without checking "
+                "the data streams against saved cursors",
+                directory,
+                RANK_STATE_FILE.format(rank="<r>"),
+            )
+        else:
+            self._resume_rng = dict(rank_states[self.local_ranks[0]]["rng"])
         return next_window
+
+    def _rank_states(self, directory: Path, next_window: int) -> dict[int, dict[str, Any]] | None:
+        """Return every rank's ``state_rank<r>.pt`` of a checkpoint, checked.
+
+        Every process reads the files of all ranks (the stream cursors are checked for every rank
+        on every process). None for a checkpoint that has none of them (saved before they
+        existed); a checkpoint that has some but not all is refused.
+        """
+        paths = {rank: directory / RANK_STATE_FILE.format(rank=rank) for rank in range(self.world)}
+        present = [rank for rank, path in paths.items() if path.exists()]
+        if not present:
+            return None
+        if len(present) != len(paths):
+            missing = sorted(set(paths) - set(present))
+            raise CheckpointMismatchError(f"checkpoint has no per-rank state for ranks {missing}")
+        states = {}
+        for rank, path in paths.items():
+            saved = torch.load(path, map_location="cpu", weights_only=True)
+            where = f"checkpoint {path.name}"
+            if not isinstance(saved, dict) or saved.get("schema") != RANK_STATE_SCHEMA:
+                raise CheckpointMismatchError(f"{where} is not a per-rank state")
+            if saved.get("rank") != rank or saved.get("next_window") != next_window:
+                raise CheckpointMismatchError(
+                    f"{where} is for rank {saved.get('rank')!r} at window "
+                    f"{saved.get('next_window')!r}, not rank {rank} at window {next_window}"
+                )
+            generators = saved.get("rng")
+            if not (
+                isinstance(generators, dict)
+                and isinstance(generators.get("cpu"), Tensor)
+                and all(isinstance(value, Tensor) for value in generators.values())
+            ):
+                raise CheckpointMismatchError(f"{where} holds no valid random state")
+            cursors = saved.get("stream_cursors")
+            if cursors is not None and not isinstance(cursors, dict):
+                raise CheckpointMismatchError(f"{where} holds invalid stream cursors")
+            states[rank] = saved
+        return states
+
+    @staticmethod
+    def _merged_cursors(states: Mapping[int, Mapping[str, Any]]) -> dict[str, Any] | None:
+        """Merge the ranks' stream cursors into one mapping (None: the provider kept none)."""
+        saved = [state["stream_cursors"] for state in states.values()]
+        if all(cursors is None for cursors in saved):
+            return None
+        if any(cursors is None for cursors in saved):
+            raise CheckpointMismatchError("only some ranks of the checkpoint saved stream cursors")
+        merged: dict[str, Any] = {}
+        for cursors in saved:
+            for key, cursor in cursors.items():
+                if key in merged:
+                    raise CheckpointMismatchError(f"two ranks saved a stream cursor for {key}")
+                merged[key] = cursor
+        return merged
 
 
 # --------------------------------------------------------------------------------------------
@@ -1255,16 +1709,58 @@ def _budget_fields() -> dict[str, Any]:
     )
 
 
+def excluded_tasks(config: WorkflowConfig) -> tuple[str, ...]:
+    """Return ``options.exclude_tasks``: the tasks a text-route plan leaves out.
+
+    Only tasks outside the scored set may be listed, today ``text_lm`` (Tulu 3, the
+    language-only task): the scored tasks are what the arms are compared on. A missing or empty
+    value excludes nothing.
+    """
+    value = dict(config.options).get("exclude_tasks")
+    if value is None:
+        return ()
+    if (
+        isinstance(value, str)
+        or not isinstance(value, Sequence)
+        or not all(isinstance(task, str) for task in value)
+    ):
+        raise WorkflowError(
+            f"options.exclude_tasks must be a list of task IDs, such as [text_lm], got {value!r}"
+        )
+    tasks = tuple(value)
+    if len(set(tasks)) != len(tasks):
+        raise WorkflowError(f"options.exclude_tasks lists a task twice: {list(tasks)}")
+    scored = sorted(set(tasks) - set(bplan.UNSCORED_ROUTES))
+    if scored:
+        raise WorkflowError(
+            f"options.exclude_tasks may list only {list(bplan.UNSCORED_ROUTES)}, not {scored}: "
+            "the scored tasks are what the arms are compared on"
+        )
+    return tasks
+
+
 def _text_route_mixture(config: WorkflowConfig) -> dict[str, Any] | None:
-    """Return the text-route-only mixture when ``options.text_route_only`` is true."""
+    """Return the text-route-only mixture when ``options.text_route_only`` is true.
+
+    ``options.exclude_tasks`` (:func:`excluded_tasks`) also leaves its tasks out of that
+    mixture, and the remaining weights are renormalized the same way. It needs
+    ``text_route_only``: the full mixture of a regime is never changed. The option is part of
+    the config digest and of ``run_manifest.json``, so a run records what it left out.
+    """
     flag = dict(config.options).get("text_route_only", False)
     if type(flag) is not bool:
         raise WorkflowError("options.text_route_only must be true or false")
+    excluded = excluded_tasks(config)
     if not flag:
+        if excluded:
+            raise WorkflowError(
+                f"options.exclude_tasks {list(excluded)} needs options.text_route_only true: "
+                "tasks are excluded from the text-route mixture only"
+            )
         return None
     from src.training.u2_example_store import text_route_mixture
 
-    return text_route_mixture(bplan.load_mixture(), config.regime)
+    return text_route_mixture(bplan.load_mixture(), config.regime, exclude=excluded)
 
 
 def main(argv: Sequence[str] | None = None) -> int:

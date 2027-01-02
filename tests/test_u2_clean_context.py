@@ -45,7 +45,13 @@ LAYOUTS = {
     ),
 }
 IDS = torch.tensor([[3, 9, 17, 5, 11], [21, 4, 8, 30, 2]])
-# FP64 and BF16 matched bitwise on every layout and fixture here. In FP32 the padded
+# FP64 is not bitwise on x86: u2_native computes the MoE gate in FP32 even in an FP64
+# model, as the reference LLaDA2MoeGate does, and x86 vector kernels (AVX2, AVX-512)
+# round that FP32 gate differently for the padded 10-row batch and the compacted
+# oracle, by up to 2.84e-7 (measured on Aurora's torch 2.10 and CI's runners; arm64
+# and non-vectorised kernels stay bitwise). FP64 therefore allows 1e-6, about four
+# times that, still far below a position gap (~9e-2) or a leaked invalid row (NaN).
+# BF16 matched bitwise on every layout and fixture here. In FP32 the padded
 # batch and the compacted oracle reach BLAS with different row counts, so blocking
 # and summation order differ. Measured over every case below: at most 2.3e-6 on
 # states whose largest entry is 5.2, and 2.1e-6 on gradients whose largest entry
@@ -56,12 +62,12 @@ IDS = torch.tensor([[3, 9, 17, 5, 11], [21, 4, 8, 30, 2]])
 # BF16 allows one BF16 rounding step (2**-7 relative) for kernels that round
 # those sums apart.
 STATE_TOL = {
-    torch.float64: {"rtol": 1e-12, "atol": 1e-12},
+    torch.float64: {"rtol": 1e-6, "atol": 1e-6},
     torch.float32: {"rtol": 1e-5, "atol": 1e-5},
     torch.bfloat16: {"rtol": 2**-7, "atol": 2**-7},
 }
 GRAD_TOL = {
-    torch.float64: {"rtol": 1e-12, "atol": 1e-12},
+    torch.float64: {"rtol": 1e-6, "atol": 1e-6},
     torch.float32: {"rtol": 1e-5, "atol": 1e-5},
 }
 

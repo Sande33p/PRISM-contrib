@@ -105,9 +105,11 @@ def create_language_backend(
     built = factory(parsed, preset=preset, device=device, dtype=dtype)
 
     from .capabilities import describe_backend
-    from .execution import BackendCapabilities, BackendIdentity, LanguageBackend
+    from .execution import BackendCapabilities, BackendIdentity, is_language_backend
 
-    if not isinstance(built, LanguageBackend):
+    # Not isinstance(built, LanguageBackend): on Python 3.12+ that misses members an
+    # nn.Module serves through __getattr__ (see is_language_backend).
+    if not is_language_backend(built):
         raise TypeError(f"adapter for {name!r} did not return a LanguageBackend")
     identity = built.identity
     if not isinstance(identity, BackendIdentity) or identity.backend != name:

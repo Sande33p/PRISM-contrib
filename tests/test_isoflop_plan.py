@@ -539,17 +539,30 @@ def test_yaml_configs_declare_projector_knobs():
 
     Hydra struct mode rejects overrides for keys not in the YAML. PR-1
     added the dataclass fields but missed YAML defaults; PR-4 patches them.
+    A group that composes another model group through its ``defaults`` list
+    (u2_native_omnimodal on u2_native) inherits that group's keys.
     """
     import yaml as _yaml
     conf_dir = REPO_ROOT / "src" / "conf" / "model"
+
+    def declared(path):
+        d = _yaml.safe_load(path.read_text())
+        if not isinstance(d, dict):
+            return None
+        keys = set(d)
+        for entry in d.get("defaults") or ():
+            if isinstance(entry, str) and entry != "_self_":
+                keys |= declared(conf_dir / f"{entry}.yaml") or set()
+        return keys
+
     missing: list[str] = []
     for yp in sorted(conf_dir.glob("*.yaml")):
-        d = _yaml.safe_load(yp.read_text())
-        if not isinstance(d, dict):
+        keys = declared(yp)
+        if keys is None:
             continue
-        if "projector_hidden_mult" not in d:
+        if "projector_hidden_mult" not in keys:
             missing.append(f"{yp.name}: missing projector_hidden_mult")
-        if "projector_num_layers" not in d:
+        if "projector_num_layers" not in keys:
             missing.append(f"{yp.name}: missing projector_num_layers")
     assert not missing, "Hydra-struct-incompatible model YAMLs:\n  " + "\n  ".join(missing)
 

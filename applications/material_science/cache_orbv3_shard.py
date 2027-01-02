@@ -12,7 +12,6 @@ from pathlib import Path
 import numpy as np
 import torch
 
-
 MODEL = "orb_v3_direct_20_omat"
 ORB_VERSION = "0.5.5"
 CHECKPOINT_SHA256 = "5b8dcf334f0bd47a9a84b62f07cee1f819e2293cb665fe423213b23b5f9c3c49"
@@ -138,7 +137,7 @@ def cache_shard(source, destination, field, encoder, batch_size, checkpoint_hash
                         excluded.append({"key": key, "reason": "nonfinite_orb_features"})
             if len(features) != len(pending):
                 raise ValueError("Encoder returned the wrong number of structures")
-            for (key, atoms), array in zip(pending, features):
+            for (key, atoms), array in zip(pending, features, strict=True):
                 if array is None:
                     continue
                 array = np.asarray(array)

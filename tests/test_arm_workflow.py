@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import sys
 from pathlib import Path
 from unittest.mock import Mock
@@ -69,9 +70,13 @@ def test_config_rejects_unknown_keys_and_bad_values(tmp_path):
         {"sample_every": "never"},
         {"objective": "nemotron_joint_sft"},
         {"dry_run": False},
+        {"max_nonfinite_windows": 0},
+        {"max_nonfinite_windows": True},
     ):
         with pytest.raises(aw.WorkflowError):
             make_config(tmp_path, **bad)
+    # A safety control, not a matched field: it does not change the digest a resume checks.
+    assert make_config(tmp_path, max_nonfinite_windows=3).digest == make_config(tmp_path).digest
 
 
 def test_config_from_catalog_budget_matches_the_benchmark(tmp_path):
@@ -162,6 +167,37 @@ def test_full_regime_plan_builds(manifest):
     full = aw.build_plan(config, manifest)
     assert full.regime.windows == 5000
     assert len(full.records) == 5000 * 4 * 6
+
+
+def test_exclude_tasks_leaves_text_lm_out_of_the_text_route_plan_only(tmp_path, manifest):
+    """``options.exclude_tasks`` reshapes a text-route plan; the arms' matched plans keep Tulu 3."""
+    route = make_config(tmp_path, windows=40, options={"text_route_only": True})
+    no_text = dataclasses.replace(route, options={**route.options, "exclude_tasks": ["text_lm"]})
+    kept = aw.build_plan(route, manifest, mixture=aw._text_route_mixture(route))
+    dropped = aw.build_plan(no_text, manifest, mixture=aw._text_route_mixture(no_text))
+    assert set(kept.realized_counts()) == {"text_lm", "alm_core", "scits_qa", "kegg_qa"}
+    assert set(dropped.realized_counts()) == {"alm_core", "scits_qa", "kegg_qa"}
+    thirds = dict.fromkeys(("alm_core", "scits_qa", "kegg_qa"), 1 / 3)
+    assert dict(dropped.regime.weights) == pytest.approx(thirds)
+    # Recorded in the config digest; the matched fields do not change.
+    assert no_text.digest != route.digest and no_text.matched() == route.matched()
+    for options, match in (
+        ({"exclude_tasks": ["text_lm"]}, "needs options.text_route_only"),
+        ({"text_route_only": True, "exclude_tasks": ["alm_core"]}, "may list only"),
+        ({"text_route_only": True, "exclude_tasks": "text_lm"}, "must be a list"),
+    ):
+        with pytest.raises(aw.WorkflowError, match=match):
+            aw._text_route_mixture(dataclasses.replace(route, options=options))
+    # The arms of a matched comparison carry no options: each plans the whole regime.
+    for config in aw.iter_arm_configs(no_text):
+        assert aw._text_route_mixture(config) is None
+    assert "text_lm" in aw.build_plan(aw.iter_arm_configs(no_text)[0], manifest).realized_counts()
+    # The command line plans a run config with the option the same way.
+    path = tmp_path / "no_text.json"
+    path.write_text(json.dumps(no_text.to_dict()), encoding="utf-8")
+    assert aw.main(["plan", "--config", str(path), "--output-dir", str(tmp_path / "p")]) == 0
+    written = rt.SchedulePlan.from_json((tmp_path / "p" / aw.PLAN_FILE).read_text())
+    assert written.digest == dropped.digest
 
 
 # --------------------------------------------------------------------------------------------
@@ -725,7 +761,8 @@ def test_training_package_imports_lazily():
     assert done.returncode == 0, done.stderr
 
 
-def test_gradients_are_clipped_before_the_step(tmp_path, monkeypatch, manifest, plan):
+@pytest.mark.parametrize("grad_clip", [1e-3, 1e6])
+def test_gradients_are_clipped_before_the_step(tmp_path, monkeypatch, manifest, plan, grad_clip):
     norms = []
     real = red.step_if_active
 
@@ -739,6 +776,460 @@ def test_gradients_are_clipped_before_the_step(tmp_path, monkeypatch, manifest, 
         return real(reduction, optimizer, scheduler)
 
     monkeypatch.setattr(red, "step_if_active", spy)
-    config = make_config(tmp_path, grad_clip=1e-3)
-    aw.train(config, manifest=manifest, plan=plan)
-    assert norms and all(norm <= 1e-3 * (1 + 1e-6) for norm in norms)
+    config = make_config(tmp_path, grad_clip=grad_clip)
+    result = aw.train(config, manifest=manifest, plan=plan)
+    assert norms and all(norm <= grad_clip * (1 + 1e-6) for norm in norms)
+    # Each window logs its pre-clip norm, what clipping did and the norm the optimizer received.
+    stepped = [entry for entry in result.log if entry["stepped"]]
+    assert len(stepped) == len(norms)
+    for entry, received in zip(stepped, norms, strict=True):
+        coef = min(1.0, grad_clip / (entry["grad_norm"] + 1e-6))
+        assert entry["clip_coef"] == pytest.approx(coef, rel=1e-12)
+        assert entry["clipped"] is (grad_clip < 1.0)
+        assert entry["grad_norm_post_clip"] == pytest.approx(received, rel=1e-9)
+        if not entry["clipped"]:
+            assert entry["grad_norm_post_clip"] == entry["grad_norm"]
+    for entry in result.log:
+        if not entry["stepped"]:
+            assert entry["grad_norm"] is entry["clip_coef"] is entry["clipped"] is None
+
+
+# --------------------------------------------------------------------------------------------
+# The logged rate and non-finite gradients
+# --------------------------------------------------------------------------------------------
+
+
+def test_the_logged_lr_is_the_rate_the_update_used(tmp_path, monkeypatch, manifest, plan):
+    used = []
+    real = red.step_if_active
+
+    def spy(reduction, optimizer, scheduler=None):
+        used.append([group["lr"] for group in optimizer.param_groups])
+        return real(reduction, optimizer, scheduler)
+
+    monkeypatch.setattr(red, "step_if_active", spy)
+    result = aw.train(make_config(tmp_path, warmup_steps=2), manifest=manifest, plan=plan)
+    assert all(entry["stepped"] for entry in result.log)
+    assert [entry["lr"] for entry in result.log] == used
+    # The warm-up starts at zero: the first update runs at rate 0, the second at half the rate.
+    first, second = result.log[0]["lr"], result.log[1]["lr"]
+    assert first == [0.0] * len(first)
+    groups = {group["name"]: group["initial_lr"] for group in _trainer_groups(tmp_path, manifest)}
+    assert second == [rate / 2 for rate in groups.values()]
+    perf = [json.loads(line) for line in (Path(tmp_path / bplan.U2_ARM) / "perf.jsonl").open()]
+    assert [row["lr"] for row in perf] == [entry["lr"][0] for entry in result.log]
+
+
+def _trainer_groups(tmp_path, manifest):
+    config = make_config(tmp_path / "groups", warmup_steps=2)
+    trainer = _trainer(config, manifest, aw.build_plan(config, manifest))
+    return trainer.optimizer.param_groups
+
+
+class Poison:
+    """Replace every trainable gradient by ``value`` (NaN or inf) during the chosen windows.
+
+    The loss stays finite: only the backward pass is affected, as with an overflow there.
+    ``stop`` is the trainer's per-microbatch hook; it records the window being run.
+    """
+
+    def __init__(self, params, windows, value=float("nan")):
+        self.window = -1
+        self.windows = set(windows)
+        self.value = value
+        for parameter in params:
+            parameter.register_hook(self._hook)
+
+    def _hook(self, grad):
+        return torch.full_like(grad, self.value) if self.window in self.windows else grad
+
+    def stop(self, window, microbatch):
+        self.window = window
+        return False
+
+
+def _poisoned(config, manifest, plan, windows, value=float("nan")):
+    trainer = _trainer(config, manifest, plan)
+    return trainer, Poison(trainer.params, windows, value)
+
+
+def test_a_non_finite_window_is_skipped_logged_and_counted(tmp_path, manifest, plan):
+    config = make_config(tmp_path, max_nonfinite_windows=3)
+    trainer, poison = _poisoned(config, manifest, plan, {1, 2})
+    starts = {}
+
+    def stop(window, microbatch):
+        if microbatch == 0:
+            starts[window] = trainer.adapter.trainable_state()
+        return poison.stop(window, microbatch)
+
+    result = trainer.train(stop=stop)
+    log = result.log
+    assert [entry["stepped"] for entry in log] == [True, False, False, True]
+    assert [entry["nonfinite_grad"] for entry in log] == [None, "nan", "nan", None]
+    assert [entry["nonfinite_streak"] for entry in log] == [0, 1, 2, 0]
+    for entry in log[1:3]:
+        assert entry["grad_norm"] is entry["clip_coef"] is entry["grad_norm_post_clip"] is None
+        assert entry["clipped"] is None and math.isfinite(entry["objective"])
+    # Neither skipped window changed a parameter, the optimizer or the schedule.
+    for key, value in starts[1].items():
+        assert torch.equal(starts[2][key], value) and torch.equal(starts[3][key], value), key
+    assert result.stepped_windows == 2 and trainer.scheduler.last_epoch == 2
+    steps = [float(state["step"]) for state in trainer.optimizer.state_dict()["state"].values()]
+    assert steps and max(steps) == 2.0
+    assert log[1]["lr"] == log[2]["lr"] == log[3]["lr"]  # the schedule waits for a real step
+    out = Path(config.output_dir)
+    rows = [json.loads(line) for line in (out / aw.LOG_FILE).read_text().splitlines()]
+    assert [row["nonfinite_grad"] for row in rows] == [None, "nan", "nan", None]
+    perf = [json.loads(line) for line in (out / "perf.jsonl").read_text().splitlines()]
+    assert [row["nonfinite_streak"] for row in perf] == [0, 1, 2, 0]
+    assert [row.get("nonfinite_grad") for row in perf] == [None, "nan", "nan", None]
+    assert "grad_norm" not in perf[1] and "grad_norm" in perf[3]
+
+
+def test_by_default_the_first_non_finite_window_stops_the_run(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    assert config.max_nonfinite_windows == 1
+    trainer, poison = _poisoned(config, manifest, plan, {3}, float("inf"))
+    starts = {}
+
+    def stop(window, microbatch):
+        if microbatch == 0:
+            starts[window] = trainer.adapter.trainable_state()
+        return poison.stop(window, microbatch)
+
+    with pytest.raises(aw.NonFiniteGradientError, match=r"window 3: .* inf; 1 consecutive"):
+        trainer.train(stop=stop)
+    # Window 3 is in the log, its update was not applied and no checkpoint followed it.
+    for key, value in trainer.adapter.trainable_state().items():
+        assert torch.equal(value, starts[3][key]), key
+    out = Path(config.output_dir)
+    rows = [json.loads(line) for line in (out / aw.LOG_FILE).read_text().splitlines()]
+    assert [row["nonfinite_grad"] for row in rows] == [None, None, None, "inf"]
+    assert sorted(path.name for path in (out / "checkpoints").iterdir()) == ["step-000002"]
+
+
+def test_a_resume_across_a_skipped_window_matches_the_uninterrupted_run(tmp_path, manifest, plan):
+    whole_config = make_config(tmp_path / "whole", max_nonfinite_windows=2)
+    whole, poison = _poisoned(whole_config, manifest, plan, {1})
+    full = whole.train(stop=poison.stop)
+    assert [entry["stepped"] for entry in full.log] == [True, False, True, True]
+    half_config = make_config(tmp_path / "half", max_nonfinite_windows=2)
+    half, poison = _poisoned(half_config, manifest, plan, {1})
+    half.train(stop=poison.stop, until_window=2)
+    resumed_config = make_config(tmp_path / "resumed", max_nonfinite_windows=2)
+    resumed, poison = _poisoned(resumed_config, manifest, plan, {1})
+    resumed.resume(Path(half_config.output_dir) / "checkpoints" / "step-000002")
+    rest = resumed.train(stop=poison.stop)
+    assert rest.log == full.log[2:]
+    want = _final_state(Path(whole_config.output_dir))
+    got = _final_state(Path(resumed_config.output_dir))
+    for key in want["trainable"]:
+        assert torch.equal(want["trainable"][key], got["trainable"][key]), key
+    assert want["scheduler"] == got["scheduler"]
+    assert want["stepped_windows"] == got["stepped_windows"] == 3
+    assert want["nonfinite_streak"] == got["nonfinite_streak"] == 0
+
+
+def test_the_streak_is_saved_with_the_checkpoint_and_restored(tmp_path, manifest, plan):
+    first = make_config(tmp_path / "a", max_nonfinite_windows=2)
+    trainer, poison = _poisoned(first, manifest, plan, {1, 2})
+    with pytest.raises(aw.NonFiniteGradientError, match=r"window 2: .* 2 consecutive"):
+        trainer.train(stop=poison.stop)
+    checkpoint = Path(first.output_dir) / "checkpoints" / "step-000002"
+    state = torch.load(checkpoint / aw.STATE_FILE, weights_only=True)
+    assert state["nonfinite_streak"] == 1
+    # The resumed run carries the streak on, so it stops at the same window.
+    again, poison = _poisoned(
+        make_config(tmp_path / "b", max_nonfinite_windows=2), manifest, plan, {2}
+    )
+    assert again.resume(checkpoint) == 2 and again.nonfinite_streak == 1
+    with pytest.raises(aw.NonFiniteGradientError, match=r"window 2: .* 2 consecutive"):
+        again.train(stop=poison.stop)
+    # A checkpoint from before the guard has no streak and resumes with none; a bad one is refused.
+    legacy = tmp_path / "legacy"
+    legacy.mkdir()
+    for path in checkpoint.iterdir():
+        (legacy / path.name).write_bytes(path.read_bytes())
+    del state["nonfinite_streak"]
+    torch.save(state, legacy / aw.STATE_FILE)
+    fresh = _trainer(make_config(tmp_path / "c", max_nonfinite_windows=2), manifest, plan)
+    assert fresh.resume(legacy) == 2 and fresh.nonfinite_streak == 0
+    torch.save({**state, "nonfinite_streak": -1}, legacy / aw.STATE_FILE)
+    with pytest.raises(aw.CheckpointMismatchError, match="nonfinite_streak"):
+        _trainer(make_config(tmp_path / "d"), manifest, plan).resume(legacy)
+
+
+def test_an_empty_window_ends_a_non_finite_streak(tmp_path, monkeypatch, manifest, plan):
+    # Windows 1 and 3 are non-finite and window 2 carries no target on any rank: the two
+    # non-finite windows are not consecutive, so a limit of 2 does not stop the run.
+    config = make_config(tmp_path, max_nonfinite_windows=2)
+    trainer, poison = _poisoned(config, manifest, plan, {1, 3})
+    real = trainer._window
+
+    def window(number, batches):
+        if number == 2:
+            batches = [[(view, None) for view, _ in row] for row in batches]
+        return real(number, batches)
+
+    monkeypatch.setattr(trainer, "_window", window)
+    result = trainer.train(stop=poison.stop)
+    assert result.next_window == WINDOWS
+    log = result.log
+    assert [entry["nonfinite_grad"] for entry in log] == [None, "nan", None, "nan"]
+    assert [entry["stepped"] for entry in log] == [True, False, False, False]
+    assert log[2]["active"] == [] and log[2]["examples"] == 0  # the empty window
+    assert [entry["nonfinite_streak"] for entry in log] == [0, 1, 0, 1]
+
+
+def test_a_resume_under_a_limit_the_saved_streak_reaches_is_refused(tmp_path, manifest, plan):
+    # Saved with a streak of 2 under a limit of 3 (windows 0 and 1 non-finite).
+    first = make_config(tmp_path / "a", max_nonfinite_windows=3)
+    trainer, poison = _poisoned(first, manifest, plan, {0, 1})
+    trainer.train(stop=poison.stop, until_window=2)
+    checkpoint = Path(first.output_dir) / "checkpoints" / "step-000002"
+    assert torch.load(checkpoint / aw.STATE_FILE, weights_only=True)["nonfinite_streak"] == 2
+    for limit in (1, 2):
+        lower_config = make_config(tmp_path / f"limit{limit}", max_nonfinite_windows=limit)
+        lower = _trainer(lower_config, manifest, plan)
+        before = lower.adapter.trainable_state()
+        with pytest.raises(
+            aw.CheckpointMismatchError,
+            match=rf"step-000002 was saved after 2 consecutive non-finite window\(s\), which "
+            rf"already reaches this run's max_nonfinite_windows={limit}; resume with "
+            r"max_nonfinite_windows above 2",
+        ):
+            lower.resume(checkpoint)
+        # Refused before any state changed.
+        assert lower.next_window == 0 and lower.nonfinite_streak == 0
+        assert lower.scheduler.last_epoch == 0
+        for key, value in lower.adapter.trainable_state().items():
+            assert torch.equal(value, before[key]), key
+    same = _trainer(make_config(tmp_path / "same", max_nonfinite_windows=3), manifest, plan)
+    assert same.resume(checkpoint) == 2 and same.nonfinite_streak == 2
+
+
+def _lines(path):
+    return [json.loads(line) for line in path.read_text().splitlines()]
+
+
+def test_a_failed_then_resumed_run_logs_each_window_once(tmp_path, manifest, plan):
+    config = make_config(tmp_path)  # the default limit: window 3's non-finite gradient stops it
+    failing, poison = _poisoned(config, manifest, plan, {3}, float("inf"))
+    with pytest.raises(aw.NonFiniteGradientError, match="window 3"):
+        failing.train(stop=poison.stop)
+    out = Path(config.output_dir)
+    assert [row["window"] for row in _lines(out / aw.LOG_FILE)] == [0, 1, 2, 3]
+    failed = _lines(out / aw.LOG_FILE)[2:]
+    # The rerun resumes from the last checkpoint in the same output directory.
+    again = _trainer(config, manifest, plan)
+    assert again.resume(out / "checkpoints" / "step-000002") == 2
+    result = again.train()
+    rows = _lines(out / aw.LOG_FILE)
+    assert [row["window"] for row in rows] == [0, 1, 2, 3]
+    assert [row["nonfinite_grad"] for row in rows] == [None, None, None, None]
+    assert rows[2:] == json.loads(aw.canonical_json(result.log))
+    perf = _lines(out / "perf.jsonl")
+    assert [row["step"] for row in perf] == [1, 2, 3, 4]
+    assert [row["loss"] for row in perf[2:]] == [entry["objective"] for entry in result.log]
+    # The entries the failed run wrote after its last checkpoint are kept apart, after a header.
+    header, *moved = _lines(out / "train_log.rolled_back.jsonl")
+    assert header["event"] == "rolled_back" and header["log"] == aw.LOG_FILE
+    assert (header["start_window"], header["entries"]) == (2, 2)
+    assert moved == failed and moved[-1]["nonfinite_grad"] == "inf"
+    header, *moved = _lines(out / "perf.rolled_back.jsonl")
+    assert (header["log"], header["start_window"], header["entries"]) == ("perf.jsonl", 2, 2)
+    assert [row["step"] for row in moved] == [3, 4] and moved[-1]["nonfinite_grad"] == "inf"
+
+
+def test_the_log_rollback_keeps_other_entries_and_drops_a_cut_short_line(tmp_path):
+    from src.training import trainer_zone_a_new as tz
+
+    log = tmp_path / "perf.jsonl"
+    other = {"event": "startup", "step": 9}
+    rows = [{"event": "train_window", "step": step} for step in (1, 2, 3)]
+    log.write_text("".join(json.dumps(row) + "\n" for row in [rows[0], other, *rows[1:]]))
+    with log.open("a") as handle:
+        handle.write('{"event": "train_window", "st')  # a write a crash cut short
+
+    def window(entry):
+        return entry["step"] - 1 if entry.get("event") == "train_window" else None
+
+    assert tz.roll_back_log(log, 1, window) == 3
+    assert _lines(log) == [rows[0], other]
+    header, second, third, cut = tz.rolled_back_path(log).read_text().splitlines()
+    assert json.loads(header)["entries"] == 3
+    assert [json.loads(second), json.loads(third)] == rows[1:]
+    assert cut == '{"event": "train_window", "st'
+    # Nothing to move: the log stays, a missing log is fine; a last line without its newline
+    # gets one, so the next entry starts on a line of its own.
+    assert tz.roll_back_log(log, 5, window) == 0 and _lines(log) == [rows[0], other]
+    assert tz.roll_back_log(tmp_path / "absent.jsonl", 0, window) == 0
+    log.write_text(json.dumps(rows[0]))
+    assert tz.roll_back_log(log, 5, window) == 0 and log.read_text() == json.dumps(rows[0]) + "\n"
+
+
+def test_each_rank_saves_its_random_state_and_a_resume_restores_it(tmp_path, manifest, plan):
+    config = make_config(tmp_path / "s")
+    aw.train(config, manifest=manifest, plan=plan, until_window=2)
+    checkpoint = Path(config.output_dir) / "checkpoints" / "step-000002"
+    saved = {
+        rank: torch.load(checkpoint / f"state_rank{rank}.pt", weights_only=True) for rank in (0, 1)
+    }
+    for rank, state in saved.items():
+        assert (state["schema"], state["rank"], state["next_window"]) == (
+            "prism.arm_workflow_rank_state.v1",
+            rank,
+            2,
+        )
+        assert set(state["rng"]) == {"cpu"} and state["stream_cursors"] is None
+    trainer = _trainer(make_config(tmp_path / "r"), manifest, plan)
+    assert trainer.resume(checkpoint) == 2
+    torch.manual_seed(1234)  # anything drawn before the first window does not count
+    trainer.train(until_window=2)  # runs no window: restores the state, then stops
+    assert torch.equal(torch.get_rng_state(), saved[0]["rng"]["cpu"])
+
+
+def _copy_checkpoint(checkpoint, target):
+    target.mkdir()
+    for path in checkpoint.iterdir():
+        (target / path.name).write_bytes(path.read_bytes())
+    return target
+
+
+def test_a_checkpoint_without_per_rank_state_still_resumes(tmp_path, manifest, plan, caplog):
+    whole_config = make_config(tmp_path / "whole")
+    whole = aw.train(whole_config, manifest=manifest, plan=plan)
+    config = make_config(tmp_path / "s")
+    aw.train(config, manifest=manifest, plan=plan, until_window=2)
+    checkpoint = Path(config.output_dir) / "checkpoints" / "step-000002"
+    # As saved before the per-rank state and the non-finite streak were added.
+    legacy = _copy_checkpoint(checkpoint, tmp_path / "legacy")
+    for path in legacy.glob("state_rank*.pt"):
+        path.unlink()
+    state = torch.load(legacy / aw.STATE_FILE, weights_only=True)
+    del state["nonfinite_streak"]
+    torch.save(state, legacy / aw.STATE_FILE)
+    trainer = _trainer(make_config(tmp_path / "r"), manifest, plan)
+    with caplog.at_level("WARNING", logger="src.training.trainer_zone_a_new"):
+        assert trainer.resume(legacy) == 2
+    assert "has no state_rank<r>.pt files, as checkpoints saved before they were added" in (
+        caplog.text
+    )
+    assert trainer.train().log == whole.log[2:]  # the toy draws no random numbers
+    # Some ranks' files without the others', or a file of another window, are refused.
+    partial = _copy_checkpoint(checkpoint, tmp_path / "partial")
+    (partial / "state_rank1.pt").unlink()
+    with pytest.raises(aw.CheckpointMismatchError, match=r"no per-rank state for ranks \[1\]"):
+        _trainer(make_config(tmp_path / "p"), manifest, plan).resume(partial)
+    mixed = _copy_checkpoint(checkpoint, tmp_path / "mixed")
+    step4 = Path(whole_config.output_dir) / "checkpoints" / "step-000004" / "state_rank0.pt"
+    (mixed / "state_rank0.pt").write_bytes(step4.read_bytes())
+    with pytest.raises(aw.CheckpointMismatchError, match="is for rank 0 at window 4"):
+        _trainer(make_config(tmp_path / "m"), manifest, plan).resume(mixed)
+
+
+def test_the_random_state_of_the_trainable_device_is_saved_and_restored(monkeypatch):
+    from types import SimpleNamespace
+
+    from src.training import trainer_zone_a_new as tz
+
+    restored = []
+    fake = SimpleNamespace(
+        get_rng_state=lambda device: torch.tensor([7, 8], dtype=torch.uint8),
+        set_rng_state=lambda state, device: restored.append((state.tolist(), str(device))),
+    )
+    monkeypatch.setattr(torch, "xpu", fake, raising=False)
+    device = torch.device("xpu", 0)
+    state = tz.rng_state(device)
+    assert set(state) == {"cpu", "xpu"} and state["xpu"].tolist() == [7, 8]
+    assert tz.rng_state(None).keys() == {"cpu"}
+    assert tz.restore_rng_state(state, device) == [] and restored == [([7, 8], "xpu:0")]
+    # What cannot be restored is reported (the trainer logs it) instead of failing the resume.
+    assert tz.restore_rng_state(state, None) == [
+        "the checkpoint's xpu random state has no xpu device here"
+    ]
+    assert tz.restore_rng_state({"cpu": state["cpu"]}, device) == [
+        "the checkpoint holds no xpu random state for xpu:0"
+    ]
+
+
+# --------------------------------------------------------------------------------------------
+# The ranks agree on the provider's start before any row is read
+# --------------------------------------------------------------------------------------------
+
+
+class StartingProvider:
+    """The synthetic provider with a ``begin`` that passes or raises; it counts the loads."""
+
+    def __init__(self, inner, error=None):
+        self.inner = inner
+        self.error = error
+        self.begun = []
+        self.loads = 0
+
+    def begin(self, start_window, plan):
+        self.begun.append(start_window)
+        if self.error is not None:
+            raise self.error
+
+    def load(self, record):
+        self.loads += 1
+        return self.inner.load(record)
+
+
+def _rank_zero_of_two(config, manifest, plan, provider, other_failed):
+    """Rank 0 of a two-rank run; the all-reduce adds the other rank's failure flag."""
+    sent = []
+
+    def all_reduce(buffer):
+        sent.append(buffer.tolist())
+        buffer.add_(float(other_failed))
+
+    trainer = aw.ArmTrainer(
+        config,
+        arm_toy.toy_adapter(config),
+        provider,
+        plan,
+        manifest_digest=manifest.digest,
+        local_ranks=[0],
+        all_reduce=all_reduce,
+        grad_sync=lambda: None,
+    )
+    return trainer, sent
+
+
+def test_a_begin_refused_on_another_rank_stops_this_rank_too(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    provider = StartingProvider(arm_toy.toy_provider(config))
+    trainer, sent = _rank_zero_of_two(config, manifest, plan, provider, other_failed=1)
+    with pytest.raises(aw.WorkflowError, match="data streams of 1 other rank"):
+        trainer.train()
+    assert provider.begun == [0] and provider.loads == 0 and sent == [[0.0]]
+
+
+def test_a_rank_whose_begin_fails_tells_the_others_before_raising(tmp_path, manifest, plan):
+    config = make_config(tmp_path)
+    provider = StartingProvider(arm_toy.toy_provider(config), error=ValueError("bad trace"))
+    trainer, sent = _rank_zero_of_two(config, manifest, plan, provider, other_failed=0)
+    with pytest.raises(ValueError, match="bad trace"):
+        trainer.train()
+    assert sent == [[1.0]] and provider.loads == 0
+
+
+def test_one_process_raises_a_failed_begin_and_runs_a_passing_one(tmp_path, manifest, plan):
+    config = make_config(tmp_path / "failed")
+    provider = StartingProvider(arm_toy.toy_provider(config), error=ValueError("bad trace"))
+    with pytest.raises(ValueError, match="bad trace"):
+        _trainer_with(config, manifest, plan, provider).train()
+    assert provider.loads == 0
+    config = make_config(tmp_path / "passed")
+    provider = StartingProvider(arm_toy.toy_provider(config))
+    result = _trainer_with(config, manifest, plan, provider).train(until_window=1)
+    assert result.next_window == 1 and provider.begun == [0] and provider.loads > 0
+
+
+def _trainer_with(config, manifest, plan, provider):
+    return aw.ArmTrainer(
+        config, arm_toy.toy_adapter(config), provider, plan, manifest_digest=manifest.digest
+    )

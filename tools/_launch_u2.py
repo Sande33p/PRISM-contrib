@@ -43,6 +43,19 @@ U2_PLAIN_ENV = (
 )
 # The asset pin that may stay unset.
 U2_OPTIONAL_ASSETS = ("PRISM_U2_TOKENIZER_DIGEST",)
+# Opt-in job settings of a U2 run. Like every PRISM_U2_* variable they are forwarded to the
+# job; each rank then applies them after the launcher's shared Hugging Face cache exports,
+# which would otherwise win (transformers 4.x reads TRANSFORMERS_CACHE first). The PYTHONPATH
+# overlay is also applied at job level and in each rank before its webdataset check.
+U2_HUB_CACHE_ENV = "PRISM_U2_HF_HUB_CACHE"  # becomes HF_HUB_CACHE and TRANSFORMERS_CACHE
+U2_PYTHONPATH_ENV = "PRISM_U2_PYTHONPATH"  # goes in front of PYTHONPATH (an overlay)
+U2_OPT_IN_ENV = (U2_HUB_CACHE_ENV, U2_PYTHONPATH_ENV)
+# Puts the overlay in front of PYTHONPATH unless it is already there, so the job-level and
+# per-rank applications leave one copy. No apostrophe: the rank block is single-quoted.
+U2_PYTHONPATH_LINE = (
+    f'case "${{PYTHONPATH:-}}" in "${U2_PYTHONPATH_ENV}"|"${U2_PYTHONPATH_ENV}":*) ;; '
+    f'*) export PYTHONPATH="${U2_PYTHONPATH_ENV}${{PYTHONPATH:+:$PYTHONPATH}}" ;; esac'
+)
 
 _SAFE_ENV_VALUE = re.compile(r"[^\s\"'`$\\;&|<>(){}*?!#]+")
 
@@ -117,7 +130,11 @@ def u2_forwarded_env(environ: dict[str, str], env_config: dict[str, str]) -> lis
 
 
 def u2_env_block(pairs: list[tuple[str, str]]) -> str:
-    """Return the bash lines that export ``pairs`` and force the offline flags."""
+    """Return the bash lines that export ``pairs`` and force the offline flags.
+
+    With ``PRISM_U2_PYTHONPATH`` set, the overlay also goes in front of PYTHONPATH here, at
+    job level, so everything the job runs imports from it (the ranks apply it again).
+    """
     lines = [
         "",
         "# --- U2 asset and data variables (PBS does not propagate the submitting shell) ---",
@@ -131,7 +148,58 @@ def u2_env_block(pairs: list[tuple[str, str]]) -> str:
             "export HF_DATASETS_OFFLINE=1",
         ]
     )
+    if U2_PYTHONPATH_ENV in {key for key, _ in pairs}:
+        lines.extend(
+            [f"# {U2_PYTHONPATH_ENV}: the package overlay, for the whole job", U2_PYTHONPATH_LINE]
+        )
     return "\n".join(lines) + "\n"
+
+
+def u2_rank_env_block(pairs: list[tuple[str, str]]) -> str:
+    """Return the per-rank exports of the opt-in U2 settings in ``pairs`` ("" when none is set).
+
+    The launcher puts this right after the rank's shared Hugging Face cache exports, so a set
+    ``PRISM_U2_HF_HUB_CACHE`` wins for HF_HUB_CACHE and TRANSFORMERS_CACHE, and a set
+    ``PRISM_U2_PYTHONPATH`` is in front of PYTHONPATH (added unless it is there already). The
+    lines refer to the variables the job already exports (values checked by
+    :func:`u2_forwarded_env`) and hold no apostrophe, because the rank block is one
+    single-quoted string.
+    """
+    present = {key for key, _ in pairs}
+    lines = []
+    if U2_HUB_CACHE_ENV in present:
+        lines.append(f'export HF_HUB_CACHE="${U2_HUB_CACHE_ENV}"')
+        lines.append(f'export TRANSFORMERS_CACHE="${U2_HUB_CACHE_ENV}"')
+    if U2_PYTHONPATH_ENV in present:
+        lines.append(U2_PYTHONPATH_LINE)
+    if not lines:
+        return ""
+    used = ", ".join(key for key in U2_OPT_IN_ENV if key in present)
+    return "\n" + "\n".join([f"# --- U2 opt-in settings ({used}) ---", *lines])
+
+
+def u2_webdataset_block(pairs: list[tuple[str, str]]) -> str:
+    """Return the rank lines that stand in for the webdataset install step in a U2 job.
+
+    A U2 run uses a shared venv and never pip-installs into it. A set ``PRISM_U2_PYTHONPATH``
+    goes in front of PYTHONPATH first (as at job level), so a webdataset in that overlay is
+    found; when webdataset is still missing, every rank stops with a message instead of
+    installing it. The lines hold no apostrophe (the rank block is single-quoted).
+    """
+    lines = ["# --- U2: webdataset must be importable; a U2 run never pip-installs it ---"]
+    if U2_PYTHONPATH_ENV in {key for key, _ in pairs}:
+        lines.extend([f"# {U2_PYTHONPATH_ENV} first, so its overlay counts", U2_PYTHONPATH_LINE])
+    lines.extend(
+        [
+            'python -c "import webdataset" >/dev/null 2>&1 || {',
+            '    echo "ERROR: rank $RANK cannot import webdataset (PYTHONPATH=${PYTHONPATH:-})."',
+            '    echo "A U2 run does not pip-install into the shared venv: add webdataset to the"',
+            f'    echo "venv or to the {U2_PYTHONPATH_ENV} overlay, then resubmit."',
+            "    exit 1",
+            "}",
+        ]
+    )
+    return "\n".join(lines)
 
 
 def u2_data_overrides(pairs: list[tuple[str, str]], existing_keys: set[str]) -> list[str]:
@@ -148,6 +216,96 @@ def u2_missing_assets(required: tuple[str, ...], pairs: list[tuple[str, str]]) -
     """Return the required asset variables that are not set."""
     present = {key for key, _ in pairs}
     return [var for var in required if var not in present and var not in U2_OPTIONAL_ASSETS]
+
+
+# ---------------------------------------------------------------------------
+# Walltime of a U2 production run
+# ---------------------------------------------------------------------------
+#
+# On one Aurora node a U2 production window (six ranks, accumulation 4) takes about 25 s,
+# after about 20 minutes of model, manifest and plan loading, so the 5,000 windows of a
+# production design need about 35 hours, far beyond the design's 06:00:00. The project runs
+# them as a chain of two jobs (docs/training/u2_production.md); the launchers warn about a
+# production launch whose walltime cannot cover the windows it would run.
+
+U2_PRODUCTION_PREFIX = "PRISM-U2-PRODUCTION"
+U2_WINDOW_SECONDS = 25
+U2_STARTUP_SECONDS = 20 * 60
+U2_CHAIN = (
+    "J1 with +u2_train.until_window=500 --queue capacity --walltime 06:00:00, then J2 with "
+    "--resume-from-checkpoint <run>/checkpoints/step-000500 --walltime 52:00:00"
+)
+_STEP_DIRECTORY = re.compile(r"step-(\d+)")
+
+
+def walltime_seconds(value: Any) -> int | None:
+    """Return a PBS walltime (``[[hours:]minutes:]seconds``) in seconds, None if unreadable."""
+    parts = str(value).strip().split(":")
+    if not 1 <= len(parts) <= 3 or not all(part.isdigit() for part in parts):
+        return None
+    seconds = 0
+    for part in parts:
+        seconds = seconds * 60 + int(part)
+    return seconds
+
+
+def _whole_number(value: Any) -> int | None:
+    try:
+        return int(str(value))
+    except (TypeError, ValueError):
+        return None
+
+
+def u2_walltime_warning(
+    design_id: str,
+    overrides: dict[str, Any],
+    unknown_args: list[str],
+    *,
+    walltime: Any,
+    max_steps: int | None = None,
+    resume: str | None = None,
+) -> str | None:
+    """Return a warning when a U2 production design's walltime cannot cover its windows.
+
+    Only for the ``PRISM-U2-PRODUCTION*`` designs. The job runs from the window of the checkpoint
+    it resumes from (``step-NNNNNN`` of ``resume``, the launcher's --resume-from-checkpoint, or
+    of ``training.resume_from_checkpoint`` / ``u2_train.resume``; else 0) to
+    ``u2_train.until_window`` when set, else to ``training.max_steps`` (a command-line override,
+    then ``max_steps``, the launcher's --max-steps, then the design). It needs about
+    ``U2_STARTUP_SECONDS`` plus ``U2_WINDOW_SECONDS`` per window. Returns None when the walltime
+    covers that, or when a value cannot be read; the launch goes ahead either way.
+    """
+    if not design_id.startswith(U2_PRODUCTION_PREFIX):
+        return None
+    if max_steps is not None:
+        overrides = {**overrides, "training.max_steps": max_steps}
+    limit = walltime_seconds(walltime)
+    total = _whole_number(resolve_hydra_override(overrides, unknown_args, "training.max_steps"))
+    if limit is None or total is None:
+        return None
+    until = _whole_number(resolve_hydra_override(overrides, unknown_args, "u2_train.until_window"))
+    checkpoint = resume or resolve_hydra_override(
+        overrides, unknown_args, "training.resume_from_checkpoint"
+    )
+    checkpoint = checkpoint or resolve_hydra_override(overrides, unknown_args, "u2_train.resume")
+    start = 0
+    if checkpoint:
+        match = _STEP_DIRECTORY.fullmatch(os.path.basename(os.path.normpath(str(checkpoint))))
+        start = int(match.group(1)) if match else 0
+    end = total if until is None else min(until, total)
+    windows = max(0, end - start)
+    need = U2_STARTUP_SECONDS + windows * U2_WINDOW_SECONDS
+    if need <= limit:
+        return None
+    text = (
+        f"WARNING: U2 walltime {walltime} cannot cover the {windows} windows {start} to {end} of "
+        f"{design_id}: at about {U2_WINDOW_SECONDS} s per window after about "
+        f"{U2_STARTUP_SECONDS // 60} min of loading they need about {need / 3600:.1f} h, and the "
+        "job would stop at its walltime, after its last checkpoint."
+    )
+    if until is None:
+        return f"{text} Run the production windows as a chain: {U2_CHAIN}."
+    return f"{text} Raise --walltime or lower +u2_train.until_window."
 
 
 def mpiexec_lines(script_text: str) -> list[str]:

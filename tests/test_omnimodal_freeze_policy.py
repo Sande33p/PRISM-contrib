@@ -5,7 +5,6 @@ from unittest.mock import MagicMock, patch
 import pytest
 import torch
 import torch.nn as nn
-
 from src.config import ModelConfig
 from src.decoders import RegressionDecoder, TimeSeriesDecoder
 from src.model import UnifiedTransformer

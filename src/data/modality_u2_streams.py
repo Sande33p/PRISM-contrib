@@ -20,14 +20,13 @@ from __future__ import annotations
 
 import hashlib
 import json
-import os
 from collections import Counter
 from collections.abc import Callable, Iterable, Iterator, Mapping, Sequence
 from pathlib import Path
 from typing import Any
 
 import torch
-from src.data.tulu3_u2_stream import Tulu3U2Stream
+from src.data.tulu3_u2_stream import Tulu3U2Stream, check_layout
 
 FINGERPRINT_FILE = "u2_stream_{task}_rank{rank}.jsonl"
 NATIVE_TASKS = ("alm_core", "scits_qa", "kegg_qa")
@@ -109,10 +108,13 @@ class ModalityU2Stream(Tulu3U2Stream):
 
     Same contract as ``Tulu3U2Stream``: the plan fixes the schedule, the content comes from
     the stream in order, one stream per reference rank (``lane % ranks``), the record's
-    example ID is carried through and says nothing about the content, and the per-rank file
+    example ID is carried through and says nothing about the content, the per-rank file
     ``u2_stream_<task>_rank<r>.jsonl`` in ``trace_dir`` holds a content fingerprint per
-    consumed example (text plus tensor bytes) with a chained hash. The file also holds the
-    running count of rows the dataset skipped (over a cap, a reserved marker, malformed).
+    consumed example (text plus tensor bytes) with a chained hash, fresh run or resume
+    follows :meth:`begin`, and :meth:`replace` serves the next row for a rejected one. Each
+    entry also holds the running count of rows the dataset skipped (``skipped``: over a cap,
+    a reserved marker, malformed) and, for a dataset that changes rows (SciTS), its running
+    ``adjusted`` counters.
 
     ``factories[rank]()`` builds that rank's dataset on first use. Streams that are seeded but
     not rank-ordered (SciTS, KEGG) reproduce only for the same seed, shard layout and worker
@@ -143,44 +145,46 @@ class ModalityU2Stream(Tulu3U2Stream):
     def _path(self, rank: int) -> Path:
         return self.trace_dir / FINGERPRINT_FILE.format(task=self.tasks[0], rank=rank)
 
+    def _reset(self) -> None:
+        """Forget every rank's position and counters; datasets are rebuilt at the next load."""
+        super()._reset()
+        self._lazy = {rank: _Lazy(lazy._factory) for rank, lazy in self._lazy.items()}
+        self._datasets = self._lazy
+
     def skip_counts(self) -> dict[str, int]:
-        """Return the rows the datasets skipped so far, by reason, summed over ranks."""
-        total: Counter[str] = Counter()
+        """Return the rows skipped so far, by reason, summed over ranks.
+
+        That is the datasets' own skips plus the rows replaced through ``replace`` (for
+        example ``over_positions``).
+        """
+        total: Counter[str] = Counter(super().skip_counts())
         for lazy in self._lazy.values():
             total.update(getattr(lazy.dataset, "skipped", {}) or {})
+        return dict(total)
+
+    def adjusted_counts(self) -> dict[str, int]:
+        """Return the datasets' ``adjusted`` counters (rows they changed), summed over ranks."""
+        total: Counter[str] = Counter()
+        for lazy in self._lazy.values():
+            total.update(getattr(lazy.dataset, "adjusted", {}) or {})
         return dict(total)
 
     def _skipped(self, rank: int) -> int:
         return sum((getattr(self._lazy[rank].dataset, "skipped", None) or {}).values())
 
-    def load(self, record: Any) -> dict[str, Any]:
-        """Return the next row of the record's rank stream, in the loader's row shape."""
-        if record.source not in self.tasks:
-            raise ValueError(
-                f"task {record.source!r} is not served by the {self.label} stream "
-                f"{list(self.tasks)}"
-            )
-        rank = record.lane % self.ranks
-        if rank not in self._state:
-            self._start(rank, record.window)
-        row = self._next(rank)
-        state = self._state[rank]
-        digest = row_fingerprint(row)
-        state["chain"] = hashlib.sha256((state["chain"] + digest).encode()).hexdigest()[:32]
-        entry = {
-            "window": record.window,
-            "microbatch": record.microbatch,
-            "lane": record.lane,
-            "position": state["position"],
-            "epoch": state["epoch"],
-            "fingerprint": digest,
-            "chain": state["chain"],
-            "skipped": self._skipped(rank),
-        }
-        with self._path(rank).open("a", encoding="utf-8") as handle:
-            handle.write(json.dumps(entry, sort_keys=True) + "\n")
-            handle.flush()
-            os.fsync(handle.fileno())
+    @staticmethod
+    def _fingerprint(row: Mapping[str, Any]) -> str:
+        return row_fingerprint(row)
+
+    def _entry_counts(self, rank: int) -> dict[str, Any]:
+        counts: dict[str, Any] = {"skipped": self._skipped(rank)}
+        adjusted = getattr(self._lazy[rank].dataset, "adjusted", None)
+        if adjusted:
+            counts["adjusted"] = dict(sorted(adjusted.items()))
+        return counts
+
+    @staticmethod
+    def _shape(record: Any, row: Mapping[str, Any]) -> dict[str, Any]:
         return {
             "example_id": record.example_id,
             "system": row.get("system"),
@@ -204,14 +208,56 @@ class CombinedStream:
         self._by_task = by_task
         self.tasks = tuple(by_task)
 
+    def _streams(self) -> list[Any]:
+        return list({id(s): s for s in self._by_task.values()}.values())
+
+    def begin(
+        self, start_window: int, plan: Any = None, cursors: Mapping[str, Any] | None = None
+    ) -> None:
+        """Pass the run's start window, plan and saved cursors to every stream.
+
+        See ``Tulu3U2Stream.begin``: each stream checks its own files against the cursors it
+        finds there. Every stream checks its files even when an earlier one fails; one
+        ``ValueError`` lists the problems of all of them.
+        """
+        problems = []
+        for stream in self._streams():
+            try:
+                if cursors is None:
+                    stream.begin(start_window, plan)
+                else:
+                    stream.begin(start_window, plan, cursors)
+            except ValueError as exc:
+                problems.append(str(exc))
+        if problems:
+            raise ValueError("; ".join(problems))
+
+    def cursors(self, rank: int) -> dict[str, dict[str, Any]]:
+        """Return the cursors of rank ``rank`` in every stream, keyed by file name."""
+        merged: dict[str, dict[str, Any]] = {}
+        for stream in self._streams():
+            merged.update(stream.cursors(rank))
+        return merged
+
     def load(self, record: Any) -> dict[str, Any]:
         return self._by_task[record.source].load(record)  # type: ignore[no-any-return]
 
+    def replace(self, record: Any, reason: str) -> dict[str, Any]:
+        """Serve the next row of the record's stream in place of a rejected one."""
+        return self._by_task[record.source].replace(record, reason)  # type: ignore[no-any-return]
+
     def skip_counts(self) -> dict[str, int]:
         total: Counter[str] = Counter()
-        for stream in {id(s): s for s in self._by_task.values()}.values():
+        for stream in self._streams():
             if hasattr(stream, "skip_counts"):
                 total.update(stream.skip_counts())
+        return dict(total)
+
+    def adjusted_counts(self) -> dict[str, int]:
+        total: Counter[str] = Counter()
+        for stream in self._streams():
+            if hasattr(stream, "adjusted_counts"):
+                total.update(stream.adjusted_counts())
         return dict(total)
 
 
@@ -257,5 +303,6 @@ def stream_from_options(options: Mapping[str, Any], config: Any) -> CombinedStre
     """Build the streams from ``options.native_streams`` (a mapping task -> its options)."""
     if not isinstance(options, Mapping) or not options:
         raise ValueError("options['native_streams'] must be a nonempty mapping")
+    check_layout(config)
     streams = [build_task_stream(str(task), entry, config) for task, entry in options.items()]
     return CombinedStream(streams)

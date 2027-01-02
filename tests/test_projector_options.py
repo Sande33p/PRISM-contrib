@@ -656,11 +656,14 @@ def test_permitted_crystal_modes_on_a_ragged_crystal_batch(monkeypatch, backend,
     valid = ~encoder._last_pad_mask
     out = projector(features).detach()
     expected = _oracle(projector, features, "BASE", mode, "after_norm")
-    torch.testing.assert_close(out.double(), expected, **TOL)
+    # Unit-RMS modes enlarge FP32 rounding (see TOL_UNIT_RMS); x86 vector kernels
+    # reached 1.3e-6 here on the CI runner.
+    tolerance = TOL_UNIT_RMS if mode in ("layernorm", "rmsnorm") else TOL
+    torch.testing.assert_close(out.double(), expected, **tolerance)
     # Each crystal's atom rows match the crystal projected alone.
     for row, crystal in enumerate(crystals):
         alone = projector(encoder([crystal])).detach()[0]
-        torch.testing.assert_close(out[row][valid[row]], alone, **TOL)
+        torch.testing.assert_close(out[row][valid[row]], alone, **tolerance)
 
 
 # ---------------------------------------------------------------- locked settings

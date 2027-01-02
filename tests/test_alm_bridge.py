@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import pytest
 import torch
-
 from src.connectors import AtomsMapperProducerConsumer
 
 pytestmark = pytest.mark.unit

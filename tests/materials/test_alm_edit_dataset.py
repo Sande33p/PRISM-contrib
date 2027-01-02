@@ -5,14 +5,12 @@ import tarfile
 
 import numpy as np
 import pytest
-import torch
 from torch.utils.data import DataLoader
 
 pytest.importorskip("ase")
-from transformers import AutoTokenizer
-
 from src.data.alm_dataset import ALMEditDataset
 from src.data.collate import MultimodalCollator
+from transformers import AutoTokenizer
 
 CHECKPOINT = "a" * 64
 CELL = [[4.0, 0.0, 0.0], [0.0, 4.0, 0.0], [0.0, 0.0, 4.0]]
@@ -44,7 +42,10 @@ def _shard(tmp_path, name, records, cached):
         np.save(data, np.ones((len(record["input_atoms_struct"]["elements"]), 256), np.float32))
         features.append((f"{i:012}.npy", data.getvalue()))
     _tar(cache / "features.tar", features)
-    digest = lambda path: hashlib.sha256(path.read_bytes()).hexdigest()
+
+    def digest(path):
+        return hashlib.sha256(path.read_bytes()).hexdigest()
+
     (cache / "manifest.json").write_text(json.dumps({
         "format": "alm-orbv3-node-features-v1", "complete": True,
         "model": "orb_v3_direct_20_omat", "checkpoint_sha256": CHECKPOINT,

@@ -1,0 +1,73 @@
+# Run config of PRISM-U2-PRODUCTION-TEXT-ROUTE-INTERN-S2 for src/train.py (Route A trainer): the
+# production run with the Intern-S2-397B time-series encoder (model.ts_projector=intern_s2_397b).
+# The design loads it with
+#   model=u2_native_omnimodal training=u2_production +u2_train.config=configs/u2_production_train_intern_s2.yaml
+# and the encoder overrides; it needs the intern-s2 venv (transformers 5.2) and
+# model.ts_encoder_id=<weights file> on the command line.
+#
+# Everything but the SciTS stream is configs/u2_production_train.yaml: the matched budget (a test
+# keeps the two files equal apart from the SciTS keys below), regime joint_6task_tulu3 with
+# text_route_only and exclude_tasks [text_lm] (alm_core, scits_qa and kegg_qa, a third each; no
+# Tulu 3), the stream caps, the ${...} data roots and the manifest placeholder that refuses to
+# start. Like that file it sets no seed, windows, save_every or eval_every: system.seed and the
+# training.* keys of the design give them, and a field that disagrees with its Hydra key refuses
+# the run.
+#
+# SciTS differs in what the encoder reads, as in PR #21:
+# - no pooling: the production file's pooling: mean and max_history are left out. The stream
+#   passes the series on, and the Intern-S2 encoder pools it itself.
+# - ts_variates null: each series keeps its stored channels. The Intern-S2 encoder takes any
+#   channel count; the linear encoder of the production file needs exactly 10 (model.ts_variates,
+#   which here only sizes the encoder's token-count probe).
+# - max_steps 300000: the most recent 300,000 steps, PR #21's history cap (ts_max_history, the
+#   encoder's own max_history). The encoder does not spend one U2 position per step: it chunks and
+#   pools a series into about 250 rows whatever its length (about half the steps for one shorter
+#   than 500), and PRISM caps them at min(its row count for max_ts_length steps, max_ts_length),
+#   249 with max_ts_length 512, so a SciTS row leaves over 500 of U2's 768 positions for the
+#   text. The production file's stream pools up to the same 300,000 steps into at most 128 rows
+#   for its linear encoder, one position each.
+arm: u2_native
+regime: joint_6task_tulu3
+accumulation: 4
+per_rank_batch: 1
+ranks: 6
+sample_every: microbatch
+learning_rate: 5.0e-05
+lr_connector: 1.0e-04
+weight_decay: 0.01
+scheduler_type: cosine
+warmup_steps: 10
+grad_clip: 1.0
+dry_run: false
+manifest_path: data/split_manifest.json
+manifest_digest: REPLACE_WITH_MANIFEST_SHA256
+plan_digest: null
+adapter: src.training.u2_arm_adapter:build_adapter
+provider: src.training.u2_arm_adapter:build_provider
+options:
+  text_route_only: true
+  exclude_tasks: [text_lm]      # Tulu 3 is left out of U2's runs, as in the production file
+  native_streams:
+    alm_core:
+      alm_root: ${PRISM_ALM_ROOT}
+      orb_cache: ${PRISM_ALM_ORB_CACHE}
+      task: describe
+      subdir: understanding/describe/train
+      max_atoms: 64
+      max_chars: 1200
+    scits_qa:
+      root: ${PRISM_SCITS_ROOT}
+      subdir: text
+      max_steps: 300000         # PR #21's ts_max_history; the encoder pools it into ~250 rows
+      ts_variates: null         # the stored channels, as PR #21 passes them to Intern-S2
+      max_chars: 1200
+      resampled: false          # true draws shards without a fixed seed: no replay
+      shuffle_buffer: 1000
+    kegg_qa:
+      root: ${PRISM_KEGG_ROOT}
+      dna_tokenizer: ${PRISM_KEGG_DNA_TOKENIZER}
+      max_dna_length: 128
+      answer_style: answer_only
+      max_chars: 1200
+      seed: 0
+      shuffle_buffer: 1000

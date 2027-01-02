@@ -7,8 +7,8 @@ import tarfile
 from itertools import islice
 from pathlib import Path
 
-import pytest
 import numpy as np
+import pytest
 import webdataset as wds
 import yaml
 

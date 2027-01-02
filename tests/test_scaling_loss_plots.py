@@ -1,7 +1,6 @@
 import json
 
 import pytest
-
 from applications.timeseries import scaling_loss_plots as plots
 
 pytestmark = pytest.mark.unit
@@ -101,7 +100,7 @@ def test_plot_units_mixture_legend_and_unjittered_detail():
         assert len(overview.collections) == 10
         mixed_rows = [r for r in rows if r["text_rate"] in (25, 50, 75)]
         assert len(detail.collections) == len(detail.texts) == 6
-        for point, row in zip(detail.collections, mixed_rows):
+        for point, row in zip(detail.collections, mixed_rows, strict=False):
             assert tuple(point.get_offsets()[0]) == (row["numerical_loss"], row["text_loss"])
         for model in plots.MODEL_STYLE:
             labels = [t for t in detail.texts

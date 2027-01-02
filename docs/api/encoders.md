@@ -176,7 +176,7 @@ be considered for leakage and weighting.
 
 On Aurora job `9234857`, OrbV3 input caches were written for every staged
 `atomtxt`, `polymorph`, and `doping` train and eval shard (185 shards) under
-`/flare/ModCon/pemami/data/webdataset/alm-orbv3-cache/generation`. Each took
+`/flare/ModCon/<user>/data/webdataset/alm-orbv3-cache/generation`. Each took
 roughly one minute per 10,000 structures on one XPU device. Reading every shard
 through `iter_cached_shard` passed hash, key, shape, atom-count, and manifest
 checks for 1,815,752 cached inputs. One `atomtxt` train input
@@ -189,7 +189,7 @@ writer still fails a shard on non-finite features unless exclusion is requested.
 ### Staged ALM dedup and split audit
 
 A light dedup and train/eval overlap sweep across all 12 staged buckets under
-`/flare/ModCon/pemami/data/webdataset/alm-complete` established the split
+`/flare/ModCon/<user>/data/webdataset/alm-complete` established the split
 and dedup rules (reasoning traces are retained):
 
 - **`understanding/describe` vs `understanding/property_apps`:** all four

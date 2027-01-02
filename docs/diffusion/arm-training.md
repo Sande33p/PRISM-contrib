@@ -30,6 +30,18 @@ The regular AR `ZoneATrainer` is unchanged.
 - Logging: only the writer emits `train_log.jsonl` and Zone A `perf.jsonl` events
   (`event=train_window`). Each event uses the completed window as its step. The objective
   uses the summed numerators and effective weights across all ranks, not a mean of rank losses.
+  A window that steps also logs its gradient: `grad_norm` (total norm before clipping, of the
+  cross-rank mean gradient of that objective), `clip_coef` (the factor clipping applied,
+  `min(1, grad_clip / (grad_norm + 1e-6))`), `grad_norm_post_clip` (the norm the optimizer
+  received) and `clipped`. They are None for a window that does not step. `lr` is the rate each
+  group's update used (read before the schedule moves on).
+- Non-finite gradients: a window whose pre-clip norm is not finite takes no optimizer and no
+  schedule step (its gradients are dropped) and logs `nonfinite_grad` (`nan`, `inf`) and
+  `nonfinite_streak`; the flag is reduced across ranks, so every rank skips the same windows.
+  `max_nonfinite_windows` consecutive such windows (default 1) stop the run with
+  `NonFiniteGradientError` after the window is logged. The streak is saved with each checkpoint
+  and restored on resume. It is not a matched field and not in the config digest. A non-finite
+  loss is refused earlier, when its component term is built.
 
 ## Commands
 
@@ -46,6 +58,13 @@ weights. A real run needs `adapter` and `provider` (`module:callable`, each taki
 the manifest path and its digest. The adapter implements `ModelAdapter`: it collates a
 homogeneous microbatch, fixes its corruption plan and counts, and returns component terms
 (numerator and count; a batch-mean loss times its count gives the numerator).
+
+A provider may also define `begin(start_window, plan)`, which `train()` calls before the first
+load (0 for a fresh run, the resume window otherwise; the U2 data streams decide from it whether
+to start or replay their files), and `replace(record, reason)`. An adapter that cannot use one
+example raises `ExampleRejected` (the U2 adapters do for an example over 768 positions); the
+trainer then asks `replace` for another row for the same planned record, and stops when the
+provider has none or a microbatch rejects 64 rows.
 
 ## Using the trainer
 
@@ -122,7 +141,12 @@ run refuse to start until they are filled in. One device simulates the six refer
 turn, so a window is 24 forward/backward passes. `options.text_route_only: true` drops the
 structured-decoder tasks from the mixture and renormalizes it (`text_lm`, `alm_core`,
 `scits_qa`, `kegg_qa` at 0.10, 0.30, 0.30, 0.30); its plan digest differs from the matched
-six-task plan, so it is a U2-only run, not a benchmark cell.
+six-task plan, so it is a U2-only run, not a benchmark cell. Its options (`device`,
+`backend_options`, the example store) belong to this command line; a `src/train.py` run uses
+`configs/u2_production_train.yaml` instead (see `docs/training/u2_production.md`), which also
+leaves `text_lm` out (`options.exclude_tasks: [text_lm]`, a third each for `alm_core`,
+`scits_qa` and `kegg_qa`). This command line's `plan` and toy `run --dry-run` accept that
+option too, but the real U2 adapter (`u2_arm_adapter.build_adapter`) refuses it.
 
 Example store (`src/training/u2_example_store.py`, `options.example_loader:
 src.training.u2_example_store:make_loader`, settings under `options.example_store`):

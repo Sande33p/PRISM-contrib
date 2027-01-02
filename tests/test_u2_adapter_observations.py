@@ -15,7 +15,12 @@ import re
 import pytest
 import torch
 from src.backends import u2_native, u2_observations
-from src.backends.execution import GenerationOptions, Observation, combine_terms
+from src.backends.execution import (
+    GenerationOptions,
+    Observation,
+    PositionBudgetError,
+    combine_terms,
+)
 from src.backends.u2_native import NativeBatchV1, NativeRequestV1, U2NativeForward
 from src.backends.u2_reference import U2ReferenceAdapter
 from src.data.diffusion_batch import IGNORE_INDEX, compile_text_batch
@@ -472,3 +477,34 @@ def test_rows_on_another_device_than_the_model_are_refused(monkeypatch):
     with pytest.raises(ValueError, match=f"^{re.escape(message)}$"):
         toy.backend.generate([query], GenerationOptions(4), rng=rng)
     assert torch.equal(rng.get_state(), state) and steps.calls == 0
+
+
+def test_only_the_position_refusals_of_compile_are_position_budget_errors(monkeypatch):
+    """Over max_positions or the context capacity: PositionBudgetError, which a trainer replaces.
+
+    Every other refusal stays a plain ValueError, so a bad row still stops the run.
+    """
+    from test_u2_backend_adapter import COMPILE_REFUSALS
+
+    toy = toy_backend(monkeypatch)
+    for case, (item, message) in COMPILE_REFUSALS.items():
+        with pytest.raises(ValueError, match=f"^{re.escape(message)}$") as caught:
+            toy.backend.compile([item], mode="train", rng=generator(1))
+        assert isinstance(caught.value, PositionBudgetError) == (case == "too-long"), case
+    # 13 text positions and 756 observation rows are one over max_positions (768).
+    over = example("e", *CASES["one-block"], spectrum(rows(0, 756, grad=True)))
+    message = "example 'e': observation batch length 769 exceeds max_positions=768"
+    with pytest.raises(PositionBudgetError, match=f"^{re.escape(message)}$"):
+        toy.backend.compile([over], mode="train", rng=generator(2))
+    fits = example("e", *CASES["one-block"], spectrum(rows(0, 755, grad=True)))
+    assert (
+        toy.backend.compile([fits], mode="train", rng=generator(2)).payload.packs[0].length == 768
+    )
+    small = toy_backend(monkeypatch, max_positions=16)
+    message = "example 'e': the compiled pack has 17 positions; the bound context capacity is 16"
+    with pytest.raises(PositionBudgetError, match=f"^{re.escape(message)}$"):
+        small.backend.compile(
+            [example("e", *CASES["one-block"], spectrum(rows(0, 4, grad=True)))],
+            mode="train",
+            rng=generator(2),
+        )

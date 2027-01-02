@@ -213,6 +213,25 @@ def test_stream_resume_skips_and_truncates(tmp_path):
     assert [json.loads(x)["window"] for x in lines] == [0, 1, 2]
 
 
+def test_stream_cursors_name_the_rank_file_and_are_checked_on_resume(tmp_path):
+    root = _write(tmp_path / "t", _rows())
+    full = _stream(root, tmp_path)
+    for window in range(3):
+        full.load(_record(window, 0, 0))
+    lines = (tmp_path / "trace" / "u2_stream_rank0.jsonl").read_text().splitlines()
+    assert full.cursors(0) == {
+        "u2_stream_rank0.jsonl": {"rows": 3, "chain": json.loads(lines[-1])["chain"]}
+    }
+    assert full.cursors(1) == {"u2_stream_rank1.jsonl": {"rows": 0, "chain": ""}}
+    plan = SimpleNamespace(records=[_record(window, 0, 0) for window in range(4)])
+    cursors = {**full.cursors(0), **full.cursors(1)}
+    resumed = _stream(root, tmp_path)
+    resumed.begin(3, plan, cursors)
+    assert resumed.cursors(0) == full.cursors(0)
+    with pytest.raises(ValueError, match="position 2 .* saved this stream at position 3"):
+        _stream(root, tmp_path).begin(2, plan, cursors)  # the cursors of window 3, not 2
+
+
 def test_stream_resume_without_trace_refused(tmp_path):
     root = _write(tmp_path / "t", _rows())
     with pytest.raises(ValueError, match="missing"):

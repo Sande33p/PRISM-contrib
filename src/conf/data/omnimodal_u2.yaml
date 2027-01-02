@@ -143,7 +143,7 @@ presets:
   # is text (text_lm, alm_core, scits_qa, kegg_qa). Every modality keeps one task, so the
   # modality weights are unchanged and each within-modality weight is 1.0. Equal to
   # src.training.u2_example_store.text_route_mixture(<mixture>, "joint_6task_tulu3"); a test
-  # pins that. Not the matched six-task plan.
+  # pins that. Not the matched six-task plan. The U2 designs no longer use it (see below).
   u2_text_route_tulu3:
     modality_weights:
       text: 0.10
@@ -152,6 +152,22 @@ presets:
       dna: 0.30
     within_modality:
       text: {text_lm: 1.0}
+      crystal: {alm_core: 1.0}
+      time_series: {scits_qa: 1.0}
+      dna: {kegg_qa: 1.0}
+
+  # The U2 designs' mixture: u2_text_route_tulu3 without Tulu 3 (text_lm), which the U2 run
+  # configs exclude (options.exclude_tasks: [text_lm]; docs/training/u2_production.md). The text
+  # share goes to the three modalities, a third each. The weights of
+  # text_route_mixture(<mixture>, "joint_6task_tulu3", exclude=["text_lm"]) up to float
+  # rounding, the tolerance the trainer compares them with; a test pins that. It differs from
+  # the OLMo arm's joint_6task_tulu3 plan.
+  u2_text_route_no_tulu3:
+    modality_weights:
+      crystal: 0.3333333333333333
+      time_series: 0.3333333333333333
+      dna: 0.3333333333333334
+    within_modality:
       crystal: {alm_core: 1.0}
       time_series: {scits_qa: 1.0}
       dna: {kegg_qa: 1.0}

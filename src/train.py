@@ -1002,7 +1002,7 @@ def main(cfg: DictConfig):
         cfg.data.get("mixture_preset", None) if cfg.get("data", None) is not None else None
     )
     train_loader: Any = None
-    dataset: Any = None
+    dataset = None
 
     if omnimodal_preset:
         from src.data.omnimodal_builder import build_omnimodal_joint_loader

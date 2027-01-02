@@ -11,7 +11,6 @@ pytest.importorskip("ase")
 from applications.material_science import cache_orbv3_shard as cache
 from src.data.alm_cached_shard import iter_cached_shard
 
-
 STRUCTURE = {
     "elements": ["Si", "O"],
     "coords": [[0, 0, 0], [0.25, 0.25, 0.25]],

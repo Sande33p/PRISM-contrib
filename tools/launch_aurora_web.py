@@ -43,7 +43,10 @@ from _launch_u2 import (  # noqa: E402
     u2_env_block,
     u2_forwarded_env,
     u2_missing_assets,
+    u2_rank_env_block,
     u2_required_asset_vars,
+    u2_walltime_warning,
+    u2_webdataset_block,
 )
 
 
@@ -691,6 +694,23 @@ fi
         proxy_env += u2_env_block(u2_pairs)
         print(f"U2 run: {len(u2_pairs)} variables forwarded, offline flags set, DDP, "
               f"{ngpus} ranks per node")
+    # Opt-in U2 settings each rank applies after the shared HF cache exports ("" if none).
+    u2_rank_env = u2_rank_env_block(u2_pairs)
+    # Each node's rank 0 installs webdataset when the env lacks it. A U2 run never pip-installs
+    # into its shared venv: it applies its PYTHONPATH overlay and stops if webdataset is missing.
+    if is_u2:
+        webdataset_block = u2_webdataset_block(u2_pairs)
+    else:
+        webdataset_block = """# --- Install webdataset if missing (Rank 0 per node only, with sync) ---
+export WDS_MARKER="/tmp/webdataset_ready_${NODE_RANK}"
+if [ "$LOCAL_RANK" == "0" ]; then
+    python -c "import webdataset" >/dev/null 2>&1 || {
+        echo "Rank $RANK: Installing webdataset..."
+        pip install --quiet webdataset 2>/dev/null
+    }
+    touch "$WDS_MARKER"
+fi
+while [ ! -f "$WDS_MARKER" ]; do sleep 1; done"""
 
     # Resolve HF paths: --hf-home CLI > HF_HOME from .env > $HOME/.cache/huggingface
     if args.hf_home is not None:
@@ -1241,23 +1261,14 @@ if [ -f "$BUILD_INFO" ]; then
     fi
 fi
 
-# --- Install webdataset if missing (Rank 0 per node only, with sync) ---
-export WDS_MARKER="/tmp/webdataset_ready_${{NODE_RANK}}"
-if [ "$LOCAL_RANK" == "0" ]; then
-    python -c "import webdataset" >/dev/null 2>&1 || {{
-        echo "Rank $RANK: Installing webdataset..."
-        pip install --quiet webdataset 2>/dev/null
-    }}
-    touch "$WDS_MARKER"
-fi
-while [ ! -f "$WDS_MARKER" ]; do sleep 1; done
+{webdataset_block}
 
 export MASTER_ADDR="$MASTER_ADDR"
 export MASTER_PORT="$MASTER_PORT"
 {'export HF_HOME="' + default_hf_home + '"' + chr(10) + 'export TRANSFORMERS_CACHE="' + default_shared_hf_home + '"' + chr(10) + 'export HF_HUB_CACHE="' + default_shared_hf_home + '"' + chr(10) + 'export HF_DATASETS_CACHE="' + default_hf_home + '/datasets"' if args.use_shared_venv else '''export HF_HOME="/tmp/huggingface"
 export TRANSFORMERS_CACHE="/tmp/huggingface/hub"
 export HF_HUB_CACHE="/tmp/huggingface/hub"
-export HF_DATASETS_CACHE="/tmp/huggingface/datasets"'''}
+export HF_DATASETS_CACHE="/tmp/huggingface/datasets"'''}{u2_rank_env}
 
 # CRITICAL: Force offline mode to prevent HF Hub metadata operations
 # which cause segfaults due to concurrent file access on multi-node.
@@ -1309,6 +1320,18 @@ python src/train.py {overrides_str}
 
     if args.batch:
         wt = args.walltime if args.walltime else resources.get("walltime", "01:00:00")
+        if is_u2:
+            # A warning only: a U2 production design's 5,000 windows outlast its walltime.
+            walltime_warning = u2_walltime_warning(
+                design_id,
+                final_overrides,
+                unknown_args,
+                walltime=wt,
+                max_steps=args.max_steps,
+                resume=args.resume_from_checkpoint,
+            )
+            if walltime_warning:
+                print(walltime_warning, file=sys.stderr)
         header = f"""#!/bin/bash -l
 #PBS -l select={args.nodes}
 #PBS -l walltime={wt}

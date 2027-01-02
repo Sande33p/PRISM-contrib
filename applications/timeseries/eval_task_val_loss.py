@@ -55,7 +55,6 @@ def default_device() -> str:
 def build_model(config_path: Path):
     """Model and tokenizer configured exactly like the training run."""
     from omegaconf import OmegaConf
-
     from src.hf_cache import load_cached_tokenizer
     from src.model import UnifiedTransformer
     from src.train import build_model_config
@@ -81,7 +80,6 @@ def evaluate_checkpoint(
     args,
 ) -> dict:
     import torch
-
     from src.training.distributed import load_model_weights_only
     from src.training.validation import build_task_validation_loader, evaluate_loss, subset_stride
 

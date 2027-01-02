@@ -1,0 +1,96 @@
+# Production u2_native run for src/train.py (Route A trainer), loaded by the PRISM-U2-PRODUCTION
+# designs with
+#   model=u2_native_omnimodal training=u2_production +u2_train.config=configs/u2_production_train.yaml
+# configs/u2_production.yaml is the tools/train_arm.py form (options.device, backend_options and
+# the example store); src/train.py refuses those options and takes the device from the launch.
+#
+# Seeds 42, 43 and 44: this file sets no seed; system.seed is the run seed (a seed here that
+# differs from system.seed refuses the run). windows, save_every and eval_every are not set here
+# either: they come from training.max_steps, training.save_every_n_steps and
+# training.eval_every_n_steps, which are 5000, 500 and 250 in training=u2_production (the smoke
+# design sets 20, 10 and 10; the launchers' --max-steps sets training.max_steps). Every field
+# below that the Hydra config also sets (accumulation, batch, rates, weight decay, schedule,
+# warm-up, grad_clip against training.u2.grad_clip, text_route_only against
+# training.u2.text_route_only) must agree with it, or the run is refused at startup.
+#
+# The matched-budget fields are the catalog's (5000 windows, accumulation 4, batch 1, six reference
+# ranks, lr 5e-5, connector lr 1e-4, weight decay 0.01, save every 500, eval every 250, grad_clip
+# 1.0). Do not change them for one arm. ranks 6 is one Aurora node: the trainer refuses a job whose
+# rank count differs.
+#
+# text_route_only drops the structured-decoder tasks (alm_edit, scits_forecast, dream_expr) from
+# joint_6task_tulu3, exclude_tasks drops Tulu 3 (text_lm), and the rest is renormalized: alm_core,
+# scits_qa and kegg_qa, a third each. That is the preset u2_text_route_no_tulu3 the designs set as
+# data.mixture_preset (the trainer checks that both give the same weights). The U2 plan therefore
+# differs from the OLMo arm's joint_6task_tulu3 plan, whose 10% Tulu share stays
+# (docs/training/u2_production.md).
+#
+# The stream options are those of configs/u2_combined_smoke.yaml, which that smoke exercises; keep
+# the two in step (a test compares them). Position budget: U2 compiles each example into at most
+# 768 positions, shared by the observation rows and the text tokens. The caps keep most rows within
+# it (KEGG max_dna_length 128: the two DNA spans take 256; SciTS pools the most recent 300,000
+# steps of a series, PR #21's ts_max_history, into at most max_steps 128 rows, one position each;
+# ALM max_atoms 64), and a row that still compiles over 768 is replaced by the next row of its
+# stream and counted as rejected (over_positions) in its stream trace. SciTS pads or cuts each
+# series to ts_variates 10 channels (model.ts_variates of u2_native_omnimodal) and reads its
+# shards with resampled false, so its rows replay. KEGG uses answer_only: with the reasoning,
+# every KEGG row read on Aurora (1,159 rows, 2,023 to 5,249 characters) is over max_chars 1200, so
+# the stream would skip them all. The data roots and the NT tokenizer directory are ${...}
+# placeholders read from the job environment (PRISM_ALM_ROOT, PRISM_ALM_ORB_CACHE,
+# PRISM_SCITS_ROOT, PRISM_KEGG_ROOT, PRISM_KEGG_DNA_TOKENIZER); this file holds no path and the
+# run reads no Tulu 3 data. The manifest digest is a placeholder that makes the run refuse to start
+# until the frozen split manifest is pinned (set manifest_path and manifest_digest here, or pass
+# +u2_train.manifest_path=... +u2_train.manifest_digest=...); a manifest that also covers text_lm
+# serves this plan, which reads only the tasks it draws.
+arm: u2_native
+regime: joint_6task_tulu3
+accumulation: 4
+per_rank_batch: 1
+ranks: 6
+sample_every: microbatch
+learning_rate: 5.0e-05
+lr_connector: 1.0e-04
+weight_decay: 0.01
+scheduler_type: cosine
+warmup_steps: 10
+grad_clip: 1.0
+dry_run: false
+manifest_path: data/split_manifest.json
+manifest_digest: REPLACE_WITH_MANIFEST_SHA256
+plan_digest: null
+adapter: src.training.u2_arm_adapter:build_adapter
+provider: src.training.u2_arm_adapter:build_provider
+options:
+  text_route_only: true
+  # Tulu 3 (text_lm) is left out of U2's mixture by decision: its rows are language only, and
+  # with the U2 backbone frozen no trainable tensor is on their path, so they would cost about a
+  # tenth of the compute and dilute the modality gradient (docs/training/u2_production.md). Its
+  # share goes to the three modality tasks. No text_stream: with text_lm excluded the run
+  # refuses one at startup.
+  exclude_tasks: [text_lm]
+  native_streams:
+    alm_core:
+      alm_root: ${PRISM_ALM_ROOT}
+      orb_cache: ${PRISM_ALM_ORB_CACHE}
+      task: describe
+      subdir: understanding/describe/train
+      max_atoms: 64
+      max_chars: 1200
+    scits_qa:
+      root: ${PRISM_SCITS_ROOT}
+      subdir: text
+      max_steps: 128            # rows per series, one U2 position each
+      pooling: mean             # pools a longer kept history into max_steps rows, in time order
+      max_history: 300000       # the most recent steps kept: PR #21's ts_max_history
+      ts_variates: 10           # must equal model.ts_variates of u2_native_omnimodal
+      max_chars: 1200
+      resampled: false          # true draws shards without a fixed seed: no replay
+      shuffle_buffer: 1000
+    kegg_qa:
+      root: ${PRISM_KEGG_ROOT}
+      dna_tokenizer: ${PRISM_KEGG_DNA_TOKENIZER}
+      max_dna_length: 128
+      answer_style: answer_only
+      max_chars: 1200
+      seed: 0
+      shuffle_buffer: 1000

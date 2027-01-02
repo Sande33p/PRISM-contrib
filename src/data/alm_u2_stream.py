@@ -18,7 +18,8 @@ rows (``too_many_rows``), when the text is longer than ``max_chars`` characters
 (``too_long_text``), when the answer holds crystal markers or a reserved U2 marker
 (``marker``), or when the record has no usable description or property (``invalid``).
 The caps stand in for U2's 768-position limit, which counts the crystal rows too; the exact
-check stays in U2's compile step.
+check stays in U2's compile step, and the trainer replaces a row that fails it by the stream's
+next row (``Tulu3U2Stream.replace``).
 """
 
 from __future__ import annotations

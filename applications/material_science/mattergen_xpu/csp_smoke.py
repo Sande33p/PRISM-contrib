@@ -13,11 +13,10 @@ import hydra
 import torch
 from ase.data import atomic_numbers
 from hydra.utils import instantiate
-from omegaconf import open_dict
-
 from mattergen.common.data.chemgraph import ChemGraph
 from mattergen.common.data.collate import collate
 from mattergen.common.utils.globals import MODELS_PROJECT_ROOT
+from omegaconf import open_dict
 
 
 def build_csp_model(checkpoint_dir, checkpoint_sha256, *, full, ipa_mode, ipa_scale, random_bridge, device):
