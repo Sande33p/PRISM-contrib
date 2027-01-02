@@ -51,7 +51,7 @@ export PRISM_DREAM_ROOT="${PRISM_DREAM_ROOT:-/flare/ModCon/${USER}/data/dream-pr
 export PRISM_TULU3_ROOT="${PRISM_TULU3_ROOT:-/flare/ModCon/${USER}/data/tulu-3-sft-mixture}"
 export PRISM_OLMO_SNAPSHOT="${PRISM_OLMO_SNAPSHOT:-/flare/ModCon/${USER}/hub/models--allenai--OLMo-1B-0724-hf/snapshots/d7cbab742d80589e714b1a2d7f838dcd21cbe143}"
 export PRISM_CSP_DIR="${PRISM_CSP_DIR:-/flare/ModCon/${USER}/data/alm-edit-csp-2400b987372f50c2d61c3cc88a48cadda4e622b7}"
-export PRISM_PYTHON="${PRISM_PYTHON:-/flare/ModCon/${USER}/prism-envs/py3.12-intern-s2/bin/python}"
+export PRISM_PYTHON="${PRISM_PYTHON:-/flare/ModCon/${USER}/prism-envs/py3.12-intern-s2-torchtune/bin/python}"
 
 cd "${PROJ_DIR}"
 mkdir -p "${RUN_DIR}"
@@ -92,7 +92,11 @@ export PRISM_MATTERGEN_PYTHONPATH="${PRISM_MATTERGEN_PYTHONPATH:-}"
 export PYTHONPATH="${PROJ_DIR}${PRISM_MATTERGEN_PYTHONPATH:+:${PRISM_MATTERGEN_PYTHONPATH}}:${PYTHONPATH:-}"
 
 # 1. Offline preflight + reproducible run manifest.
-"${PRISM_PYTHON}" applications/omnimodal/launch_part1.py \
+CARD_ARGS=()
+if [ -n "${PRISM_EXPERIMENT_CARD:-}" ]; then
+  CARD_ARGS+=(--experiment-card "${PRISM_EXPERIMENT_CARD}")
+fi
+"${PRISM_PYTHON}" applications/omnimodal/launch_omnimodal.py \
   --preset "${PRESET}" \
   --regime "${REGIME}" \
   --seed "${SEED}" \
@@ -100,6 +104,7 @@ export PYTHONPATH="${PROJ_DIR}${PRISM_MATTERGEN_PYTHONPATH:+:${PRISM_MATTERGEN_P
   --preflight \
   --backbone-dir "${PRISM_OLMO_SNAPSHOT}" \
   --csp-dir "${PRISM_CSP_DIR}" \
+  "${CARD_ARGS[@]}" \
   --write-manifest "${MANIFEST_PATH}"
 
 if [ "${DRY_RUN}" = "1" ]; then

@@ -2,7 +2,7 @@
 #
 # These are labels only. The arm's identity (catalog variant, model preset,
 # checkpoint and revision, tokenizer, freeze regime and budget) comes from the
-# reviewed launcher, applications/omnimodal/launch_part1.py, and is enforced by
+# reviewed launcher, applications/omnimodal/launch_omnimodal.py, and is enforced by
 # src/benchmark/olmo_reference.py. Compose with the launcher's Hydra overrides
 # plus `exp=olmo_pr21_ar model.backend=hf_ar`; never use this group to select a
 # diffusion model.

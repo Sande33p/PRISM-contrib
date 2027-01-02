@@ -47,6 +47,7 @@ verify_trace_dir = _trainer.verify_trace_dir
 
 _resolve = _trainer._resolve
 _text_route_mixture = _trainer._text_route_mixture
+load_arm_mixture = _trainer.load_arm_mixture
 nn = _trainer.nn
 
 if __name__ == "__main__":

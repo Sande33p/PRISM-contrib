@@ -157,7 +157,7 @@ def test_a_row_with_the_wrong_task_label_is_refused(root, manifest):
 
 
 def test_text_route_mixture_keeps_only_text_tasks_and_renormalizes():
-    mixture = bplan.load_mixture()
+    mixture = aw.load_arm_mixture()
     derived = store.text_route_mixture(mixture, bplan.MAIN_REGIME)
     weights = resolve_hierarchical_preset(derived, bplan.MAIN_REGIME, expand_buckets=True)
     assert set(weights) == {"text_lm", "alm_core", "scits_qa", "kegg_qa"}
@@ -171,7 +171,7 @@ def test_text_route_mixture_keeps_only_text_tasks_and_renormalizes():
 
 
 def test_text_route_mixture_can_exclude_text_lm_and_renormalizes():
-    mixture = bplan.load_mixture()
+    mixture = aw.load_arm_mixture()
     plain = store.text_route_mixture(mixture, bplan.MAIN_REGIME)
     assert store.text_route_mixture(mixture, bplan.MAIN_REGIME, exclude=()) == plain
     derived = store.text_route_mixture(mixture, bplan.MAIN_REGIME, exclude=["text_lm"])
@@ -197,7 +197,7 @@ def test_text_route_mixture_can_exclude_text_lm_and_renormalizes():
 
 def test_the_text_route_plan_holds_only_text_tasks(manifest):
     config = aw.WorkflowConfig(arm=bplan.U2_ARM, windows=3, ranks=2, accumulation=2, dry_run=True)
-    mixture = store.text_route_mixture(bplan.load_mixture(), config.regime)
+    mixture = store.text_route_mixture(aw.load_arm_mixture(), config.regime)
     plan = aw.build_plan(config, manifest, mixture=mixture)
     assert {r.source for r in plan.records} <= set(TEXT)
     full = aw.build_plan(config, manifest)

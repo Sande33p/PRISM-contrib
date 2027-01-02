@@ -2,7 +2,7 @@
 
 The selector resolves the benchmark's OLMo reference arm to the PR #21
 implementation on its actual autoregressive path. The reviewed launcher,
-``applications/omnimodal/launch_part1.py``, produces the Hydra overrides for
+``applications/omnimodal/launch_omnimodal.py``, produces the Hydra overrides for
 catalog variant ``PRISM-OMNIMODAL-1B-FROZEN``. This module composes them with
 the ``exp=olmo_pr21_ar`` labels, checks every identity field against the pins
 below, and resolves the backend through the existing ``hf_ar`` registry entry.
@@ -27,7 +27,7 @@ OLMo, U2 and Nemotron arms without constructing or importing the diffusion
 adapters, and it never gives a diffusion arm a 1B launch label.
 
 Differences between the arms that cannot be avoided are stated, not hidden.
-The OLMo arm trains the 16 special-token rows of its input table and of its
+The OLMo arm trains the 10 special-token rows of its input table and of its
 untied output head (row-masked, with zero weight decay) besides its projectors
 and decoders; an arm that conditions through a learned query table trains that
 table instead of token rows. ``parameter_report`` gives total, trainable and
@@ -84,10 +84,10 @@ SITE_DEFAULT: Final = "<site-default>"
 PRIVATE_PATH: Final = "<private-path>"
 SNAPSHOT_PLACEHOLDER: Final = f"<{SNAPSHOT_ENV}>"
 
-LAUNCHER_PATH: Final = "applications/omnimodal/launch_part1.py"
-LAUNCHER_MODULE: Final = "applications.omnimodal.launch_part1"
-CATALOG_PATH: Final = "experiments/omnimodal_part1.yaml"
-MIXTURE_PATH: Final = "src/conf/data/omnimodal_part1.yaml"
+LAUNCHER_PATH: Final = "applications/omnimodal/launch_omnimodal.py"
+LAUNCHER_MODULE: Final = "applications.omnimodal.launch_omnimodal"
+CATALOG_PATH: Final = "experiments/omnimodal_training.yaml"
+MIXTURE_PATH: Final = "src/conf/data/omnimodal_mixture.yaml"
 CONF_DIR: Final = "src/conf"
 CHAT_TEMPLATE_PATH: Final = "src/data/chatml.py"
 
@@ -377,15 +377,9 @@ OLMO_PR21_ARM: Final = OlmoArmPin(
     model_preset="prism_olmo_1b_omnimodal",
     exp_config=OLMO_PR21_AR,
     trainable_tokens=(
-        "<crystal_start>",
-        "<crystal_end>",
         *(f"[atoms_{index}]" for index in range(8)),
         "<|im_start|>",
         "<|im_end|>",
-        "<dna_ref_start>",
-        "<dna_ref_end>",
-        "<dna_var_start>",
-        "<dna_var_end>",
     ),
     modalities=("text", "dna", "time_series", "crystal"),
     output_decoders=("text", "time_series", "dna_expression", "crystal"),

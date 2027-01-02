@@ -133,7 +133,10 @@ with Tulu (1/3 against 0.30). The matched budget (windows, accumulation, batch, 
 unchanged, but the two plans have different digests and draw different tasks at a given schedule
 position: compare the arms per task, not position by position. The OLMo single-task and two-task
 runs are unchanged: Tulu 3 is not in their training mixture and is staged only for a periodic
-text-loss validation.
+text-loss validation. In none of these comparisons is `alm_core` like-for-like until the arms adopt
+PR #21's ALM Core buckets: U2 keeps PR #21's 392444b ALM Core, one task read from
+`understanding/describe` (`src/conf/data/omnimodal_u2.yaml`), while the OLMo arm at 5dd4ee9 draws
+ALM Core from five buckets (describe 0.40, property_apps 0.40, arxiv 0.14, camel 0.04, mascqa 0.02).
 
 #### The Tulu 3 stream, for a run that trains a text path
 

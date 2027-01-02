@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import logging
 from pathlib import Path
 from typing import Any
 
@@ -9,14 +10,16 @@ import torch
 import yaml
 from torch.utils.data import DataLoader, IterableDataset, get_worker_info
 
-from .alm_dataset import ALMEditDataset, CachedALMLLM4MatDataset
-from .alm_splits import EditSplitFilter, structure_fingerprint
+from .alm_dataset import ALMCoreStructureDataset, ALMEditDataset, ALMTextDataset
+from .alm_splits import EditSplitFilter, select_narrative_eval_indices, structure_fingerprint
 from .hierarchical_mixture import resolve_hierarchical_preset
 from .joint_omnimodal import HomogeneousJointLoader
 from .tulu3 import assign_tulu3_split, encode_tulu3_sft
 
 DEFAULT_ORB_SHA256 = "5b8dcf334f0bd47a9a84b62f07cee1f819e2293cb665fe423213b23b5f9c3c49"
 _EDIT_INPUT_BUCKETS = frozenset({"atomtxt", "polymorph", "doping"})
+_EDIT_EVAL_BUCKETS = ("app", "atomtxt", "doping", "ood", "polymorph")
+logger = logging.getLogger(__name__)
 
 
 def _worker_partition(rank: int, world_size: int) -> tuple[int, int]:
@@ -138,13 +141,191 @@ class DreamExpressionDataset(IterableDataset):
                 }
 
 
+class KeggQADataset(IterableDataset):
+    """Rank/worker-partitioned local KEGG DNA QA SFT dataset."""
+
+    def __init__(
+        self,
+        root: str | Path,
+        tokenizer,
+        dna_tokenizer,
+        *,
+        dna_ref_tokens: tuple[int | str, int | str],
+        dna_var_tokens: tuple[int | str, int | str],
+        max_length: int,
+        max_dna_length: int,
+        rank: int,
+        world_size: int,
+        split: str = "train",
+        use_reasoning_traces: bool = True,
+    ) -> None:
+        super().__init__()
+        self.root = Path(root)
+        if not self.root.exists():
+            raise FileNotFoundError(f"KEGG dataset root not found: {self.root}")
+        self.tokenizer = tokenizer
+        self.dna_tokenizer = dna_tokenizer
+        self.max_length = int(max_length)
+        self.max_dna_length = int(max_dna_length)
+        self._text_budget = self.max_length - (2 * self.max_dna_length - 4)
+        if self._text_budget < 32:
+            raise ValueError(
+                f"max_length={self.max_length} is too small for two DNA spans of "
+                f"max_dna_length={self.max_dna_length} (text budget={self._text_budget})"
+            )
+        self.rank = rank
+        self.world_size = world_size
+        self.split = split
+        self.use_reasoning_traces = use_reasoning_traces
+
+        def _tag_str(tag: int | str) -> str:
+            if isinstance(tag, str):
+                return tag
+            return tokenizer.convert_ids_to_tokens(int(tag))
+
+        self._ref_tags = (_tag_str(dna_ref_tokens[0]), _tag_str(dna_ref_tokens[1]))
+        self._var_tags = (_tag_str(dna_var_tokens[0]), _tag_str(dna_var_tokens[1]))
+        self._eos = getattr(tokenizer, "eos_token", None) or "<|endoftext|>"
+
+    def _load_split(self):
+        import datasets
+
+        loaded = datasets.load_from_disk(str(self.root))
+        if isinstance(loaded, datasets.DatasetDict):
+            if self.split not in loaded:
+                raise KeyError(
+                    f"Split {self.split!r} not found in KEGG dataset at {self.root}; "
+                    f"available: {list(loaded.keys())}"
+                )
+            return loaded[self.split]
+        return loaded
+
+    def _render_prompt(self, item):
+        question = str(item.get("question") or "What disease does this DNA sequence exhibit?").strip()
+        return (
+            f"<|user|>\nReference sequence: {self._ref_tags[0]}{self._ref_tags[1]}\n"
+            f"Variant sequence: {self._var_tags[0]}{self._var_tags[1]}\n"
+            f"{question}\n<|assistant|>\n"
+        )
+
+    def build_eval_prompt(self, item, donor=None):
+        from .multimodal import clean_kegg_answer
+
+        prompt = self._render_prompt(item)
+        ids = self.tokenizer(prompt, return_tensors="pt", add_special_tokens=False).input_ids
+        if ids.shape[1] > self._text_budget:
+            raise ValueError("KEGG evaluation prompt exceeds the merged sequence budget")
+        dna = {}
+        for key, field in (("dna_reference", "reference_sequence"), ("dna_variant", "variant_sequence")):
+            if not item.get(field):
+                raise ValueError(f"KEGG evaluation record is missing {field}")
+            dna[key] = dict(self.dna_tokenizer(
+                item[field], return_tensors="pt", padding="max_length",
+                truncation=True, max_length=self.max_dna_length,
+            ))
+        return {"text": ids, "dna": dna, "_metadata": [f"{ids.shape[1]} 0"]}, clean_kegg_answer(str(item["answer"]))
+
+    def __iter__(self):
+        from .multimodal import clean_kegg_answer
+
+        ds = self._load_split()
+        part, total_parts = _worker_partition(self.rank, self.world_size)
+
+        for idx in range(len(ds)):
+            if idx % total_parts != part:
+                continue
+            item = ds[idx]
+            ref_seq = item.get("reference_sequence") or ""
+            var_seq = item.get("variant_sequence") or ""
+            if not ref_seq or not var_seq:
+                continue
+            answer = clean_kegg_answer(str(item["answer"]))
+            reasoning = str(item.get("reasoning") or "").strip() if self.use_reasoning_traces else ""
+
+            prompt_text = self._render_prompt(item)
+            prompt_ids = self.tokenizer.encode(prompt_text, add_special_tokens=False)
+            user_body = prompt_text.removesuffix("<|assistant|>\n")
+            answer_text = f"Answer: <answer>{answer}</answer>"
+
+            if reasoning:
+                answer_overhead = len(
+                    self.tokenizer.encode(
+                        f"<think>\n\n</think>\n\n{answer_text}{self._eos}",
+                        add_special_tokens=False,
+                    )
+                )
+                reasoning_budget = self._text_budget - len(prompt_ids) - answer_overhead - 16
+                if reasoning_budget > 0:
+                    reasoning_ids = self.tokenizer.encode(reasoning, add_special_tokens=False)
+                    if len(reasoning_ids) > reasoning_budget:
+                        reasoning = self.tokenizer.decode(
+                            reasoning_ids[:reasoning_budget], skip_special_tokens=True
+                        )
+                else:
+                    reasoning = ""
+
+            if reasoning:
+                assistant_body = (
+                    f"<|assistant|>\n<think>\n{reasoning}\n</think>\n\n{answer_text}{self._eos}"
+                )
+            else:
+                assistant_body = f"<|assistant|>\n{answer_text}{self._eos}"
+            full_text = user_body + assistant_body
+
+            full_ids = self.tokenizer(
+                full_text,
+                return_tensors="pt",
+                padding=False,
+                truncation=True,
+                max_length=self._text_budget,
+                add_special_tokens=False,
+            ).input_ids.squeeze(0)
+            prompt_len = min(len(prompt_ids), int(full_ids.shape[0]))
+            text_labels = full_ids.clone()
+            text_labels[:prompt_len] = -100
+            if not (text_labels != -100).any():
+                continue
+
+            ref_enc = self.dna_tokenizer(
+                ref_seq,
+                return_tensors="pt",
+                padding="max_length",
+                truncation=True,
+                max_length=self.max_dna_length,
+            )
+            var_enc = self.dna_tokenizer(
+                var_seq,
+                return_tensors="pt",
+                padding="max_length",
+                truncation=True,
+                max_length=self.max_dna_length,
+            )
+            yield {
+                "text": full_ids,
+                "text_labels": text_labels,
+                "dna": {
+                    "dna_reference": {
+                        "input_ids": ref_enc["input_ids"].squeeze(0),
+                        "attention_mask": ref_enc["attention_mask"].squeeze(0),
+                    },
+                    "dna_variant": {
+                        "input_ids": var_enc["input_ids"].squeeze(0),
+                        "attention_mask": var_enc["attention_mask"].squeeze(0),
+                    },
+                },
+                "answer": answer,
+                "class_weight": torch.tensor(1.0, dtype=torch.float32),
+            }
+
+
 class _InterleavedSciTSDataset(IterableDataset):
     """Adapt prefix-style SciTS WebDataset samples to interleaved-QA text/text_labels."""
 
-    def __init__(self, inner, ts_tokens: tuple[int, int]) -> None:
+    def __init__(self, inner, ts_tokens: tuple[int, int], *, text_budget: int) -> None:
         super().__init__()
         self.inner = inner
         self.ts_tokens = (int(ts_tokens[0]), int(ts_tokens[1]))
+        self.text_budget = text_budget
 
     def __iter__(self):
         start_id, end_id = self.ts_tokens
@@ -155,7 +336,14 @@ class _InterleavedSciTSDataset(IterableDataset):
             if not isinstance(text, torch.Tensor):
                 text = torch.tensor(text, dtype=torch.long)
             prompt_len = int(out.pop("_prompt_len", 0))
-            out.pop("_metadata", None)
+            metadata = out.pop("_metadata", None)
+            if text.numel() > self.text_budget:
+                logger.warning(
+                    "Skipping SciTS sample %s: text exceeds the %d-token multimodal budget",
+                    metadata,
+                    self.text_budget,
+                )
+                continue
             if not (text == start_id).any():
                 labels = text.clone()
                 if prompt_len > 0:
@@ -167,6 +355,9 @@ class _InterleavedSciTSDataset(IterableDataset):
                 if prompt_len > 0:
                     labels[:prompt_len] = -100
                 out["text_labels"] = labels
+            if out.get("time_series_target") is None and not (out["text_labels"] != -100).any():
+                logger.warning("Skipping SciTS QA example with no supervised answer tokens")
+                continue
             yield out
 
 
@@ -183,7 +374,30 @@ def _pair_cached_shards(source_dir: Path, cache_dir: Path) -> list[tuple[Path, P
     return pairs
 
 
-def _load_edit_eval_filter(eval_dir: Path) -> EditSplitFilter | None:
+def _require_cached_shards(source_dir: Path, cache_dir: Path) -> list[tuple[Path, Path]]:
+    shards = sorted(source_dir.glob("shard-*.tar"))
+    if not shards:
+        raise FileNotFoundError(f"No ALM source shards found under {source_dir}")
+    missing = [source.name for source in shards if not (cache_dir / source.stem / "manifest.json").is_file()]
+    if missing:
+        raise FileNotFoundError(
+            f"Missing {len(missing)} completed Orb caches under {cache_dir}; first: {missing[0]}"
+        )
+    return [(source, cache_dir / source.stem) for source in shards]
+
+
+def _narrative_eval_keys(understanding_root: Path) -> dict[str, set[int]]:
+    import json
+
+    manifest_path = understanding_root / "describe" / "manifest.json"
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    if manifest.get("format") != "alm-source-records-v1" or manifest.get("complete") is not True:
+        raise ValueError(f"Invalid ALM source manifest: {manifest_path}")
+    counts = manifest.get("splits", {}).get("unspecified", {}).get("sources")
+    return select_narrative_eval_indices(counts)
+
+
+def _load_edit_eval_filter(eval_dir: Path, *, strict: bool = False) -> EditSplitFilter | None:
     if not eval_dir.is_dir():
         return None
     import json
@@ -203,7 +417,26 @@ def _load_edit_eval_filter(eval_dir: Path) -> EditSplitFilter | None:
                 fp = structure_fingerprint(rec.get("atoms_struct"))
                 if fp is not None:
                     fps.add(fp)
+                elif strict:
+                    raise ValueError(f"Missing target fingerprint in {shard}: {member.name}")
     return EditSplitFilter(eval_row_ids=row_ids, eval_target_fingerprints=fps)
+
+
+def _load_cross_bucket_edit_holdout(generation_root: Path) -> EditSplitFilter:
+    row_ids: set[str] = set()
+    fingerprints: set[bytes] = set()
+    for bucket in _EDIT_EVAL_BUCKETS:
+        eval_dir = generation_root / bucket / "eval"
+        if not list(eval_dir.glob("shard-*.tar")):
+            raise FileNotFoundError(f"No ALM Edit held-out shards under {eval_dir}")
+        bucket_filter = _load_edit_eval_filter(eval_dir, strict=True)
+        if bucket_filter is None:
+            raise ValueError(f"Unable to load ALM Edit holdout from {eval_dir}")
+        row_ids.update(bucket_filter.eval_row_ids)
+        fingerprints.update(bucket_filter.eval_target_fingerprints)
+    if not fingerprints:
+        raise ValueError("ALM Edit cross-bucket holdout contains no target fingerprints")
+    return EditSplitFilter(eval_row_ids=row_ids, eval_target_fingerprints=fingerprints)
 
 
 def _collate_dream_batch(samples: list[dict[str, Any]]) -> dict[str, Any]:
@@ -228,13 +461,14 @@ def build_omnimodal_joint_loader(
     rank: int,
     world_size: int,
     num_workers: int = 0,
+    ts_tokens_per_instance: int | None = None,
 ) -> HomogeneousJointLoader:
     """Resolve ``cfg.data.mixture_preset`` and build a ``HomogeneousJointLoader``.
 
     Only sources with positive weight in the resolved preset are instantiated.
     """
     data_cfg = cfg.data
-    mixture_path = Path(data_cfg.mixture_config or "src/conf/data/omnimodal_part1.yaml")
+    mixture_path = Path(data_cfg.mixture_config or "src/conf/data/omnimodal_mixture.yaml")
     preset = str(data_cfg.mixture_preset)
     mixture_dict = yaml.safe_load(mixture_path.read_text(encoding="utf-8"))
     weights = resolve_hierarchical_preset(mixture_dict, preset, expand_buckets=True)
@@ -249,6 +483,15 @@ def build_omnimodal_joint_loader(
 
     source_loaders: dict[str, Any] = {}
     dna_tokenizer = None
+    narrative_eval_keys = None
+    edit_holdout = None
+    if data_cfg.get("alm_edit_cross_bucket_holdout", False) and any(
+        source.startswith("alm_edit/") for source in weights
+    ):
+        alm_root = data_cfg.get("alm_root")
+        if not alm_root:
+            raise ValueError("data.alm_root is required for alm_edit")
+        edit_holdout = _load_cross_bucket_edit_holdout(Path(alm_root) / "generation")
 
     for source_key in weights:
         if source_key == "text_lm":
@@ -261,26 +504,36 @@ def build_omnimodal_joint_loader(
             source_loaders[source_key] = DataLoader(
                 ds, batch_size=batch_size, collate_fn=collator, num_workers=num_workers
             )
-        elif source_key == "alm_core":
+        elif source_key.startswith("alm_core/"):
             alm_root = data_cfg.get("alm_root")
-            cache_root = data_cfg.get("alm_orb_cache")
-            if not alm_root or not cache_root:
-                raise ValueError("data.alm_root and data.alm_orb_cache are required for alm_core")
-            pairs = _pair_cached_shards(
-                Path(alm_root) / "understanding/describe/train",
-                Path(cache_root) / "understanding/describe/train",
-            )
-            ds = CachedALMLLM4MatDataset(
-                pairs,
-                tokenizer,
-                task="describe",
-                checkpoint_sha256=orb_sha,
-                max_crystal_atoms=max_atoms,
-                max_merged_length=max_len,
-                rank=rank,
-                world_size=world_size,
-                skip_overlength=True,
-            )
+            if not alm_root:
+                raise ValueError("data.alm_root is required for alm_core")
+            bucket = source_key.split("/", 1)[1]
+            understanding = Path(alm_root) / "understanding"
+            if bucket in ("describe", "property_apps"):
+                cache_root = data_cfg.get("alm_orb_cache")
+                if not cache_root:
+                    raise ValueError("data.alm_orb_cache is required for ALM Core structure tasks")
+                cache = Path(cache_root) / "understanding/describe"
+                if narrative_eval_keys is None:
+                    narrative_eval_keys = _narrative_eval_keys(understanding)
+                ds = ALMCoreStructureDataset(
+                    _require_cached_shards(understanding / "describe/train", cache / "train"),
+                    _require_cached_shards(understanding / "describe/unspecified", cache / "unspecified"),
+                    tokenizer, task=bucket, checkpoint_sha256=orb_sha,
+                    max_crystal_atoms=max_atoms, max_merged_length=max_len,
+                    rank=rank, world_size=world_size, seed=seed,
+                    narrative_eval_keys=narrative_eval_keys,
+                    skip_overlength=True,
+                )
+            elif bucket in ("arxiv", "camel", "mascqa"):
+                shards = sorted((understanding / bucket / "train").glob("shard-*.tar"))
+                ds = ALMTextDataset(
+                    shards, tokenizer, kind=bucket, max_length=max_len, rank=rank,
+                    world_size=world_size, skip_overlength=True, allow_record_sharding=True,
+                )
+            else:
+                raise ValueError(f"Unsupported ALM Core bucket {bucket!r}")
             source_loaders[source_key] = DataLoader(
                 ds, batch_size=batch_size, collate_fn=collator, num_workers=num_workers
             )
@@ -302,7 +555,14 @@ def build_omnimodal_joint_loader(
                 if not shards:
                     raise FileNotFoundError(f"No ALM Edit shards found under {src_dir}")
                 pairs = [(s, None) for s in shards]
-            eval_filter = _load_edit_eval_filter(Path(alm_root) / "generation" / bucket / "eval")
+            eval_filter = (
+                EditSplitFilter(
+                    eval_row_ids=edit_holdout.eval_row_ids,
+                    eval_target_fingerprints=edit_holdout.eval_target_fingerprints,
+                )
+                if edit_holdout is not None
+                else _load_edit_eval_filter(Path(alm_root) / "generation" / bucket / "eval")
+            )
             ds = ALMEditDataset(
                 pairs,
                 tokenizer,
@@ -313,6 +573,8 @@ def build_omnimodal_joint_loader(
                 world_size=world_size,
                 skip_invalid_targets=True,
                 split_filter=eval_filter,
+                allow_record_sharding=True,
+                skip_overlength_text=True,
             )
             source_loaders[source_key] = DataLoader(
                 ds, batch_size=batch_size, collate_fn=collator, num_workers=num_workers
@@ -355,19 +617,29 @@ def build_omnimodal_joint_loader(
                 shard_dir = shard_dir / "shards"
             if not shard_dir.is_dir():
                 raise FileNotFoundError(f"SCITS shard directory not found: {shard_dir}")
+            text_budget = max_len
+            if getattr(model_config, "is_interleaved_qa", False):
+                if ts_tokens_per_instance is None or ts_tokens_per_instance < 1:
+                    raise ValueError("SciTS interleaving requires the initialized time-series encoder token count")
+                text_budget = max_len - ts_tokens_per_instance
+                if text_budget < 1:
+                    raise ValueError(
+                        f"SciTS encoder reserves {ts_tokens_per_instance} tokens, "
+                        f"leaving no text budget within {max_len}"
+                    )
             ds = ModalityAwareWebDatasetWrapper(
                 tokenizer=tokenizer,
                 modalities=["time_series"],
                 local_shards_dir=str(shard_dir),
                 world_size=world_size,
                 rank=rank,
-                max_length=max_len,
+                max_length=text_budget + 1 if getattr(model_config, "is_interleaved_qa", False) else text_budget,
                 model_config=model_config,
                 resampled=True,
             )
             if getattr(model_config, "is_interleaved_qa", False):
                 ts_tokens = tuple(model_config.modality_start_end_token_indices["time_series"])
-                ds = _InterleavedSciTSDataset(ds, ts_tokens)
+                ds = _InterleavedSciTSDataset(ds, ts_tokens, text_budget=text_budget)
             source_loaders[source_key] = DataLoader(
                 ds, batch_size=batch_size, collate_fn=collator, num_workers=num_workers
             )
@@ -375,19 +647,37 @@ def build_omnimodal_joint_loader(
             kegg_root = data_cfg.get("kegg_root")
             if not kegg_root or not Path(kegg_root).exists():
                 raise FileNotFoundError(f"KEGG dataset root not found: {kegg_root}")
-            from src.data.multimodal import StreamingMultimodalDataset
+            if dna_tokenizer is None:
+                from transformers import AutoTokenizer
 
-            ds = StreamingMultimodalDataset(
-                tokenizer=tokenizer,
-                batch_size=batch_size,
+                dna_model = getattr(
+                    model_config,
+                    "dna_model_name",
+                    "InstaDeepAI/nucleotide-transformer-2.5b-multi-species",
+                )
+                dna_tokenizer = AutoTokenizer.from_pretrained(
+                    dna_model, trust_remote_code=True, local_files_only=True
+                )
+            ref_tokens = tuple(
+                model_config.modality_start_end_token_indices.get(
+                    "dna_reference", ("<dna_ref_start>", "<dna_ref_end>")
+                )
+            )
+            var_tokens = tuple(
+                model_config.modality_start_end_token_indices.get(
+                    "dna_variant", ("<dna_var_start>", "<dna_var_end>")
+                )
+            )
+            ds = KeggQADataset(
+                kegg_root,
+                tokenizer,
+                dna_tokenizer,
+                dna_ref_tokens=ref_tokens,
+                dna_var_tokens=var_tokens,
                 max_length=max_len,
-                modalities=["dna"],
-                model_config=model_config,
-                world_size=world_size,
+                max_dna_length=int(getattr(model_config, "max_dna_length", None) or 1024),
                 rank=rank,
-                is_sft=True,
-                task="bioreason_sft",
-                model_name="dna-llm",
+                world_size=world_size,
             )
             source_loaders[source_key] = DataLoader(
                 ds, batch_size=batch_size, collate_fn=collator, num_workers=num_workers

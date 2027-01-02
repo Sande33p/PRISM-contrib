@@ -689,7 +689,6 @@ class ZoneATrainer:
 
         # KEGG eval (run_kegg_eval): dataset/tokenizer are lazy-loaded on first call.
         self._kegg_eval_dataset = None
-        self._kegg_eval_logger = None
         self._kegg_eval_nt_tokenizer = None
 
     # Parameter-name keys -> label, shared by the gradient watchdog and its snapshot.
@@ -846,6 +845,9 @@ class ZoneATrainer:
             )
             self.accelerator.print("[INFO] Loading checkpoint state...")
             self.accelerator.load_state(self.config.resume_from_checkpoint)
+            from .freeze_policy import clear_placeholder_optimizer_state
+
+            clear_placeholder_optimizer_state(self._unwrap_model(), self.optimizer)
 
             # --- DEBUG: Verify Optimizer State Load ---
             if self.accelerator.is_main_process:
@@ -869,8 +871,18 @@ class ZoneATrainer:
             if os.path.exists(state_file):
                 with open(state_file) as f:
                     state_data = json.load(f)
-                    step = state_data.get("step", 0)
-                    self.model.global_step = step
+                    raw_step = state_data.get("step", 0)
+                    try:
+                        step = int(raw_step)
+                    except (TypeError, ValueError):
+                        fallback_step = state_data.get("global_step")
+                        if fallback_step is None:
+                            fallback_step = state_data.get("config", {}).get("max_steps", 0)
+                        step = int(fallback_step or 0)
+                        self.accelerator.print(
+                            f"Checkpoint step metadata was {raw_step!r}; inferred integer step {step}."
+                        )
+                    self._unwrap_model().global_step = step
                     self.accelerator.print(f"Resumed at Step {step}")
             else:
                 self.accelerator.print(
@@ -886,6 +898,22 @@ class ZoneATrainer:
                     self.accelerator.print(
                         "Could not infer step. Starting at 0 (Risk of LR schedule reset)."
                     )
+
+            if getattr(self.config, "use_omnimodal_freeze_policy", False):
+                from src.training.freeze_policy import (
+                    resolve_omnimodal_freeze_policy,
+                    summarize_freeze_policy,
+                )
+
+                resumed_groups = resolve_omnimodal_freeze_policy(
+                    self._unwrap_model(),
+                    regime="lora" if getattr(self.config, "lora_enabled", False) else "maximal_frozen",
+                    frozen_projectors=getattr(self.config, "frozen_projectors", None) or [],
+                    apply_lora=False,
+                )
+                self.accelerator.print(
+                    f"[Omnimodal Freeze Policy (resumed)] {summarize_freeze_policy(self._unwrap_model(), resumed_groups)}"
+                )
 
             # --- CRITICAL: Prepare Scheduler AFTER Loading State ---
             # This avoids FileNotFoundError if resuming from a checkpoint without scheduler.bin.
@@ -1445,8 +1473,13 @@ class ZoneATrainer:
             # opt-in via `training.eval_enabled=true training.eval_every_n_steps=N`.
             eval_enabled = getattr(self.config, "eval_enabled", False)
             eval_interval = getattr(self.config, "eval_every_n_steps", 0)
+            if (getattr(self.config, "omnimodal_validation", False)
+                    and eval_interval and (step + 1) % eval_interval == 0):
+                self.run_omnimodal_validation(step + 1)
             if eval_enabled and eval_interval and step > 0 and step % eval_interval == 0:
-                if getattr(self.config, "bioreason_dataset", None) == "wanglab/kegg":
+                sources = getattr(getattr(self.train_loader, "sampler", None), "sources", ())
+                if (getattr(self.config, "bioreason_dataset", None) == "wanglab/kegg"
+                        or "kegg_qa" in sources):
                     self.run_kegg_eval(step)
                 else:
                     self.run_evaluation(step)
@@ -1463,10 +1496,52 @@ class ZoneATrainer:
                 progress_bar.update(1)
 
         # Save Final Checkpoint
-        self.save_checkpoint("final")
+        self.save_checkpoint("final", global_step=step)
         self.accelerator.print("Training Complete.")
         self.accelerator.print(f"Checkpoints saved to: {self.config.output_dir}")
         self.accelerator.end_training()
+
+    def run_omnimodal_validation(self, step):
+        import json
+        import traceback
+        from itertools import islice
+
+        from src.data.omnimodal_validation import pair_validation_losses
+
+        failure = None
+        if self.accelerator.is_main_process:
+            try:
+                if not hasattr(self, "omnimodal_validation_loaders"):
+                    self.omnimodal_validation_loaders = {
+                        name: list(islice(loader, self.config.validation_batches))
+                        for name, loader in self.omnimodal_validation_factory().items()
+                    }
+                model = self._unwrap_model()
+                model.eval()
+                try:
+                    metrics = pair_validation_losses(
+                        model, self.omnimodal_validation_loaders, self.accelerator.device,
+                        self.config.validation_batches, self.accelerator.autocast,
+                    )
+                finally:
+                    model.train()
+                path = os.path.join(os.path.dirname(self.config.output_dir), "validation_losses.jsonl")
+                with open(path, "a", encoding="utf-8") as stream:
+                    stream.write(json.dumps({"step": step, "tasks": metrics}, allow_nan=False) + "\n")
+                self.accelerator.log(
+                    {f"validation/{name}/loss": result["loss"] for name, result in metrics.items()},
+                    step=step,
+                )
+                self.accelerator.print(f"[Step {step}] Omnimodal validation: {metrics}")
+            except Exception:
+                failure = traceback.format_exc()
+        if torch.distributed.is_available() and torch.distributed.is_initialized():
+            status = torch.tensor([failure is not None], dtype=torch.int32, device=self.accelerator.device)
+            torch.distributed.broadcast(status, src=0)
+            if status.item() and failure is None:
+                raise RuntimeError("Omnimodal validation failed on rank 0; see its traceback")
+        if failure is not None:
+            raise RuntimeError(f"Omnimodal validation failed on rank 0:\n{failure}")
 
     def run_evaluation(self, step):
         """Run all registered evaluators and log metrics."""
@@ -1541,112 +1616,94 @@ class ZoneATrainer:
             )
 
     def run_kegg_eval(self, step):
-        """
-        Run inference over the wanglab/kegg 'val' split and log accuracy.
-
-        Reuses eval_kegg.py's prefix-mode inference path (truncate_dna,
-        run_inference, compute_metrics) so periodic in-training numbers match
-        the offline `python eval_kegg.py` protocol exactly.
-        """
+        """Evaluate held-out KEGG records with the Aurora generation/metrics protocol."""
         if not self.accelerator.is_main_process:
             return
 
-        from eval_kegg import (  # noqa: F401 (truncate_dna used internally by run_inference)
-            compute_metrics,
-            run_inference,
-        )
+        from applications.bioreason.eval_kegg_aurora import evaluate
 
         unwrapped = self._unwrap_model()
 
         max_examples = getattr(self.config, "kegg_eval_max_examples", None)
         if self._kegg_eval_dataset is None:
-            import logging as _logging
-
-            from datasets import load_dataset
+            from datasets import DatasetDict, load_from_disk
             from transformers import AutoTokenizer
 
-            self.accelerator.print("[KEGG Eval] Loading wanglab/kegg 'val' split...")
-            ds = load_dataset("wanglab/kegg", "default")["val"]
+            root = os.environ.get("PRISM_KEGG_EVAL_ROOT") or os.environ.get(
+                "PRISM_KEGG_ROOT", "/flare/ModCon/prism-data/dna_local_shards/kegg"
+            )
+            self.accelerator.print(f"[KEGG Eval] Loading local validation data from {root}...")
+            loaded = load_from_disk(root)
+            if isinstance(loaded, DatasetDict) and "val" in loaded:
+                ds = loaded["val"]
+            elif not isinstance(loaded, DatasetDict) and os.environ.get("PRISM_KEGG_EVAL_ROOT"):
+                ds = loaded
+            else:
+                raise ValueError(
+                    "KEGG evaluation requires a 'val' split or PRISM_KEGG_EVAL_ROOT "
+                    "pointing to a separately staged held-out Dataset; training data is not a fallback"
+                )
+            if max_examples is not None and max_examples <= 0:
+                raise ValueError("kegg_eval_max_examples must be positive")
             if max_examples is not None:
                 ds = ds.select(range(min(max_examples, len(ds))))
             self._kegg_eval_dataset = ds
-            self._kegg_eval_logger = _logging.getLogger("kegg_eval")
 
-            # Mirrors eval_kegg.py's load_model(): DNAEncoder has no `.tokenizer`
-            # attribute in the current architecture (tokenization now happens in
-            # the dataset's dna_tokenizer, see multimodal.py) — getattr(..., None)
-            # keeps this safe and falls through to loading a fresh NT tokenizer,
-            # same as BioReason's own defensive pattern already did.
+            # DNA tokenization normally lives in the dataset, not the encoder.
             dna_encoder = unwrapped.encoders["dna"] if "dna" in unwrapped.encoders else None
             if dna_encoder is not None and getattr(dna_encoder, "tokenizer", None) is not None:
                 self._kegg_eval_nt_tokenizer = dna_encoder.tokenizer
             else:
-                # Same checkpoint as the encoder (see StreamingMultimodalDataset).
                 self._kegg_eval_nt_tokenizer = AutoTokenizer.from_pretrained(
                     unwrapped.config.dna_model_name,
                     trust_remote_code=True,
+                    local_files_only=True,
                 )
 
         self.accelerator.print(
             f"\n[Step {step}] Running KEGG Eval ({len(self._kegg_eval_dataset)} val examples)..."
         )
-        self.model.eval()
-        device = self.accelerator.device
-        dna_truncation_per_side = getattr(self.config, "dna_truncation_per_side", 1024)
-        max_dna_length = getattr(self.config, "max_dna_length", 1024)
-        interleaved = bool(getattr(unwrapped.config, "is_interleaved_qa", False))
+        if not len(self._kegg_eval_dataset):
+            raise ValueError("KEGG evaluation split is empty")
+        prompt_builder = None
+        if getattr(self.config, "use_omnimodal_freeze_policy", False):
+            from src.data.omnimodal_builder import KeggQADataset
 
-        results = []
-        for ex in self._kegg_eval_dataset:
-            try:
-                # Training steps run inside accelerator.autocast(), which
-                # transparently reconciles the fp32-kept DNA encoder .proj layer
-                # against the bf16 ModalityProjector/backbone. generate() has no
-                # such wrapper by default, so without this the DNA .proj -> fc1
-                # matmul raises a dtype mismatch on every example.
-                with self.accelerator.autocast():
-                    result = run_inference(
-                        ex,
-                        unwrapped,
-                        unwrapped.backbone_tokenizer,
-                        self._kegg_eval_nt_tokenizer,
-                        device,
-                        dna_truncation_per_side,
-                        max_dna_length,
-                        max_new_tokens=256,
-                        do_sample=False,
-                        interleaved=interleaved,
-                    )
-            except Exception as e:
-                self.accelerator.print(f"[KEGG Eval] Example failed: {e}")
-                continue
-            results.append(result)
-
-        if not results:
-            self.accelerator.print("[KEGG Eval] No examples produced a result; skipping metrics.")
-            self.model.train()
-            return
-
-        import pandas as pd
-
-        df = pd.DataFrame(results)
-        metrics = compute_metrics(df, self._kegg_eval_logger)
-
-        log_data = {"kegg_eval/accuracy": metrics["accuracy"], "kegg_eval/n": metrics["n"]}
-        if "f1" in metrics:
-            log_data.update(
-                {
-                    "kegg_eval/precision": metrics["precision"],
-                    "kegg_eval/recall": metrics["recall"],
-                    "kegg_eval/f1": metrics["f1"],
-                }
+            mc = unwrapped.config
+            helper = KeggQADataset(
+                os.environ.get("PRISM_KEGG_EVAL_ROOT") or os.environ.get(
+                    "PRISM_KEGG_ROOT", "/flare/ModCon/prism-data/dna_local_shards/kegg"
+                ),
+                unwrapped.backbone_tokenizer, self._kegg_eval_nt_tokenizer,
+                dna_ref_tokens=tuple(mc.modality_start_end_token_indices["dna_reference"]),
+                dna_var_tokens=tuple(mc.modality_start_end_token_indices["dna_variant"]),
+                max_length=mc.max_merged_seq_length,
+                max_dna_length=mc.max_dna_length, rank=0, world_size=1,
             )
+            prompt_builder = helper.build_eval_prompt
+        was_training = self.model.training
+        self.model.eval()
+        try:
+            metrics = evaluate(
+                unwrapped, None, self._kegg_eval_dataset,
+                max_new_tokens=getattr(self.config, "kegg_eval_max_new_tokens", 1024),
+                prompt_builder=prompt_builder,
+            )
+        finally:
+            self.model.train(was_training)
+        log_data = {
+            f"kegg_eval/{key}": metrics[key]
+            for key in ("accuracy", "n", "precision_macro", "recall_macro", "f1_macro",
+                        "f1_weighted", "format_rate", "forced_answer_rate", "majority_baseline")
+        }
+        log_data["kegg_eval/f1"] = metrics["f1_macro"]
+        log_data["kegg_eval/precision"] = metrics["precision_macro"]
+        log_data["kegg_eval/recall"] = metrics["recall_macro"]
         if wandb is not None and wandb.run is not None and self.accelerator.is_main_process:
             wandb.log(log_data, step=step)
         self.accelerator.print(f"[KEGG Eval] {log_data}")
-        self.model.train()
 
-    def save_checkpoint(self, step):
+    def save_checkpoint(self, step, global_step: int | None = None):
         """Save model checkpoint via Accelerator, plus LoRA adapter weights when enabled."""
         output_dir = f"{self.config.output_dir}/step_{step}"
         self.accelerator.print(f"\n[Step {step}] Saving Checkpoint to {output_dir}...")
@@ -1670,11 +1727,26 @@ class ZoneATrainer:
                 )
                 self.accelerator.print(f"torchtune LoRA adapter saved to {lora_path}")
 
-        # Save Metadata for easy restart (Step, Config?)
-        import json
+        # Save numeric step metadata so resuming from `step_final` works cleanly.
+        if self.accelerator.is_main_process:
+            import json
 
-        with open(f"{output_dir}/training_state.json", "w") as f:
-            json.dump({"step": step, "config": self.config.__dict__}, f, default=str)
+            if global_step is not None:
+                numeric_step = int(global_step)
+            elif isinstance(step, int):
+                numeric_step = step
+            else:
+                try:
+                    numeric_step = int(step)
+                except (TypeError, ValueError):
+                    numeric_step = int(getattr(self._unwrap_model(), "global_step", 0))
+
+            with open(f"{output_dir}/training_state.json", "w") as f:
+                json.dump(
+                    {"step": numeric_step, "tag": str(step), "config": self.config.__dict__},
+                    f,
+                    default=str,
+                )
 
         self.accelerator.print("Checkpoint Saved.")
 

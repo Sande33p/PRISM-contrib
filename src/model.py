@@ -1663,6 +1663,49 @@ class UnifiedTransformer(nn.Module):
             provenance=provenance,
         )
 
+    def _modality_output_token_ids(self):
+        if not self.config.mask_modality_output_logits:
+            return ()
+        pairs = self.config.modality_start_end_token_indices or {}
+        ids = []
+        for modality, pair in pairs.items():
+            if modality == "text":
+                continue
+            if len(pair) != 2 or any(type(token) is not int or token < 0 for token in pair):
+                raise ValueError(f"Unresolved modality marker IDs for {modality!r}: {pair!r}")
+            ids.extend(pair)
+        if not ids:
+            raise ValueError("mask_modality_output_logits requires modality marker IDs")
+        return tuple(dict.fromkeys(ids))
+
+    def _mask_modality_output_logits(self, logits, labels=None):
+        ids = self._modality_output_token_ids()
+        if not ids:
+            return logits
+        if max(ids) >= logits.shape[-1] or len(ids) >= logits.shape[-1]:
+            raise ValueError("Modality marker IDs are invalid for the output vocabulary")
+        indices = torch.tensor(ids, device=logits.device, dtype=torch.long)
+        if labels is not None and (
+            labels[..., 1:].to(logits.device).unsqueeze(-1) == indices
+        ).any():
+            raise ValueError("Text targets contain a masked modality placeholder token")
+        return logits.index_fill_(-1, indices, -torch.inf)
+
+    def _generation_kwargs(self, kwargs):
+        ids = self._modality_output_token_ids()
+        if not ids:
+            return kwargs
+        kwargs = dict(kwargs)
+        if "suppress_tokens" in kwargs:
+            existing = kwargs["suppress_tokens"]
+        else:
+            generation_config = kwargs.get("generation_config") or getattr(
+                self.backbone, "generation_config", None
+            )
+            existing = getattr(generation_config, "suppress_tokens", None)
+        kwargs["suppress_tokens"] = list(dict.fromkeys([*(existing or ()), *ids]))
+        return kwargs
+
     def configure_trainable_token_embeddings(
         self, token_ids: list[int | str] | tuple[int | str, ...] | None = None
     ) -> list[nn.Parameter]:
@@ -1713,6 +1756,10 @@ class UnifiedTransformer(nn.Module):
             if tid not in seen:
                 seen.add(tid)
                 resolved.append(tid)
+
+        overlap = set(resolved) & set(self._modality_output_token_ids())
+        if overlap:
+            raise ValueError(f"Masked modality placeholder rows cannot be trainable: {sorted(overlap)}")
 
         row_mask = torch.zeros(vocab_size, dtype=torch.bool)
         row_mask[resolved] = True
@@ -2450,10 +2497,12 @@ class UnifiedTransformer(nn.Module):
                         generation_x[row, -length:] = x[row, :length]
                         generation_mask[row, -length:] = True
                     result.predictions[name] = self.backbone.generate(
-                        inputs_embeds=generation_x, attention_mask=generation_mask, **kwargs,
+                        inputs_embeds=generation_x, attention_mask=generation_mask,
+                        **self._generation_kwargs(kwargs),
                     )
                     continue
                 labels = align_text_targets(targets[name], text_positions, condition.attention_mask) if name in targets else None
+                logits = self._mask_modality_output_logits(logits, labels)
                 prediction, loss = self.decoders[name](logits, targets=labels, **kwargs)
             else:
                 decoder_condition = DecoderCondition(
@@ -2792,9 +2841,11 @@ class UnifiedTransformer(nn.Module):
                             full_labels = full_labels.masked_fill(rows[:, None], -100)
                         else:
                             full_labels = full_labels.new_full(full_labels.shape, -100)
+            zero_loss = logits[:, 0, 0].sum() * 0.0
+            logits = self._mask_modality_output_logits(logits, full_labels)
             # Guard against empty text loss NaN
             if full_labels is not None and not (full_labels[:, 1:] != -100).any():
-                loss = logits[:, 0, 0].sum() * 0.0
+                loss = zero_loss
             else:
                 _check_token_bounds("labels", full_labels, logits.shape[-1], ignore_index=-100)
                 logits, loss = self.text_decoder(logits, targets=full_labels)
@@ -2916,9 +2967,6 @@ class UnifiedTransformer(nn.Module):
             if labels is not None:
                 # Need to align labels
                 # Standard causal masking: predict next token.
-                # Shift logits and labels
-                shift_logits = logits[..., :-1, :].contiguous()
-
                 if is_interleaved_qa:
                     if full_labels is None:
                         raise ValueError("Interleaved labels are missing.")
@@ -2939,12 +2987,16 @@ class UnifiedTransformer(nn.Module):
 
                 shift_labels = full_labels[..., 1:].contiguous()
 
+                logits = self._mask_modality_output_logits(logits, full_labels)
+                shift_logits = logits[..., :-1, :].contiguous()
                 loss_fct = nn.CrossEntropyLoss()
                 ce_loss = loss_fct(
                     shift_logits.view(-1, self.config.vocab_size), shift_labels.view(-1)
                 )
                 loss += ce_loss
 
+            if labels is None:
+                logits = self._mask_modality_output_logits(logits)
             return logits, loss
 
     def generate(self, inputs, max_new_tokens=20, **kwargs):
@@ -2973,7 +3025,9 @@ class UnifiedTransformer(nn.Module):
         attention_mask = None
 
         if is_interleaved_qa:
-            inputs_embeds, attention_mask, _, _ = self._forward_interleave_qa(inputs, embeddings)
+            inputs_embeds, attention_mask, _, _ = self._forward_interleave_qa(
+                inputs, embeddings, modality_pad_masks=self._modality_pad_masks,
+            )
         else:
             prefix_embeddings = [e for m, e in embeddings if m != "text"]
             text_embeddings = [e for m, e in embeddings if m == "text"]
@@ -2997,26 +3051,29 @@ class UnifiedTransformer(nn.Module):
                     self.tokenizer.pad_token_id or self.tokenizer.eos_token_id
                 )
 
-            # Create attention mask, properly masking any pad tokens in the text.
-            # The prefix (image/modality) tokens are always valid (no padding).
-            # The text tokens may have padding from batched tokenization
-            # (tokenizer(..., padding=True)). Pad tokens in the input embeddings
-            # should NOT be attended to — otherwise the model sees spurious tokens
-            # that differ between single-sample and batched generation, causing
-            # batch-composition-dependent outputs.
             B, T, D = inputs_embeds.shape
-            attention_mask = torch.ones(B, T, device=target_device, dtype=torch.long)
-
-            # Mask out pad tokens in the text portion
-            if "text" in inputs and pad_token_id is not None:
-                text_ids = inputs["text"]
-                if isinstance(text_ids, torch.Tensor) and text_ids.dim() >= 1:
-                    # text_ids shape: (B, T_text)
-                    # Prefix length = total sequence - text length
-                    prefix_len = T - text_ids.shape[-1]
-                    # Create mask: 0 where text token == pad_token_id, 1 elsewhere
-                    text_mask = (text_ids != pad_token_id).long().to(target_device)
-                    attention_mask[:, prefix_len:] = text_mask
+            if is_interleaved_qa:
+                # Generation reads the final position, so compact valid merged
+                # tokens and left-pad even when modality masks contain holes.
+                valid = attention_mask.to(device=target_device, dtype=torch.bool)
+                lengths = valid.sum(dim=1)
+                if (lengths == 0).any():
+                    raise ValueError("Generation requires at least one valid token per input")
+                compact = torch.zeros_like(inputs_embeds)
+                attention_mask = torch.zeros(B, T, device=target_device, dtype=torch.long)
+                for row in range(B):
+                    length = int(lengths[row].item())
+                    compact[row, -length:] = inputs_embeds[row, valid[row]]
+                    attention_mask[row, -length:] = 1
+                inputs_embeds = compact
+            else:
+                attention_mask = torch.ones(B, T, device=target_device, dtype=torch.long)
+                if "text" in inputs and pad_token_id is not None:
+                    text_ids = inputs["text"]
+                    if isinstance(text_ids, torch.Tensor) and text_ids.dim() >= 1:
+                        prefix_len = T - text_ids.shape[-1]
+                        text_mask = (text_ids != pad_token_id).long().to(target_device)
+                        attention_mask[:, prefix_len:] = text_mask
 
             # --- Fix: Temporarily disable gradient checkpointing for generation ---
             # HF generate() with inputs_embeds REQUIRES use_cache=True for the KV
@@ -3037,7 +3094,7 @@ class UnifiedTransformer(nn.Module):
                     attention_mask=attention_mask,
                     max_new_tokens=max_new_tokens,
                     pad_token_id=pad_token_id,
-                    **kwargs,
+                    **self._generation_kwargs(kwargs),
                 )
             finally:
                 # Restore original state so training is unaffected

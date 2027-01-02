@@ -5,6 +5,7 @@ import tarfile
 
 import numpy as np
 import pytest
+import torch
 from torch.utils.data import DataLoader
 
 pytest.importorskip("ase")
@@ -103,6 +104,67 @@ def test_source_only_shards_reject_input_structures(tmp_path, tokenizer):
         list(_dataset([_shard(tmp_path, "atomtxt", [record], False)], tokenizer))
 
 
+def test_overlength_text_is_skipped_only_when_enabled(tmp_path, tokenizer, caplog):
+    base = {"assistant_anchor": "Structure: ", "atoms_struct": _struct(["Na", "Cl"])}
+    long = base | {"user_prompt": "Generate " * 200}
+    short = base | {"user_prompt": "Generate NaCl."}
+    pair = _shard(tmp_path, "csp", [long, short], False)
+    with pytest.raises(ValueError, match="ALM Edit merged length"):
+        list(_dataset([pair], tokenizer, max_merged_length=128))
+    samples = list(_dataset([pair], tokenizer, max_merged_length=128, skip_overlength_text=True))
+    assert len(samples) == 1
+    assert "Generate NaCl." in tokenizer.decode(samples[0]["text"])
+    assert "Skipping ALM Edit sample 000000000000" in caplog.text
+
+
+def test_merged_only_overflow_remains_an_error(tmp_path, tokenizer):
+    from src.data.alm_tasks import format_alm_edit_prompt
+
+    record = {"user_prompt": "<atoms>\nDope this.", "assistant_anchor": "Structure: ",
+              "input_atoms_struct": _struct(["Na"] * 8), "atoms_struct": _struct(["Na", "Cl"])}
+    pair = _shard(tmp_path, "doping", [record], True)
+    text = format_alm_edit_prompt(record, tokenizer, crystal=torch.ones(8, 256),
+                                 max_crystal_atoms=8, max_merged_length=1000)["text"]
+    with pytest.raises(ValueError, match="ALM Edit merged length"):
+        list(_dataset([pair], tokenizer, max_merged_length=len(text) + 1, skip_overlength_text=True))
+
+
 def test_partitions_whole_shards_across_ranks(pairs, tokenizer):
     counts = [len(list(_dataset(pairs, tokenizer, rank=r, world_size=2))) for r in range(2)]
     assert counts == [1, 1]
+
+
+def test_record_sharding_partitions_two_shards_across_six_ranks_and_replays(tmp_path, tokenizer):
+    from src.data.alm_splits import EditSplitFilter
+
+    recs_a = [
+        {"row_id": f"a-{i}", "user_prompt": f"Gen A{i}.", "assistant_anchor": "Structure: ",
+         "atoms_struct": _struct(["Na", "Cl"])}
+        for i in range(6)
+    ]
+    recs_b = [
+        {"row_id": f"b-{i}", "user_prompt": f"Gen B{i}.", "assistant_anchor": "Structure: ",
+         "atoms_struct": _struct(["Na", "Br"])}
+        for i in range(6)
+    ]
+    two_shards = [_shard(tmp_path, "app-0", recs_a, False), _shard(tmp_path, "app-1", recs_b, False)]
+    # Without opt-in, 2 shards < 6 ranks still raises.
+    with pytest.raises(ValueError, match="at least 6 shard pairs"):
+        list(_dataset(two_shards, tokenizer, rank=0, world_size=6))
+
+    # With allow_record_sharding=True, all 6 ranks receive disjoint records.
+    per_rank = []
+    for r in range(6):
+        filt = EditSplitFilter(eval_row_ids={"a-0"})
+        ds = _dataset(
+            two_shards, tokenizer, rank=r, world_size=6,
+            split_filter=filt, allow_record_sharding=True,
+        )
+        pass1 = [tokenizer.decode(it["text"]) for it in ds]
+        pass2 = [tokenizer.decode(it["text"]) for it in ds]
+        assert pass1 == pass2, "EditSplitFilter must allow epoch replay"
+        per_rank.append(pass1)
+    all_seen = [p for sub in per_rank for p in sub]
+    assert len(all_seen) == 11  # 12 records minus eval row a-0
+    assert len(set(all_seen)) == 11
+    assert all(len(sub) >= 1 for sub in per_rank)

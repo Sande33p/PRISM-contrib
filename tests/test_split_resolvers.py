@@ -953,7 +953,7 @@ def _edit_release(tmp_path: Path) -> tuple[Path, Path]:
 def test_alm_edit_buckets_are_the_seven_weighted_mixture_buckets():
     import yaml
 
-    text = (REPO / "src" / "conf" / "data" / "omnimodal_part1.yaml").read_text(encoding="utf-8")
+    text = (REPO / "src" / "conf" / "data" / "omnimodal_mixture.yaml").read_text(encoding="utf-8")
     buckets = yaml.safe_load(text)["sources"]["alm_edit"]["buckets"]
     assert tuple(buckets) == sr.ALM_EDIT_BUCKETS
     builder = (REPO / "src" / "data" / "omnimodal_builder.py").read_text(encoding="utf-8")

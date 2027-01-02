@@ -94,18 +94,22 @@ def test_line_numbers_are_one_based():
     assert found == [(2, path)]
 
 
-# PR #21's OLMo preset must stay byte-identical to PR #21 at 392444b, because the OLMo
-# baseline arm hashes it (tests/test_olmo_pr21_reference.py). Its two env-var fallbacks
-# (HF_HOME and PRISM_CSP_DIR) therefore stay, at exactly this count, until PR #21 changes them.
-_PINNED_SRC_COUNTS = {"src/conf/model/prism_olmo_1b_omnimodal.yaml": 2}
+# PR #21's OLMo preset and Zone A trainer must stay byte-identical to PR #21 at 5dd4ee9,
+# because the OLMo baseline arm hashes them (tests/test_olmo_pr21_reference.py). The preset's
+# two env-var fallbacks (HF_HOME and PRISM_CSP_DIR) and the trainer's two KEGG root defaults
+# therefore stay, at exactly these counts, until PR #21 changes them.
+_PINNED_SRC_COUNTS = {
+    "src/conf/model/prism_olmo_1b_omnimodal.yaml": 2,
+    "src/training/trainer_zone_a.py": 2,
+}
 
 
 def test_src_tree_is_free_of_hardcoded_site_paths():
     """src/ is the shipped library; unlike scripts/, it carries no legacy tail.
 
     Every site root it needs goes through src/site_paths.py or a sanitized
-    env-var default, so its count is zero and must stay zero. The one exception
-    is the pinned OLMo preset above, held at its exact count.
+    env-var default, so its count is zero and must stay zero. The exceptions are
+    the pinned PR #21 files above, held at their exact counts.
     """
     counts, _ = gate.scan()
     offenders = {

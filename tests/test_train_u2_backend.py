@@ -22,6 +22,7 @@ import src.model as model_module
 import torch
 import torch.distributed as dist
 from src.backends import factory
+from src.benchmark import olmo_reference as ref
 from src.config import ModelConfig
 from src.data import replay_trace as rt
 from src.training import arm_workflow as aw
@@ -453,6 +454,32 @@ def test_a_mixture_preset_other_than_the_planned_mixture_is_refused(tmp_path):
     config, _ = bt.workflow_config({"config": str(no_tulu)}, **base, cfg=design)
     assert config.options["exclude_tasks"] == ["text_lm"]
     assert bt.plan_tasks(config) == ("alm_core", "scits_qa", "kegg_qa")
+
+
+@pytest.mark.parametrize(
+    "regime", ["joint_6task_tulu3", "joint_6task_uniform", "single_alm_core", "pair_crystal"]
+)
+def test_without_mixture_config_the_preset_is_read_from_the_arm_mixture(tmp_path, regime):
+    """Without ``data.mixture_config`` the preset comes from the mixture the plan samples.
+
+    Not from PR #21's current ``omnimodal_mixture.yaml``: since 5dd4ee9 it splits ALM Core into
+    five buckets, which the arm plans do not sample, so each shared preset drawing alm_core
+    would be refused although it states the planned mixture.
+    """
+    base = dict(arm="u2_native", seed=1, world_size=1, output_dir=str(tmp_path))
+    path = _config_file(tmp_path, regime=regime)
+    design = {"data": {"mixture_preset": regime}}
+    config, _ = bt.workflow_config({"config": str(path)}, **base, cfg=design)
+    assert "alm_core" in bt.plan_tasks(config)
+    # A preset that is not the planned mixture is still refused.
+    with pytest.raises(bt.BackendTrainError, match="'single_kegg_qa' .* is not the mixture"):
+        bt.workflow_config(
+            {"config": str(path)}, **base, cfg={"data": {"mixture_preset": "single_kegg_qa"}}
+        )
+    # So is the same preset of the bucketed file when a design sets that file.
+    bucketed = {"data": {"mixture_config": ref.MIXTURE_PATH, "mixture_preset": regime}}
+    with pytest.raises(bt.BackendTrainError, match=r"\(alm_core/arxiv .* is not the mixture"):
+        bt.workflow_config({"config": str(path)}, **base, cfg=bucketed)
 
 
 @pytest.mark.parametrize(

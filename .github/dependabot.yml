@@ -71,6 +71,10 @@ updates:
     # to contain ruff and pytest, so without this it would be rewritten by the
     # `allow` rules below.
     exclude-paths:
+      # PR #21's --no-deps overlays for the ALM Bench scorer and the released ALM
+      # checkpoints; hand-pinned to the environments they are installed into.
+      - "alm-bench-scorer.txt"
+      - "alm-released-inference.txt"
       - "aurora-py3.12.in"
       - "aurora-py3.12.intern-s2.nodeps.txt"
       - "aurora-py3.12.lock.txt"

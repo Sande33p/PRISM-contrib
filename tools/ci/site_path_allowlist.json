@@ -44,6 +44,7 @@
     "scripts/smoke_test_grpo.sh": 7,
     "scripts/stage_local_data.py": 2,
     "src/conf/model/prism_olmo_1b_omnimodal.yaml": 2,
+    "src/training/trainer_zone_a.py": 2,
     "tests/multimodal/test_scits_timeomni_minimal.py": 1,
     "tests/test_isoflop_launch.py": 4,
     "tests/test_isoflop_launcher_flag.py": 1,

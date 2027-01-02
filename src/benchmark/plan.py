@@ -48,7 +48,7 @@ TRACE_DIGEST_RULE: Final = (
 )
 
 # The PR #21 head every pinned scorer and reference config is read from.
-PR21_REFERENCE_COMMIT: Final = "392444b86a4df301836d880d1e9e1fc7797e6cd2"
+PR21_REFERENCE_COMMIT: Final = "5dd4ee92452f80dd633a69b32314a0d71b30c411"
 
 REFERENCE_ARM: Final = "olmo_pr21_ar"
 U2_ARM: Final = "u2_native"
@@ -89,9 +89,19 @@ SECONDARY_REGIMES: Final = (
 )
 REGIMES: Final = (MAIN_REGIME, *SECONDARY_REGIMES)
 
-# Spec: 10% Tulu 3, 30% per modality (15% per task), seven ALM Edit buckets.
+# Spec: 10% Tulu 3, 30% per modality (15% per task), five ALM Core buckets and
+# seven ALM Edit buckets.
 MAIN_REPLAY_WEIGHT: Final = 0.10
 MAIN_TASK_WEIGHT: Final = 0.15
+ALM_CORE_BUCKETS: Final = MappingProxyType(
+    {
+        "describe": 0.40,
+        "property_apps": 0.40,
+        "arxiv": 0.14,
+        "camel": 0.04,
+        "mascqa": 0.02,
+    }
+)
 ALM_EDIT_BUCKETS: Final = MappingProxyType(
     {
         "describe": 0.08,
@@ -657,7 +667,8 @@ def regime_plan(regime: str, mixture: Mapping[str, Any] | None = None) -> Regime
 
     Raises:
         BenchmarkPlanError: an unknown regime or source, or the main regime's
-            weights differ from the spec (10% replay, 15% per task, seven buckets).
+            weights differ from the spec (10% replay, 15% per task, the ALM Core and
+            ALM Edit buckets).
     """
     from src.data.hierarchical_mixture import resolve_hierarchical_preset
 
@@ -675,6 +686,11 @@ def regime_plan(regime: str, mixture: Mapping[str, Any] | None = None) -> Regime
     members = tuple(task for task in SCIENTIFIC_TASKS if tasks.get(task, 0.0) > 0.0)
     if not members:
         raise BenchmarkPlanError(f"regime {regime!r} has no scored task")
+    if "alm_core" in members:
+        core = config["sources"]["alm_core"].get("buckets") or {}
+        core_buckets = {str(k): float(v) for k, v in core.items()}
+        if core_buckets != dict(ALM_CORE_BUCKETS):
+            raise BenchmarkPlanError(f"ALM Core buckets {core_buckets} differ from the spec")
     buckets: dict[str, float] = {}
     if "alm_edit" in members:
         buckets = {str(k): float(v) for k, v in config["sources"]["alm_edit"]["buckets"].items()}

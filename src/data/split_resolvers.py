@@ -12,7 +12,7 @@ revisions and training-only statistic checks. Resolvers follow three rules:
 * upstream overlaps are recorded as they are (the builder reports them), never
   silently fixed.
 
-Data roots follow ``src/conf/data/omnimodal_part1.yaml``: see :data:`ROOT_ENV`
+Data roots follow ``src/conf/data/omnimodal_mixture.yaml``: see :data:`ROOT_ENV`
 and :data:`CACHE_ENV`. Everything here is standard library only (the ALM
 Edit resolver also calls ``src.data.alm_splits.structure_fingerprint``, which
 is too), except that the KEGG and Tulu 3 resolvers import ``pyarrow`` lazily
@@ -86,8 +86,8 @@ __all__ = [
     "scits_stream_shards",
 ]
 
-# Task -> (environment variable, sub-directory) as named by PR #21's
-# ``src/conf/data/omnimodal_part1.yaml``.
+# Task -> (environment variable, sub-directory) as in PR #21's
+# ``src/conf/data/omnimodal_mixture.yaml``.
 ROOT_ENV: Mapping[str, tuple[str, str | None]] = {
     "alm_core": ("PRISM_ALM_ROOT", "understanding"),
     "alm_edit": ("PRISM_ALM_ROOT", "generation"),
@@ -689,12 +689,15 @@ RESOLVERS["scits_forecast"] = resolve_scits_forecast
 # ``src/data/omnimodal_builder.py``): every OrbV3 cache manifest must name it.
 ORB_CHECKPOINT_SHA256 = "5b8dcf334f0bd47a9a84b62f07cee1f819e2293cb665fe423213b23b5f9c3c49"
 _ORB_FEATURE_WIDTH = 256
-# ``alm_edit`` buckets in ``src/conf/data/omnimodal_part1.yaml``; the trainer reads
+# ``alm_edit`` buckets in ``src/conf/data/omnimodal_mixture.yaml``; the trainer reads
 # each one as source ``alm_edit/<bucket>``. The source-conditioned buckets
 # (``_EDIT_INPUT_BUCKETS`` in ``omnimodal_builder.py``) read cached OrbV3
 # features of ``input_atoms_struct``; the other buckets are source-free.
 ALM_EDIT_BUCKETS = ("describe", "csp", "ood", "app", "atomtxt", "polymorph", "doping")
 ALM_EDIT_INPUT_BUCKETS = frozenset({"atomtxt", "polymorph", "doping"})
+# ALM Core as PR #21 defined it at 392444b, which the arm mixture
+# (``src/conf/data/omnimodal_u2.yaml``) keeps: one task, read from ``understanding/describe``.
+# The five ALM Core buckets of PR #21 at 5dd4ee9 are not resolved here.
 _ALM_CORE_BUCKET = "describe"
 _ALM_CORE_ROLES: Mapping[str, str] = {
     "train": "train",
@@ -1143,10 +1146,10 @@ def _alm_core_record(
 def resolve_alm_core(ctx: ResolveContext) -> TaskResolution:
     """Resolve ALM Core: the ``understanding/describe`` bucket and its OrbV3 caches.
 
-    The trainer reads only ``describe/train`` paired with the cache, so that
-    is the training partition; LLM4Mat's official ``validation`` and ``test``
-    splits are validation and final evaluation. Rows of any other release
-    split (GPT-Narratives' ``unspecified``) are exclusions, never mapped.
+    PR #21's trainer at 392444b reads only ``describe/train`` paired with the
+    cache, so that is the training partition; LLM4Mat's official ``validation``
+    and ``test`` splits are validation and final evaluation. Rows of any other
+    release split (GPT-Narratives' ``unspecified``) are exclusions, never mapped.
     """
     task = "alm_core"
     missing = _missing_root(task, ctx.root, "PRISM_ALM_ROOT")

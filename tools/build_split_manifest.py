@@ -9,7 +9,7 @@ Run it where the release data lives (Aurora), once per pinned release::
     python tools/build_split_manifest.py --release pr21@<commit> \\
         --out <run-dir>/split_manifest.json --summary <run-dir>/split_summary.json
 
-The data roots use the names of PR #21's ``src/conf/data/omnimodal_part1.yaml``
+The data roots are the environment variables in PR #21's ``src/conf/data/omnimodal_mixture.yaml``
 (``ALM`` tasks read ``understanding/`` and ``generation/`` under
 ``PRISM_ALM_ROOT``; SciTS reads ``text/`` and ``numerical/`` under
 ``PRISM_SCITS_ROOT``). ``PRISM_DATA_ROOT`` is the root the streamed loaders

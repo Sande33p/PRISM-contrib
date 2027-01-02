@@ -24,8 +24,8 @@ PY_VERSION = $(shell $(PYTHON) -c 'import sys; print("%d.%d" % sys.version_info[
 ROOT := $(patsubst %/,%,$(dir $(abspath $(lastword $(MAKEFILE_LIST)))))
 
 # CI exports PYTHONPATH=<workspace> for every job (pr_quality.yml `env:`); that
-# is what makes `import src` work without an editable install, since the only
-# conftest.py lives in tests/. Prepend rather than clobber a caller's value.
+# is what makes `import src` work without an editable install, so every recipe
+# here gets the same. Prepend rather than clobber a caller's value.
 export PYTHONPATH := $(ROOT)$(if $(PYTHONPATH),:$(PYTHONPATH))
 
 # Marker selectors copied verbatim from the `unit` and `coverage_gate` jobs in
