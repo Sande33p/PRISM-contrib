@@ -347,7 +347,7 @@ with periodic generation/metrics on one real validation record, followed by
 standalone loading/evaluation of that run's `step_final` checkpoint.
 The eight-token generation cap was deliberately smoke-only; accuracy and
 full-split evaluation remain unqualified. Logs and standalone JSON are under
-`/flare/ModCon/pemami/outputs/kegg-eval-9283863/`.
+`/flare/ModCon/<user>/outputs/kegg-eval-9283863/`.
 
 The staged 1,159-row training and 144-row validation Arrow files have SHA-256
 `f01abb24f407dc820ec7fdc6d0e01762551869ab0213e2458c7d91da019c28e4`
@@ -364,7 +364,7 @@ After correcting interleaved generation and continuation decoding, job
 `9285330` loaded the three-step checkpoint and evaluated two validation rows
 with a 16-token generation cap. Both answers were forced and empty. The
 per-record output is
-`/flare/ModCon/pemami/outputs/kegg-eval-postfix-9285330/smoke.json`;
+`/flare/ModCon/<user>/outputs/kegg-eval-postfix-9285330/smoke.json`;
 this confirms execution only, not full-split accuracy.
 
 Standalone omnimodal evaluation example:
@@ -808,9 +808,9 @@ payloads and recomputed loader statistics for all 17,607 records. All targets
 fit the configured 720-by-10 decoder. The active numerical manifest SHA-256 is
 `f9a6ea28c39aa933604ded7ff295d1c2865f89b01094cc33407c4930767c62db`;
 the original shards are preserved at
-`/flare/ModCon/pemami/data/SciTS-task-split/numerical-unqualified-9285330`.
+`/flare/ModCon/<user>/data/SciTS-task-split/numerical-unqualified-9285330`.
 Qualification and independent-check logs are under
-`/flare/ModCon/pemami/outputs/scits-layout-9285330`. A real-data smoke
+`/flare/ModCon/<user>/outputs/scits-layout-9285330`. A real-data smoke
 processed one validation example of each numerical task through the joint
 transform and mixed collator; it does not qualify checkpoint predictions.
 The [layout qualification record](../../experiments/omnimodal_scits_layout_qualification.json)
@@ -1368,9 +1368,9 @@ To regenerate a separate text dataset without changing split membership, use
 directory and verifies each rewritten sample before publishing its manifest.
 On Aurora job `9290123`, the active `SciTS-task-split/text` shards were
 regenerated and the originals archived at
-`/flare/ModCon/pemami/data/SciTS-task-split/text-before-mcq-9290123`.
+`/flare/ModCon/<user>/data/SciTS-task-split/text-before-mcq-9290123`.
 An intermediate first-pass rewrite is preserved separately at
-`/flare/ModCon/pemami/data/SciTS-task-split/text-mcq-first-pass-9290123`;
+`/flare/ModCon/<user>/data/SciTS-task-split/text-mcq-first-pass-9290123`;
 it does not contain the final period-specific instruction.
 The 28,515 training and 3,234 validation samples retain their original
 membership and non-MCQ payloads; 650 training and 66 validation MCQs were

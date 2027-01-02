@@ -5,6 +5,7 @@ import tarfile
 
 import numpy as np
 import pytest
+import torch
 from torch.utils.data import DataLoader
 
 pytest.importorskip("ase")

@@ -39,13 +39,13 @@ pytestmark = pytest.mark.unit
 REPO = Path(__file__).resolve().parents[1]
 CONF = REPO / "src" / "conf"
 PROBE = REPO / "tests" / "olmo_pr21_freeze_probe.py"
-LAUNCHER = "applications/omnimodal/launch_part1.py"
-CATALOG = "experiments/omnimodal_part1.yaml"
+LAUNCHER = "applications/omnimodal/launch_omnimodal.py"
+CATALOG = "experiments/omnimodal_training.yaml"
 REPORT_MODULE = "src.benchmark.olmo_reference"
 SNAPSHOT_ENV = "PRISM_OLMO_SNAPSHOT"
 BASELINE_ENV = "PRISM_OLMO_BASELINE_DIR"
 # The PR #21 commit the OLMo baseline checkout must be at.
-BASELINE_REVISION = "392444b86a4df301836d880d1e9e1fc7797e6cd2"
+BASELINE_REVISION = "5dd4ee92452f80dd633a69b32314a0d71b30c411"
 BINDING_KEY = "model.backbone_snapshot"
 # Checkpoint statuses. A check that skips the shard digests is planning
 # evidence only; only an admission (every file hashed, the load bound) runs.
@@ -67,7 +67,7 @@ EXPERIMENT = "PRISM-OMNIMODAL-1B"
 VARIANT = "PRISM-OMNIMODAL-1B-FROZEN"
 MODEL_PRESET = "prism_olmo_1b_omnimodal"
 PRESET = "joint_6task_tulu3"
-MIXTURE = "src/conf/data/omnimodal_part1.yaml"
+MIXTURE = "src/conf/data/omnimodal_mixture.yaml"
 WIDTH = 2048
 SELECTOR_OVERRIDES = ("exp=olmo_pr21_ar", "model.backend=hf_ar")
 AR_CAPABILITIES = {"causal_forward", "autoregressive_generate"}
@@ -106,8 +106,6 @@ PINNED_TOKEN_IDS = {
 }
 # src/conf/model/prism_olmo_1b_omnimodal.yaml, in its order.
 TRAINABLE_TOKENS = (
-    "<crystal_start>",
-    "<crystal_end>",
     "[atoms_0]",
     "[atoms_1]",
     "[atoms_2]",
@@ -118,14 +116,8 @@ TRAINABLE_TOKENS = (
     "[atoms_7]",
     "<|im_start|>",
     "<|im_end|>",
-    "<dna_ref_start>",
-    "<dna_ref_end>",
-    "<dna_var_start>",
-    "<dna_var_end>",
 )
 TRAINABLE_TOKEN_IDS = (
-    50296,
-    50297,
     50298,
     50299,
     50300,
@@ -136,10 +128,21 @@ TRAINABLE_TOKEN_IDS = (
     50305,
     50306,
     50307,
-    50292,
-    50293,
-    50294,
-    50295,
+)
+# mask_modality_output_logits: the input-only modality markers of the preset, whose
+# output logits are -inf; none of them is a trainable row any more.
+MASKED_MARKER_IDS = tuple(
+    PINNED_TOKEN_IDS[name]
+    for name in (
+        "<ts>",
+        "<ts/>",
+        "<dna_ref_start>",
+        "<dna_ref_end>",
+        "<dna_var_start>",
+        "<dna_var_end>",
+        "<crystal_start>",
+        "<crystal_end>",
+    )
 )
 # Spec, PR 16 budget, and the FROZEN variant of the reviewed catalog.
 TRAINING = {
@@ -162,7 +165,7 @@ TRAINING = {
 # The reviewed launcher's overrides for the FROZEN variant, except the seven
 # site-specific roots below, whose defaults are site paths and are not written here.
 LAUNCHER_ITEMS = (
-    "data.mixture_config=src/conf/data/omnimodal_part1.yaml",
+    "data.mixture_config=src/conf/data/omnimodal_mixture.yaml",
     "data.mixture_preset=joint_6task_tulu3",
     "model=prism_olmo_1b_omnimodal",
     "model.backbone_id=allenai/OLMo-1B-0724-hf",
@@ -198,14 +201,14 @@ SITE_ROOT_ITEMS = {
 }
 DRY_RUN_HEADER = "variant=PRISM-OMNIMODAL-1B-FROZEN preset=joint_6task_tulu3 preflight_ok=True"
 SOURCE_FILES = (
-    "applications/omnimodal/launch_part1.py",
+    "applications/omnimodal/launch_omnimodal.py",
     "tools/_launch_common.py",
-    "experiments/omnimodal_part1.yaml",
+    "experiments/omnimodal_training.yaml",
     "src/conf/config.yaml",
     "src/conf/model/prism_olmo_1b_omnimodal.yaml",
     "src/conf/training/zone_a.yaml",
     "src/conf/exp/olmo_pr21_ar.yaml",
-    "src/conf/data/omnimodal_part1.yaml",
+    "src/conf/data/omnimodal_mixture.yaml",
     "src/data/chatml.py",
     "src/data/hierarchical_mixture.py",
     "src/training/freeze_policy.py",
@@ -699,7 +702,7 @@ def test_the_publication_gate_finds_private_roots_inside_tokens():
 def test_the_publication_gate_passes_public_values():
     ref.check_publishable(
         {
-            "relative": ["outputs/olmo", "src/conf/data/omnimodal_part1.yaml"],
+            "relative": ["outputs/olmo", "src/conf/data/omnimodal_mixture.yaml"],
             "site": "${oc.env:HF_HOME,<site-default>}/intern-s2-preview-397b-timeseries",
             "url": "https://huggingface.co/allenai/OLMo-1B-0724-hf",
             "placeholders": ["<private-path>", SNAPSHOT_PLACEHOLDER],
@@ -3327,7 +3330,12 @@ def test_text_loss_is_shifted_cross_entropy_over_the_assistant_span(selector_pro
     logits = tensors["text_logits"]
     assert logits.dtype == torch.float32
     assert tuple(logits.shape) == (*tensors["text_ids"].shape, VOCAB_SIZE)
-    torch.testing.assert_close(logits, tensors["text_reference_logits"], rtol=1e-5, atol=1e-6)
+    # The marker columns are -inf at every position; every other logit is the backbone's.
+    masked = torch.isneginf(logits).all(dim=1).all(dim=0)
+    assert torch.nonzero(masked).flatten().tolist() == sorted(MASKED_MARKER_IDS)
+    reference = tensors["text_reference_logits"].clone()
+    reference[..., list(MASKED_MARKER_IDS)] = -torch.inf
+    torch.testing.assert_close(logits, reference, rtol=1e-5, atol=1e-6)
     rows = logits[0].double()
     labels = tensors["text_labels"][0].tolist()
     # Position t - 1 predicts token t; only supervised targets count.
@@ -3421,11 +3429,11 @@ def test_only_trainable_rows_with_gradients_change(selector_probe):
         return set(torch.nonzero(mask.any(dim=1)).flatten().tolist())
 
     present = set().union(*map(set, summary["micro_batch_token_ids"]))
-    assert present & set(TRAINABLE_TOKEN_IDS) == {50296, 50297, 50306, 50307}
-    # The interleaving merge in src/model.py drops the marker tokens' own input
-    # embeddings: the <crystal_start> slot carries the projected crystal features
-    # and <crystal_end> takes no slot. Only the ChatML markers' input rows train
-    # here. Every unmasked output row gets a gradient through the softmax.
+    # The crystal markers are in the batches but are not trainable rows: their output
+    # logits are masked. Only the ChatML markers' input rows train here. Every
+    # unmasked output row gets a gradient through the softmax.
+    assert {50296, 50297} <= present
+    assert present & set(TRAINABLE_TOKEN_IDS) == {50306, 50307}
     expected = {INPUT_TABLE: {50306, 50307}, OUTPUT_TABLE: set(TRAINABLE_TOKEN_IDS)}
     for table, changed in expected.items():
         assert rows(grads[table] != 0) == changed

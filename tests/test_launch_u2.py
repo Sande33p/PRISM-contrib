@@ -544,7 +544,7 @@ def test_readiness_cli_exit_codes(tmp_path: Path):
 def test_u2_mixture_file_keeps_the_part1_sources():
     import yaml
 
-    part1 = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_part1.yaml").read_text())
+    part1 = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_mixture.yaml").read_text())
     u2 = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_u2.yaml").read_text())
     assert u2["sources"] == part1["sources"]
     assert set(u2["presets"]) == set(part1["presets"]) | {

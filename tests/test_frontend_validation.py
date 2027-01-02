@@ -91,11 +91,11 @@ def test_constants_match_the_selected_preset_and_the_spec_widths():
 
     preset = yaml.safe_load(PRESET.read_text(encoding="utf-8"))
     assert (preset["ts_variates"], preset["max_ts_length"]) == (10, 512)
-    assert (preset["max_crystal_atoms"], preset["max_merged_seq_length"]) == (1792, 2048)
+    assert (preset["max_crystal_atoms"], preset["max_merged_seq_length"]) == (1792, 4096)
     assert (preset["d_img"], preset["d_ts"], preset["d_dna"]) == (768, 4096, 2560)
     assert preset["dna_is_evo2"] is False
     assert (INTERN_S2_397B_PRESET.max_variates, INTERN_S2_397B_PRESET.max_length) == (10, 512)
-    assert (ORBV3_PRESET_MAX_ATOMS, ORBV3_PRESET_MAX_MERGED_LENGTH) == (1792, 2048)
+    assert (ORBV3_PRESET_MAX_ATOMS, ORBV3_PRESET_MAX_MERGED_LENGTH) == (1792, 4096)
     assert dict(SOURCE_WIDTHS) == {
         "siglip2": 768,
         "intern_s2_397b": 4096,

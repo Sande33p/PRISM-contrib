@@ -47,7 +47,7 @@ SOURCE_WIDTHS: Final[Mapping[str, int]] = MappingProxyType(
 
 ORBV3_FEATURE_WIDTH: Final = 256
 ORBV3_PRESET_MAX_ATOMS: Final = 1792
-ORBV3_PRESET_MAX_MERGED_LENGTH: Final = 2048
+ORBV3_PRESET_MAX_MERGED_LENGTH: Final = 4096
 ORBV3_CACHE_FORMAT: Final = "alm-orbv3-node-features-v1"
 ORBV3_MODEL: Final = "orb_v3_direct_20_omat"
 #: Evidence kinds: features read and verified by PR #21's cache reader

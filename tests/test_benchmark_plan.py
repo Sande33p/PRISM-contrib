@@ -35,6 +35,13 @@ REVISION = "d7cbab742d80589e714b1a2d7f838dcd21cbe143"
 REPO_DIR = "models--allenai--OLMo-1B-0724-hf"
 SHARDS = ("model-00001-of-00002.safetensors", "model-00002-of-00002.safetensors")
 SMALL_FILES = ("config.json", "generation_config.json", "model.safetensors.index.json")
+CORE_BUCKETS = {
+    "describe": 0.40,
+    "property_apps": 0.40,
+    "arxiv": 0.14,
+    "camel": 0.04,
+    "mascqa": 0.02,
+}
 BUCKETS = {
     "describe": 0.08,
     "csp": 0.15,
@@ -176,7 +183,7 @@ def test_the_manifest_is_publishable_and_keeps_private_clis_out(plan):
         assert run.private_cli
     ref.check_publishable(plan.manifest())
     manifest = plan.manifest()
-    assert manifest["reference_commit"] == "392444b86a4df301836d880d1e9e1fc7797e6cd2"
+    assert manifest["reference_commit"] == "5dd4ee92452f80dd633a69b32314a0d71b30c411"
     assert manifest["selector"] == "pr21_three_arm"
     assert manifest["compute_estimate"]["primary_runs_node_hours"] == 54.0
     assert [t["id"] for t in manifest["tranches"]] == ["S", "1", "2", "E"]
@@ -287,12 +294,26 @@ def test_the_main_regime_mixture_is_the_spec_mixture(plan):
     for task in TASKS:
         assert regime.task_weights[task] == pytest.approx(0.15, abs=1e-12)
     assert dict(regime.bucket_weights) == BUCKETS
-    # Hand-expanded source weights: 15% per task, ALM Edit split by bucket.
-    expected = {"text_lm": 0.10, **{task: 0.15 for task in TASKS if task != "alm_edit"}}
+    # Hand-expanded source weights: 15% per task, ALM Core and ALM Edit split by bucket.
+    bucketed = ("alm_core", "alm_edit")
+    expected = {"text_lm": 0.10, **{task: 0.15 for task in TASKS if task not in bucketed}}
+    expected.update({f"alm_core/{b}": 0.15 * w for b, w in CORE_BUCKETS.items()})
     expected.update({f"alm_edit/{b}": 0.15 * w for b, w in BUCKETS.items()})
     assert set(regime.source_weights) == set(expected)
     for key, value in expected.items():
         assert math.isclose(regime.source_weights[key], value, rel_tol=1e-12), key
+
+
+def test_other_alm_core_buckets_are_refused():
+    mixture = P.load_mixture()
+    core = mixture["sources"]["alm_core"]
+    assert core["buckets"] == CORE_BUCKETS
+    core["buckets"] = {**CORE_BUCKETS, "describe": 0.30, "property_apps": 0.50}
+    with pytest.raises(P.BenchmarkPlanError, match="ALM Core buckets"):
+        P.regime_plan(MAIN, mixture)
+    del core["buckets"]
+    with pytest.raises(P.BenchmarkPlanError, match="ALM Core buckets"):
+        P.regime_plan("single_alm_core", mixture)
 
 
 def test_the_trace_is_what_the_production_loader_draws(plan):
