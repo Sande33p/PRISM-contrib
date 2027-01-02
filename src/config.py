@@ -144,6 +144,7 @@ class TrainingConfig:
     dna_truncation_per_side: int = 1024
     max_dna_length: int = 1024
     kegg_eval_max_examples: int | None = None
+    kegg_eval_max_new_tokens: int = 1024
     use_reasoning_traces: bool = True
     use_class_weights: bool = False
     class_weight_max: float = 10.0
@@ -331,6 +332,7 @@ class ModelConfig:
     modality_start_end_token_indices: dict | None = (
         None  # Dict mapping modality name to (start_token_id, end_token_id) for interleaving
     )
+    mask_modality_output_logits: bool = False
 
     # Merged-length guard (issue #123). When set, the interleave-QA merge path
     # (_merge_text_input_ids_with_modality_embeds) checks the assembled merged

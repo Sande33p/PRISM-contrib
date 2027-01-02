@@ -48,6 +48,24 @@ def select_deterministic_eval_keys(keys: Iterable[str], eval_count: int) -> set[
     return set(chosen)
 
 
+def select_narrative_eval_indices(source_counts: Mapping[str, int], eval_count: int = 500) -> dict[str, set[int]]:
+    """Select a reproducible held-out set from each staged narrative source."""
+    if not isinstance(source_counts, Mapping) or not source_counts:
+        raise ValueError("Narrative source counts must be a nonempty mapping")
+    if type(eval_count) is not int or eval_count < 1:
+        raise ValueError("eval_count must be a positive integer")
+    result = {}
+    for source, count in sorted(source_counts.items()):
+        if not isinstance(source, str) or not source or type(count) is not int or count < eval_count:
+            raise ValueError(f"Invalid narrative source or sample count: {source!r}, {count!r}")
+        result[source] = set(heapq.nsmallest(
+            eval_count,
+            range(count),
+            key=lambda index: (_blake64(f"{source}:{index}"), f"{source}:{index}"),
+        ))
+    return result
+
+
 class EditSplitFilter:
     """Enforce ALM Edit train/eval hygiene and within-train ``row_id`` dedup.
 
@@ -72,6 +90,10 @@ class EditSplitFilter:
             "dropped_train_dup": 0,
         }
 
+    def reset_epoch(self) -> None:
+        """Clear within-train dedup state so finite datasets can replay across epochs."""
+        self._seen_train_row_ids.clear()
+
     def keep_train(self, record: Mapping) -> bool:
         """Return True iff ``record`` is clean and non-duplicate for training."""
         rid = str(record.get("row_id", ""))
@@ -92,11 +114,11 @@ class EditSplitFilter:
 
 
 class TextDedupFilter:
-    """Exact-key light deduplicator for ALM text buckets (CAMEL, arXiv)."""
+    """Exact-key light deduplicator for ALM text buckets."""
 
     def __init__(self, kind: str) -> None:
-        if kind not in ("camel", "arxiv"):
-            raise ValueError(f"Unsupported text bucket kind {kind!r}; expected 'camel' or 'arxiv'")
+        if kind not in ("camel", "arxiv", "mascqa"):
+            raise ValueError(f"Unsupported text bucket kind {kind!r}")
         self.kind = kind
         self._seen: set[bytes] = set()
         self.kept = 0
@@ -105,8 +127,10 @@ class TextDedupFilter:
     def keep(self, record: Mapping) -> bool:
         if self.kind == "camel":
             key = f"{record.get('message_1', '')}\0{record.get('message_2', '')}"
-        else:
+        elif self.kind == "arxiv":
             key = f"{record.get('title', '')}\0{record.get('abstract', '')}"
+        else:
+            key = f"{record.get('question', '')}\0{record.get('answer', '')}"
         digest = _blake64(key)
         if digest in self._seen:
             self.dropped += 1

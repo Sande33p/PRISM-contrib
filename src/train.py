@@ -346,7 +346,12 @@ def build_model_config(cfg: DictConfig, rank: int = 0) -> ModelConfig:
         # by the same MAX_SEQ_LENGTH the collators use, so an over-length merge
         # from the interleaved-QA path fails loud instead of triggering a silent
         # XPU page-fault (#120). Overridable via MERGED_SEQ_LENGTH_GUARD=warn.
-        max_merged_seq_length=int(os.environ.get("MAX_SEQ_LENGTH", "2048")),
+        max_merged_seq_length=int(
+            os.environ.get(
+                "MAX_SEQ_LENGTH",
+                str(cfg.model.get("max_merged_seq_length", 2048)),
+            )
+        ),
         merged_seq_length_guard=os.environ.get("MERGED_SEQ_LENGTH_GUARD", "error"),
         # Dimensions overrides
         d_img=cfg.model.get("d_img", 1152),
@@ -386,6 +391,7 @@ def build_model_config(cfg: DictConfig, rank: int = 0) -> ModelConfig:
         timeomni_ts_tokens=cfg.model.get("timeomni_ts_tokens", 100),
         timeomni_max_patches=timeomni_max_patches,
         modality_start_end_token_indices=cfg.model.get("modality_start_end_token_indices", {}),
+        mask_modality_output_logits=cfg.model.get("mask_modality_output_logits", False),
         # Pass Text Dropout from training or model config (YAML adds it to training usually, check both)
         text_dropout=cfg.training.get("text_dropout", 0.0),
         # === Projector Configuration (Ablation-Ready) ===
@@ -497,6 +503,7 @@ def build_training_config(
         dna_truncation_per_side=cfg.training.get("dna_truncation_per_side", 1024),
         max_dna_length=cfg.training.get("max_dna_length", 1024),
         kegg_eval_max_examples=cfg.training.get("kegg_eval_max_examples", None),
+        kegg_eval_max_new_tokens=cfg.training.get("kegg_eval_max_new_tokens", 1024),
         use_reasoning_traces=cfg.training.get("use_reasoning_traces", True),
         use_class_weights=cfg.training.get("use_class_weights", False),
         class_weight_max=cfg.training.get("class_weight_max", 10.0),
@@ -530,6 +537,7 @@ def build_training_config(
     # gate never fires no matter what the YAML / CLI says. Surfaced during
     # the Smoke 4 replay on 2026-05-27.
     train_config.eval_enabled = getattr(cfg.training, "eval_enabled", False)
+    train_config.omnimodal_validation = bool(cfg.training.get("omnimodal_validation", False))
     return train_config
 
 
@@ -1026,6 +1034,10 @@ def main(cfg: DictConfig):
             rank=rank,
             world_size=world_size,
             num_workers=0,
+            ts_tokens_per_instance=(
+                model.encoders["time_series"].tokens_per_instance()
+                if "time_series" in model.encoders else None
+            ),
         )
     elif is_vla_task:
         # Select map-style (legacy CalvinVLADataset) vs webdataset
@@ -1518,6 +1530,8 @@ def main(cfg: DictConfig):
         )
 
     # Check for native distributed mode (bypasses Accelerate for timing comparison)
+    if train_config.omnimodal_validation and (use_native_fsdp or use_native_ddp or not omnimodal_preset):
+        raise ValueError("Omnimodal pair validation requires the Accelerate omnimodal training path")
     if use_native_fsdp:
         _rprint("*** NATIVE FSDP MODE - Bypassing Accelerate ***")
         os.environ.setdefault("DIST_STRATEGY", "fsdp")
@@ -1545,6 +1559,12 @@ def main(cfg: DictConfig):
             # config-gated branches (lora_enabled, freeze_connector,
             # bioreason_dataset), no longer needing a separate trainer class.
             trainer = ZoneATrainer(model, train_config, train_loader)
+        if train_config.omnimodal_validation:
+            from src.data.omnimodal_validation import build_pair_validation_loaders
+
+            trainer.omnimodal_validation_factory = lambda: build_pair_validation_loaders(
+                cfg, trainer._unwrap_model(), tokenizer, collator
+            )
         # 6. Train
         _rprint(f"Starting Training Loop for {train_config.max_steps} steps...")
         trainer.train()

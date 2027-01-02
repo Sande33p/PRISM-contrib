@@ -19,11 +19,13 @@ pytestmark = pytest.mark.unit
 
 
 def test_two_task_presets_resolve_and_expand_alm_edit_buckets():
-    cfg = yaml.safe_load(Path("src/conf/data/omnimodal_part1.yaml").read_text())
+    cfg = yaml.safe_load(Path("src/conf/data/omnimodal_mixture.yaml").read_text())
     crystal = resolve_hierarchical_preset(cfg, "pair_crystal")
     assert crystal == {"alm_core": pytest.approx(0.5), "alm_edit": pytest.approx(0.5)}
     crystal_expanded = resolve_hierarchical_preset(cfg, "pair_crystal", expand_buckets=True)
-    assert crystal_expanded["alm_core"] == pytest.approx(0.5)
+    assert crystal_expanded["alm_core/describe"] == pytest.approx(0.5 * 0.40)
+    assert crystal_expanded["alm_core/property_apps"] == pytest.approx(0.5 * 0.40)
+    assert crystal_expanded["alm_core/mascqa"] == pytest.approx(0.5 * 0.02)
     assert crystal_expanded["alm_edit/atomtxt"] == pytest.approx(0.5 * 0.40)
     assert crystal_expanded["alm_edit/doping"] == pytest.approx(0.5 * 0.10)
     assert sum(crystal_expanded.values()) == pytest.approx(1.0)
