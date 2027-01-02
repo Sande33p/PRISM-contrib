@@ -541,18 +541,22 @@ def test_readiness_cli_exit_codes(tmp_path: Path):
     assert json.loads(res.stdout)["ready"] is False
 
 
-def test_u2_mixture_file_keeps_the_part1_sources():
-    import yaml
+def test_the_arm_mixture_is_pr21_at_392444b():
+    """The arm mixture keeps PR #21's task definitions at 392444b, ALM Core unbucketed.
 
-    part1 = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_mixture.yaml").read_text())
+    PR #21's current file splits ALM Core into five buckets since 5dd4ee9; the presets both
+    files hold must still agree.
+    """
     u2 = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_u2.yaml").read_text())
-    assert u2["sources"] == part1["sources"]
-    assert set(u2["presets"]) == set(part1["presets"]) | {
-        "u2_text_route_tulu3",
-        "u2_text_route_no_tulu3",
-    }
-    for name, preset in part1["presets"].items():
-        assert u2["presets"][name] == preset
+    canon = json.dumps(u2["sources"], sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    assert hashlib.sha256(canon.encode()).hexdigest() == (
+        "658d64babb41767a2152818862cfee03399878e4abe735072109774c96d00747"
+    )
+    current = yaml.safe_load((REPO_ROOT / "src/conf/data/omnimodal_mixture.yaml").read_text())
+    shared = set(u2["presets"]) - {"u2_text_route_tulu3", "u2_text_route_no_tulu3"}
+    assert shared < set(current["presets"])
+    for name in shared:
+        assert u2["presets"][name] == current["presets"][name]
 
 
 def _production_design_ids() -> list[str]:

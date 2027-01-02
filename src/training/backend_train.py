@@ -837,16 +837,17 @@ def _plan_label(config: aw.WorkflowConfig) -> str:
 def plan_tasks(config: aw.WorkflowConfig) -> tuple[str, ...]:
     """Return the tasks the run's plan draws, in the mixture's order.
 
-    The plan samples the run config's ``regime`` of the PR #21 mixture, restricted to the
-    text-route tasks when ``options.text_route_only`` is set and without the tasks of
-    ``options.exclude_tasks`` (see ``trainer_zone_a_new.excluded_tasks``). Only the mixture file
-    is read, so :func:`workflow_config` refuses an option the plan cannot honour before the
-    manifest and the model load.
+    The plan samples the run config's ``regime`` of the arm mixture
+    (``trainer_zone_a_new.ARM_MIXTURE_PATH``), restricted to the text-route tasks when
+    ``options.text_route_only`` is set and without the tasks of ``options.exclude_tasks`` (see
+    ``trainer_zone_a_new.excluded_tasks``). Only the mixture file is read, so
+    :func:`workflow_config` refuses an option the plan cannot honour before the manifest and
+    the model load.
     """
     from src.data.hierarchical_mixture import resolve_hierarchical_preset
 
     try:
-        mixture = aw._text_route_mixture(config) or bplan.load_mixture()
+        mixture = aw._text_route_mixture(config) or aw.load_arm_mixture()
         weights = resolve_hierarchical_preset(mixture, config.regime)
     except (OSError, ValueError) as exc:
         raise BackendTrainError(str(exc)) from exc
@@ -900,11 +901,12 @@ def check_streams(config: aw.WorkflowConfig, tasks: Sequence[str]) -> None:
 def check_mixture(config: aw.WorkflowConfig, cfg: Any) -> None:
     """Refuse a run whose ``data.mixture_preset`` is not the mixture its plan samples.
 
-    The plan samples the run config's ``regime`` of the PR #21 mixture, restricted to the
-    text-route tasks when ``options.text_route_only`` is set and without the tasks of
-    ``options.exclude_tasks``. The design states its mixture as ``data.mixture_preset`` (of
-    ``data.mixture_config``); both must give the same task and bucket weights. Without
-    ``data.mixture_preset`` there is nothing to compare.
+    The plan samples the run config's ``regime`` of the arm mixture
+    (``trainer_zone_a_new.ARM_MIXTURE_PATH``), restricted to the text-route tasks when
+    ``options.text_route_only`` is set and without the tasks of ``options.exclude_tasks``. The
+    design states its mixture as ``data.mixture_preset`` of ``data.mixture_config``, or of the
+    arm mixture when ``data.mixture_config`` is not set; both must give the same task and
+    bucket weights. Without ``data.mixture_preset`` there is nothing to compare.
     """
     preset = hydra_value(cfg, "data.mixture_preset")
     if preset is None:
@@ -913,8 +915,14 @@ def check_mixture(config: aw.WorkflowConfig, cfg: Any) -> None:
 
     path = hydra_value(cfg, "data.mixture_config")
     try:
-        named = bplan.load_mixture(_mixture_file(path) if path is not None else None)
-        planned = aw._text_route_mixture(config) or bplan.load_mixture()
+        # Not bplan.load_mixture(None): that is PR #21's current omnimodal_mixture.yaml, whose
+        # ALM Core buckets (5dd4ee9) the arm plans do not sample, so every preset drawing
+        # alm_core would be refused.
+        if path is None:
+            named = aw.load_arm_mixture()
+        else:
+            named = bplan.load_mixture(_mixture_file(path))
+        planned = aw._text_route_mixture(config) or aw.load_arm_mixture()
         want = resolve_hierarchical_preset(named, str(preset), expand_buckets=True)
         got = resolve_hierarchical_preset(planned, config.regime, expand_buckets=True)
     except (OSError, ValueError) as exc:

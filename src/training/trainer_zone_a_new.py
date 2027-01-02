@@ -64,6 +64,13 @@ RUN_SCHEMA: Final = "prism.arm_workflow_run.v1"
 STATE_FILE: Final = "state.pt"
 META_FILE: Final = "meta.json"
 PLAN_FILE: Final = "schedule_plan.json"
+# The mixture this loop's plans sample, for both diffusion arms (U2 and Nemotron;
+# ``load_arm_mixture``): PR #21's mixture at 392444b, ALM Core unbucketed, kept in
+# omnimodal_u2.yaml until the arms adopt 5dd4ee9's ALM Core buckets. PR #21's own file
+# (``olmo_reference.MIXTURE_PATH``, which ``bplan.load_mixture()`` reads and the OLMo arm trains
+# on) splits ALM Core into five buckets since 5dd4ee9; the split manifests the arms read and
+# U2's streams serve ALM Core as one task.
+ARM_MIXTURE_PATH: Final = "src/conf/data/omnimodal_u2.yaml"
 RUN_FILE: Final = "run_manifest.json"
 LOG_FILE: Final = "train_log.jsonl"
 # The metrics log ``src.utils.perf_log`` writes in the output directory, and this trainer's site
@@ -406,6 +413,9 @@ def build_plan(
 ) -> rt.SchedulePlan:
     """Generate the schedule plan from the manifest and the PR #21 mixture sampler.
 
+    The sampler draws ``config.regime`` of ``mixture``, by default the arm mixture
+    (:func:`load_arm_mixture`).
+
     Raises:
         WorkflowError: the manifest overlaps itself, its digest is not the configured one, or
             the plan's digest differs from ``config.plan_digest``.
@@ -419,7 +429,7 @@ def build_plan(
         sm.assert_disjoint(manifest)
     except sm.SplitManifestError as exc:
         raise WorkflowError(f"the split manifest is not disjoint: {exc}") from exc
-    mixture_config = dict(mixture) if mixture is not None else bplan.load_mixture()
+    mixture_config = dict(mixture) if mixture is not None else load_arm_mixture()
     regime = rt.regime_from_preset(
         mixture_config,
         config.regime,
@@ -1854,7 +1864,16 @@ def _text_route_mixture(config: WorkflowConfig) -> dict[str, Any] | None:
         return None
     from src.training.u2_example_store import text_route_mixture
 
-    return text_route_mixture(bplan.load_mixture(), config.regime, exclude=excluded)
+    return text_route_mixture(load_arm_mixture(), config.regime, exclude=excluded)
+
+
+def load_arm_mixture() -> dict[str, Any]:
+    """Load the mixture the diffusion arms' plans sample (``ARM_MIXTURE_PATH``).
+
+    Arm code reads the mixture here, never through ``bplan.load_mixture()`` without a path,
+    which reads PR #21's current, ALM Core bucketed file.
+    """
+    return bplan.load_mixture(Path(__file__).resolve().parents[2] / ARM_MIXTURE_PATH)
 
 
 def main(argv: Sequence[str] | None = None) -> int:
