@@ -294,7 +294,7 @@ def test_the_main_regime_mixture_is_the_spec_mixture(plan):
     for task in TASKS:
         assert regime.task_weights[task] == pytest.approx(0.15, abs=1e-12)
     assert dict(regime.bucket_weights) == BUCKETS
-    # Hand-expanded source weights: 15% per task, ALM Core and ALM Edit split by bucket.
+    # Hand-expanded weights: 15% per task, ALM Core and ALM Edit split by bucket.
     bucketed = ("alm_core", "alm_edit")
     expected = {"text_lm": 0.10, **{task: 0.15 for task in TASKS if task not in bucketed}}
     expected.update({f"alm_core/{b}": 0.15 * w for b, w in CORE_BUCKETS.items()})

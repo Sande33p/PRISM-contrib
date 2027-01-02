@@ -64,11 +64,12 @@ RUN_SCHEMA: Final = "prism.arm_workflow_run.v1"
 STATE_FILE: Final = "state.pt"
 META_FILE: Final = "meta.json"
 PLAN_FILE: Final = "schedule_plan.json"
-# The mixture this loop's plans sample, for both diffusion arms (U2 and Nemotron;
-# ``load_arm_mixture``): PR #21's mixture at 392444b, ALM Core unbucketed, kept in
-# omnimodal_u2.yaml until the arms adopt 5dd4ee9's ALM Core buckets. PR #21's own file
-# (``olmo_reference.MIXTURE_PATH``, which ``bplan.load_mixture()`` reads and the OLMo arm trains
-# on) splits ALM Core into five buckets since 5dd4ee9; the split manifests the arms read and
+# The mixture every plan of this loop samples, for every arm it trains (U2, Nemotron and
+# olmo_pr21_ar alike; ``load_arm_mixture``): PR #21's mixture at 392444b, ALM Core unbucketed,
+# kept in omnimodal_u2.yaml until the arms adopt 5dd4ee9's ALM Core buckets. PR #21's own file
+# (``olmo_reference.MIXTURE_PATH``) splits ALM Core into five buckets since 5dd4ee9: PR #21's
+# launcher reads it (the src/train.py path, which the benchmark's OLMo reference run takes), and
+# so do ``bplan.load_mixture()`` and ``bplan.build_plan``. The split manifests the arms read and
 # U2's streams serve ALM Core as one task.
 ARM_MIXTURE_PATH: Final = "src/conf/data/omnimodal_u2.yaml"
 RUN_FILE: Final = "run_manifest.json"
@@ -1868,10 +1869,11 @@ def _text_route_mixture(config: WorkflowConfig) -> dict[str, Any] | None:
 
 
 def load_arm_mixture() -> dict[str, Any]:
-    """Load the mixture the diffusion arms' plans sample (``ARM_MIXTURE_PATH``).
+    """Load the mixture every plan of this loop samples, for every arm (``ARM_MIXTURE_PATH``).
 
-    Arm code reads the mixture here, never through ``bplan.load_mixture()`` without a path,
-    which reads PR #21's current, ALM Core bucketed file.
+    That includes the loop's ``olmo_pr21_ar`` arm. Arm code reads the mixture here, never
+    through ``bplan.load_mixture()`` without a path, which reads PR #21's current, ALM Core
+    bucketed file (what PR #21's launcher and the benchmark's OLMo reference run train on).
     """
     return bplan.load_mixture(Path(__file__).resolve().parents[2] / ARM_MIXTURE_PATH)
 

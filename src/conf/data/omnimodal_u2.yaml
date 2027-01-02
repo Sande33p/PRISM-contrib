@@ -1,8 +1,10 @@
-# The diffusion arms' mixture (U2 and Nemotron; trainer_zone_a_new.ARM_MIXTURE_PATH): PR #21's
+# The arm mixture (trainer_zone_a_new.ARM_MIXTURE_PATH): every plan of the shared arm loop
+# samples it, for every arm that loop trains (U2, Nemotron and its olmo_pr21_ar arm). PR #21's
 # mixture at 392444b (then omnimodal_part1.yaml), plus the U2 text-route presets.
 # Kept apart from omnimodal_mixture.yaml, which is hashed into the OLMo baseline and splits ALM
-# Core into five buckets since 5dd4ee9: the arms keep ALM Core as one task until they adopt
-# those buckets. A test pins the task definitions below to their 392444b digest.
+# Core into five buckets since 5dd4ee9 (PR #21's launcher and the benchmark's OLMo reference run
+# train on it): the arms keep ALM Core as one task until they adopt those buckets. A test pins
+# the task definitions and PR #21's presets below, key order included, to their 392444b digest.
 
 # Omnimodal hierarchical source-step mixture presets.
 #

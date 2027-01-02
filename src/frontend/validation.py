@@ -744,7 +744,8 @@ def validate_cached_crystals(
             None for an absent one.
         sample_keys: Per row, the key of the sample the row is attached to.
         max_atoms: Atom cap (preset 1,792). PR #21 truncates above it; refused.
-        max_merged_length: Merged cap (preset 2,048) where configured, else None.
+        max_merged_length: Merged cap (preset 4,096,
+            ``ORBV3_PRESET_MAX_MERGED_LENGTH``) where configured, else None.
         text_lengths: Per row, the sample's merged length without the crystal
             rows; required exactly when ``max_merged_length`` is set.
         allow_online: Accept :data:`ONLINE_ORBV3` evidence. False by default:

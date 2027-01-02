@@ -11,11 +11,14 @@ The regular AR `ZoneATrainer` is unchanged.
 
 - Data order: the S6b schedule plan, built from the training partitions of the frozen split
   manifest and the PR #21 mixture sampler. Held-out partitions cannot enter. The plan digest
-  and the manifest digest are checked against the config when it sets them. The sampler draws
-  from the arm mixture, `src/conf/data/omnimodal_u2.yaml` (`ARM_MIXTURE_PATH`): PR #21's
-  mixture at 392444b, with ALM Core as one task. PR #21 split ALM Core into five buckets at
-  5dd4ee9, in `src/conf/data/omnimodal_mixture.yaml`, which the OLMo arm trains on; the U2 and
-  Nemotron plans keep the unbucketed ALM Core until they adopt those buckets.
+  and the manifest digest are checked against the config when it sets them. Every plan this
+  loop builds, for all three arms (its `olmo_pr21_ar` arm included), samples the arm mixture,
+  `src/conf/data/omnimodal_u2.yaml` (`ARM_MIXTURE_PATH`): PR #21's mixture at 392444b, with
+  ALM Core as one task. PR #21 split ALM Core into five buckets at 5dd4ee9, in
+  `src/conf/data/omnimodal_mixture.yaml`. The benchmark's OLMo reference run trains on those
+  five buckets through PR #21's own launcher (`applications/omnimodal/launch_omnimodal.py`),
+  and the benchmark plan (`src/benchmark/plan.py`) reads that file too; the arm plans keep the
+  unbucketed ALM Core until the arms adopt the buckets.
 - Loss: the S7 reduction. Every component (one per text objective term, plus `alm_edit`,
   `scits_forecast`, `dream_expr`) is a global weighted mean; a counts pass runs before the first
   forward of a window, nothing is divided by the accumulation count, gradients are clipped after

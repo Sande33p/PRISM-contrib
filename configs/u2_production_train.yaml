@@ -23,7 +23,10 @@
 # scits_qa and kegg_qa, a third each. That is the preset u2_text_route_no_tulu3 the designs set as
 # data.mixture_preset (the trainer checks that both give the same weights). The U2 plan therefore
 # differs from the OLMo arm's joint_6task_tulu3 plan, whose 10% Tulu share stays
-# (docs/training/u2_production.md).
+# (docs/training/u2_production.md). alm_core is not like-for-like either until the arms adopt
+# PR #21's ALM Core buckets: U2 keeps PR #21's 392444b ALM Core, one task read from
+# understanding/describe (src/conf/data/omnimodal_u2.yaml), while the OLMo arm at 5dd4ee9 draws
+# ALM Core from five buckets (describe, property_apps, arxiv, camel and mascqa).
 #
 # The stream options are those of configs/u2_combined_smoke.yaml, which that smoke exercises; keep
 # the two in step (a test compares them). Position budget: U2 compiles each example into at most
