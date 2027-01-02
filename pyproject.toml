@@ -227,6 +227,18 @@ convention = "google"
 # as PR #21 wrote them instead of being re-sorted.
 "src/model.py" = ["I001"]
 "src/training/trainer_zone_a.py" = ["I001"]
+# Findings on lines PR #21 wrote (5dd4ee9), suppressed here instead of fixed in place so
+# these files keep PR #21's bytes and the next sync merges them without conflicts. Each
+# entry lists only the codes its file reports; drop it once PR #21 fixes that file.
+"applications/omnimodal/eval_alm_property.py" = ["I001"]
+"applications/timeseries/qualify_scits_numerical.py" = ["B905", "I001"]
+"tests/test_eval_alm_property.py" = ["E731", "I001"]
+"tests/test_omnimodal_freeze_policy.py" = ["B905"]
+"tests/test_omnimodal_length_audit.py" = ["I001"]
+"tests/test_output_routing.py" = ["I001"]
+"tests/test_scits_numerical_qualification.py" = ["I001"]
+"tools/scan_alm_core_text_lengths.py" = ["I001"]
+"tools/scan_omnimodal_text_lengths.py" = ["I001"]
 
 [tool.ruff.format]
 # per-file-ignores above suppresses LINT findings in the vendored trees but
